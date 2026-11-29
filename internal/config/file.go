@@ -79,6 +79,7 @@ type fileConfig struct {
 		Model              *string        `yaml:"model"`
 		RequestTimeout     *time.Duration `yaml:"request_timeout"`
 		FirstByteTimeout   *time.Duration `yaml:"first_byte_timeout"`
+		RetryOnTimeout     *bool          `yaml:"retry_on_timeout"`
 		Timeout            *time.Duration `yaml:"timeout"`
 		EmbeddingModel     *string        `yaml:"embedding_model"`
 		EmbeddingPrecision *string        `yaml:"embedding_precision"`
@@ -123,12 +124,14 @@ type fileConfig struct {
 		AutoToolchains      *bool          `yaml:"auto_toolchains"`
 	} `yaml:"sandbox"`
 	FSM struct {
-		CompactionEnabled            *bool `yaml:"compaction_enabled"`
-		CompactionMinIterations      *int  `yaml:"compaction_min_iterations"`
-		CompactionIntervalIterations *int  `yaml:"compaction_interval_iterations"`
-		CompactionTailIterations     *int  `yaml:"compaction_tail_iterations"`
-		CompactionSoftThresholdBytes *int  `yaml:"compaction_soft_threshold_bytes"`
-		CompactionHardThresholdBytes *int  `yaml:"compaction_hard_threshold_bytes"`
+		CompactionEnabled            *bool          `yaml:"compaction_enabled"`
+		CompactionMinIterations      *int           `yaml:"compaction_min_iterations"`
+		CompactionIntervalIterations *int           `yaml:"compaction_interval_iterations"`
+		CompactionTailIterations     *int           `yaml:"compaction_tail_iterations"`
+		CompactionSoftThresholdBytes *int           `yaml:"compaction_soft_threshold_bytes"`
+		CompactionHardThresholdBytes *int           `yaml:"compaction_hard_threshold_bytes"`
+		CompactionProbeTimeout       *time.Duration `yaml:"compaction_probe_timeout"`
+		CompactionPressureOnly       *bool          `yaml:"compaction_pressure_only"`
 	} `yaml:"fsm"`
 	SystemOne struct {
 		BaseURL                  *string        `yaml:"base_url"`
@@ -260,6 +263,9 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.LLM.FirstByteTimeout != nil {
 		cfg.LLMFirstByteTimeout = *fc.LLM.FirstByteTimeout
+	}
+	if fc.LLM.RetryOnTimeout != nil {
+		cfg.LLMRetryOnTimeout = *fc.LLM.RetryOnTimeout
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
@@ -398,6 +404,12 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.FSM.CompactionHardThresholdBytes != nil {
 		cfg.FSMCompactionHardThresholdBytes = *fc.FSM.CompactionHardThresholdBytes
 	}
+	if fc.FSM.CompactionProbeTimeout != nil {
+		cfg.FSMCompactionProbeTimeout = *fc.FSM.CompactionProbeTimeout
+	}
+	if fc.FSM.CompactionPressureOnly != nil {
+		cfg.FSMCompactionPressureOnly = *fc.FSM.CompactionPressureOnly
+	}
 
 	// 8. System-1 Settings
 	if fc.SystemOne.BaseURL != nil {
@@ -481,6 +493,9 @@ func (c *Config) ValidateCLI() error {
 	if c.LLMFirstByteTimeout == 0 {
 		c.LLMFirstByteTimeout = 1 * time.Minute
 	}
+	if err := c.validateCompactionProbeTimeout(); err != nil {
+		return err
+	}
 
 	if c.CLIMaxIterations <= 0 {
 		return fmt.Errorf("cli.max_iterations must be positive, got %d", c.CLIMaxIterations)
@@ -539,8 +554,13 @@ llm:
   model: "gemini-3.8-flash"
   # request_timeout: "10m" # LLM API end-to-end request timeout (default: 10m)
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
+  # retry_on_timeout: true # Allow one retry after a response header timeout
   # embedding_model: "" # Local model by default; "none" to disable
   # embedding_precision: "bf16"
+
+# fsm:
+#   compaction_probe_timeout: "5m"
+#   compaction_pressure_only: false # Require the soft context threshold for rubric probes
 
 # system1:
 #   base_url: "http://127.0.0.1:8090/v1" # External bob-s1 OpenAI-compatible System-1 server

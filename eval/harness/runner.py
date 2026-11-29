@@ -780,13 +780,20 @@ def build_config_yaml(
     data_dir: Path,
     max_iterations: int,
     system1_cfg: dict = None,
+    first_byte_timeout: str = "5m",
+    request_timeout: str = "10m",
+    sandbox_max_lifetime: str = "2h",
+    compaction_probe_timeout: str = "5m",
+    retry_on_timeout: bool = True,
+    compaction_pressure_only: bool = False,
 ) -> str:
     cfg = f"""llm:
   api_key: {_yaml_quote(resolved_api_key)}
   base_url: {_yaml_quote(resolved_base_url)}
   model: {_yaml_quote(resolved_model)}
-  first_byte_timeout: "5m"
-  request_timeout: "10m"
+  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
+  request_timeout: {_yaml_quote(request_timeout)}
+  retry_on_timeout: {json.dumps(retry_on_timeout)}
 
 web:
   tavily_api_key: {_yaml_quote(tavily_key)}
@@ -802,10 +809,12 @@ sandbox:
   allowed_network_modes: ["none", "restricted", "full"]
   default_exec_timeout: "2m"
   max_exec_timeout: "1h"
-  max_lifetime: "2h"
+  max_lifetime: {_yaml_quote(sandbox_max_lifetime)}
 
 fsm:
   compaction_interval_iterations: 10
+  compaction_probe_timeout: {_yaml_quote(compaction_probe_timeout)}
+  compaction_pressure_only: {json.dumps(compaction_pressure_only)}
 """
     if system1_cfg and system1_cfg.get("url"):
         fallback_literal = "true" if system1_cfg.get("fallback_on_error", True) else "false"
@@ -954,7 +963,10 @@ def resolve_swe_repo(task: dict) -> Path:
 
 def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 900, batch_dir: Path = None,
                     model: str = None, base_url: str = None, api_key: str = None,
-                    system1_cfg: dict = None) -> dict:
+                    system1_cfg: dict = None, first_byte_timeout: str = "5m",
+                    request_timeout: str = "10m", sandbox_max_lifetime: str = "2h",
+                    compaction_probe_timeout: str = "5m", retry_on_timeout: bool = True,
+                    compaction_pressure_only: bool = False) -> dict:
     if batch_dir is None:
         batch_dir = ROLLOUTS_DIR
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -986,6 +998,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         data_dir=data_dir,
         max_iterations=max_iterations,
         system1_cfg=resolved_s1,
+        first_byte_timeout=first_byte_timeout,
+        request_timeout=request_timeout,
+        sandbox_max_lifetime=sandbox_max_lifetime,
+        compaction_probe_timeout=compaction_probe_timeout,
+        retry_on_timeout=retry_on_timeout,
+        compaction_pressure_only=compaction_pressure_only,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1190,7 +1208,9 @@ def main():
         print(
             "Usage: runner.py <manifest.json> [--limit N] [--timeout SEC] "
             "[--max-iterations N] [--system1-url URL] [--system1-model NAME] "
-            "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL]"
+            "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL] "
+            "[--compaction-probe-timeout DURATION] [--retry-on-timeout BOOL] "
+            "[--compaction-pressure-only [BOOL]]"
         )
         sys.exit(1)
         
@@ -1217,6 +1237,18 @@ def main():
     model = _extract_cli_value(sys.argv, "--model")
     base_url = _extract_cli_value(sys.argv, "--base-url")
     api_key = _extract_cli_value(sys.argv, "--api-key")
+    first_byte_timeout = _extract_cli_value(sys.argv, "--first-byte-timeout", "5m")
+    request_timeout = _extract_cli_value(sys.argv, "--request-timeout", "10m")
+    sandbox_max_lifetime = _extract_cli_value(
+        sys.argv,
+        "--sandbox-max-lifetime",
+        "4h" if timeout_sec > 3600 else "2h",
+    )
+    compaction_probe_timeout = _extract_cli_value(sys.argv, "--compaction-probe-timeout", "5m")
+    retry_on_timeout = parse_bool_flag(_extract_cli_bool(sys.argv, "--retry-on-timeout"), default=True)
+    compaction_pressure_only = parse_bool_flag(
+        _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=False,
+    )
 
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
@@ -1301,7 +1333,10 @@ def main():
         try:
             r = run_single_task(t, max_iterations=max_iterations, timeout_sec=timeout_sec, batch_dir=batch_dir,
                                 model=resolved_model, base_url=resolved_base_url, api_key=api_key,
-                                system1_cfg=system1_cfg)
+                                system1_cfg=system1_cfg, first_byte_timeout=first_byte_timeout,
+                                request_timeout=request_timeout, sandbox_max_lifetime=sandbox_max_lifetime,
+                                compaction_probe_timeout=compaction_probe_timeout, retry_on_timeout=retry_on_timeout,
+                                compaction_pressure_only=compaction_pressure_only)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")
             r = {

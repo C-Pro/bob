@@ -79,6 +79,9 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	_ = os.Unsetenv("FSM_COMPACTION_TAIL_ITERATIONS")
 	_ = os.Unsetenv("FSM_COMPACTION_SOFT_THRESHOLD_BYTES")
 	_ = os.Unsetenv("FSM_COMPACTION_HARD_THRESHOLD_BYTES")
+	t.Setenv("LLM_RETRY_ON_TIMEOUT", "")
+	t.Setenv("FSM_COMPACTION_PROBE_TIMEOUT", "")
+	t.Setenv("FSM_COMPACTION_PRESSURE_ONLY", "")
 	_ = os.Unsetenv("SYSTEM1_BASE_URL")
 	_ = os.Unsetenv("SYSTEM1_API_KEY")
 	_ = os.Unsetenv("SYSTEM1_MODEL")
@@ -101,6 +104,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, "gemini-3.8-flash", cfg.OpenAIModel)
 	assert.Equal(t, "gemini-3.8-flash", cfg.GeminiModel)
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.OpenAIBaseURL)
+	assert.True(t, cfg.LLMRetryOnTimeout)
 	assert.Equal(t, "", cfg.TavilyAPIKey)
 	assert.Equal(t, "https://api.tavily.com", cfg.TavilyBaseURL)
 	assert.Equal(t, 2, cfg.TownhallMaxParagraphs)
@@ -152,6 +156,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 1, cfg.FSMCompactionTailIterations)
 	assert.Equal(t, 65536, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 262144, cfg.FSMCompactionHardThresholdBytes)
+	assert.Equal(t, 5*time.Minute, cfg.FSMCompactionProbeTimeout)
+	assert.False(t, cfg.FSMCompactionPressureOnly)
 	assert.False(t, cfg.SystemOneEnabled())
 	assert.Equal(t, "", cfg.SystemOneBaseURL)
 	assert.Equal(t, "", cfg.SystemOneAPIKey)
@@ -914,6 +920,17 @@ func TestValidateBesedka(t *testing.T) {
 	})
 }
 
+func TestLLMRetryOnTimeoutFromEnv(t *testing.T) {
+	t.Setenv("LLM_RETRY_ON_TIMEOUT", "false")
+	cfg, err := LoadFromEnv()
+	require.NoError(t, err)
+	assert.False(t, cfg.LLMRetryOnTimeout)
+
+	t.Setenv("LLM_RETRY_ON_TIMEOUT", "maybe")
+	_, err = LoadFromEnv()
+	assert.ErrorContains(t, err, "for LLM_RETRY_ON_TIMEOUT")
+}
+
 func TestFSMCompactionConfig(t *testing.T) {
 	t.Run("custom values from env", func(t *testing.T) {
 		t.Setenv("FSM_COMPACTION_ENABLED", "false")
@@ -922,6 +939,8 @@ func TestFSMCompactionConfig(t *testing.T) {
 		t.Setenv("FSM_COMPACTION_TAIL_ITERATIONS", "2")
 		t.Setenv("FSM_COMPACTION_SOFT_THRESHOLD_BYTES", "32768")
 		t.Setenv("FSM_COMPACTION_HARD_THRESHOLD_BYTES", "131072")
+		t.Setenv("FSM_COMPACTION_PROBE_TIMEOUT", "12m30s")
+		t.Setenv("FSM_COMPACTION_PRESSURE_ONLY", "true")
 
 		cfg, err := LoadFromEnv()
 		require.NoError(t, err)
@@ -931,7 +950,20 @@ func TestFSMCompactionConfig(t *testing.T) {
 		assert.Equal(t, 2, cfg.FSMCompactionTailIterations)
 		assert.Equal(t, 32768, cfg.FSMCompactionSoftThresholdBytes)
 		assert.Equal(t, 131072, cfg.FSMCompactionHardThresholdBytes)
+		assert.Equal(t, 12*time.Minute+30*time.Second, cfg.FSMCompactionProbeTimeout)
+		assert.True(t, cfg.FSMCompactionPressureOnly)
 		require.NoError(t, cfg.Validate(false))
+	})
+
+	t.Run("invalid probe settings", func(t *testing.T) {
+		t.Setenv("FSM_COMPACTION_PROBE_TIMEOUT", "invalid")
+		_, err := LoadFromEnv()
+		assert.ErrorContains(t, err, "invalid duration for FSM_COMPACTION_PROBE_TIMEOUT")
+
+		t.Setenv("FSM_COMPACTION_PROBE_TIMEOUT", "7m")
+		t.Setenv("FSM_COMPACTION_PRESSURE_ONLY", "maybe")
+		_, err = LoadFromEnv()
+		assert.ErrorContains(t, err, "for FSM_COMPACTION_PRESSURE_ONLY")
 	})
 
 	t.Run("invalid boolean for FSM_COMPACTION_ENABLED", func(t *testing.T) {

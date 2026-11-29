@@ -72,14 +72,8 @@ func (c *Client) CreateEmbeddings(ctx context.Context, texts []string, model str
 			err = tErr
 		}
 
-		var timeoutErr *TimeoutError
-		if errors.As(err, &timeoutErr) {
-			if timeoutErr.Kind == TimeoutKindRequest {
-				return nil, timeoutErr
-			}
-			if timeoutErr.Kind == TimeoutKindFirstByte && attempt >= 1 {
-				return nil, timeoutErr
-			}
+		if timeoutErr := c.terminalTimeout(err, attempt); timeoutErr != nil {
+			return nil, timeoutErr
 		}
 
 		lastErr = err

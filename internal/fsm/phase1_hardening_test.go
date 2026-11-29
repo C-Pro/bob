@@ -210,11 +210,11 @@ func TestSystemOneStage2MalformedJSONRepairsOnceWithSharedDeadline(t *testing.T)
 			firstDeadline = deadline
 			return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Content: `{"should_compact":`}}}}, nil
 		}
-		assert.False(t, deadline.After(firstDeadline))
+		assert.Equal(t, firstDeadline, deadline)
 		assert.Contains(t, req.Messages[0].Content, "Repair it")
 		return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Content: `{"should_compact":true,"state":{"current_subgoal":"continue"}}`}}}}, nil
 	}}
-	decider := &systemOneCompactionDecider{s1Client: sidecar, llmClient: client}
+	decider := &systemOneCompactionDecider{s1Client: sidecar, llmClient: client, probeTimeout: 2 * time.Second}
 	result, err := decider.DecideCompaction(context.Background(), CompactionProbeInput{Run: &FSMRun{ID: "repair"}, Model: "model", TargetIter: 2})
 	require.NoError(t, err)
 	require.NotNil(t, result.State)
@@ -251,11 +251,78 @@ func TestSystemOneStage2MalformedJSONRepairsOnceWithSharedDeadline(t *testing.T)
 	assert.Equal(t, 1, calls)
 }
 
+func TestCompactionProbeTimeoutReachesLLM(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured time.Duration
+		want       time.Duration
+		gateChoice string
+	}{
+		{name: "default rubric", want: 5 * time.Minute},
+		{name: "configured rubric", configured: 7 * time.Minute, want: 7 * time.Minute},
+		{name: "configured summarizer", configured: 2 * time.Second, want: 2 * time.Second, gateChoice: "compact"},
+		{name: "configured fallback rubric", configured: 3 * time.Second, want: 3 * time.Second, gateChoice: "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store, run := newCompactionTestStoreAndRun(t, "probe_deadline", 3, 3)
+			var started time.Time
+			client := &stubFSMLLMClient{fn: func(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				assert.False(t, deadline.Before(started.Add(tc.want)))
+				assert.False(t, deadline.After(time.Now().Add(tc.want)))
+				return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{
+					Message: openai.ChatCompletionMessage{Content: `{"should_compact":false,"state":{"current_subgoal":"continue"}}`},
+				}}}, nil
+			}}
+			runner := NewToolLoopRunner(client, nil, "model")
+			cfg := DefaultCompactionConfig()
+			cfg.ProbeTimeout = tc.configured
+			runner.SetCompactionConfig(cfg)
+			if tc.gateChoice != "" {
+				runner.SetSystemOneClient(&mockSystemOneDecisionClient{compactionFn: func(context.Context, string, int) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+					if tc.gateChoice == "error" {
+						return nil, nil, errors.New("sidecar unavailable")
+					}
+					entry, response := makeCalibratedCompactionResult(tc.gateChoice, 0.02, 0.98)
+					return entry, response, nil
+				}})
+				runner.SetSystemOneConfig(SystemOneControlConfig{CompactionEnabled: true, FallbackOnError: true})
+			}
+			started = time.Now()
+			require.NoError(t, runner.maybeCompact(context.Background(), run, store, "model"))
+			assert.EqualValues(t, 1, client.calls.Load())
+		})
+	}
+}
+
+func TestCompactionPressureOnlyThresholds(t *testing.T) {
+	cfg := CompactionConfig{Enabled: true, PressureOnly: true, IntervalIterations: 3,
+		SoftThresholdBytes: 100, HardThresholdBytes: 200}
+	steps := []FSMStep{{Iteration: 1, Status: StepStatusCompleted}}
+	for _, tc := range []struct {
+		activeBytes int
+		want        compactionTriggerMode
+	}{
+		{99, compactionTriggerNone},
+		{100, compactionTriggerProbeRubric},
+		{199, compactionTriggerProbeRubric},
+		{200, compactionTriggerForceBackstop},
+	} {
+		mode, _ := evaluateCompactionTrigger(cfg, 10, 0, tc.activeBytes, steps)
+		assert.Equal(t, tc.want, mode, "active context bytes: %d", tc.activeBytes)
+	}
+
+	cfg.PressureOnly = false
+	mode, _ := evaluateCompactionTrigger(cfg, 10, 0, 99, steps)
+	assert.Equal(t, compactionTriggerProbeRubric, mode)
+}
+
 func TestCompactionProbeCooldownAndHardBytePrecedence(t *testing.T) {
 	_, store, run := newCompactionTestStoreAndRun(t, "cooldown", 3, 3)
 	ctx := context.Background()
 	config := CompactionConfig{Enabled: true, MinIterations: 2, IntervalIterations: 3, TailIterations: 1,
-		SoftThresholdBytes: 1, HardThresholdBytes: 1 << 20}
+		SoftThresholdBytes: 1, HardThresholdBytes: 1 << 20, PressureOnly: true}
 	calls := 0
 	runner := NewToolLoopRunner(nil, nil, "model")
 	runner.SetCompactionConfig(config)

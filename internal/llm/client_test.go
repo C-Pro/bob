@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -645,6 +646,7 @@ func TestCreateChatCompletion_FirstByteTimeoutRetriedOnce(t *testing.T) {
 		OpenAIBaseURL:       server.URL,
 		LLMRequestTimeout:   5 * time.Second,
 		LLMFirstByteTimeout: 100 * time.Millisecond,
+		LLMRetryOnTimeout:   true,
 	}
 
 	client := NewClient(cfg, nil)
@@ -669,6 +671,7 @@ func TestCreateChatCompletion_FirstByteTimeoutExhausted(t *testing.T) {
 		OpenAIBaseURL:       server.URL,
 		LLMRequestTimeout:   5 * time.Second,
 		LLMFirstByteTimeout: 100 * time.Millisecond,
+		LLMRetryOnTimeout:   true,
 	}
 
 	client := NewClient(cfg, nil)
@@ -681,6 +684,93 @@ func TestCreateChatCompletion_FirstByteTimeoutExhausted(t *testing.T) {
 	assert.Equal(t, 100*time.Millisecond, timeoutErr.Limit)
 	assert.Equal(t, "LLM API first-byte timeout (100ms): server did not return response headers within timeout", err.Error())
 	assert.Equal(t, int32(2), atomic.LoadInt32(&attempts), "first-byte timeout allows at most one retry (2 attempts total)")
+}
+
+type llmTestTransport func(*http.Request) (*http.Response, error)
+
+func (f llmTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRetryOnTimeoutDisabled(t *testing.T) {
+	calls := map[string]func(*Client) error{
+		"chat": func(client *Client) error {
+			_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{})
+			return err
+		},
+		"embeddings": func(client *Client) error {
+			_, err := client.CreateEmbeddings(context.Background(), []string{"hello"}, "embedding-model")
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				err  error
+				kind TimeoutKind
+			}{
+				{"first byte", errors.New("net/http: timeout awaiting response headers"), TimeoutKindFirstByte},
+				{"request", context.DeadlineExceeded, TimeoutKindRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					attempts := 0
+					client := NewClient(&config.Config{LLMRetryOnTimeout: false}, &http.Client{
+						Transport: llmTestTransport(func(*http.Request) (*http.Response, error) {
+							attempts++
+							return nil, tc.err
+						}),
+					})
+					var timeout *TimeoutError
+					require.ErrorAs(t, call(client), &timeout)
+					assert.Equal(t, tc.kind, timeout.Kind)
+					assert.Equal(t, 1, attempts)
+				})
+			}
+		})
+	}
+}
+
+func TestRetryOnTimeoutDisabledStillRetriesTransientErrors(t *testing.T) {
+	attempts := 0
+	client := NewClient(&config.Config{LLMRetryOnTimeout: false}, &http.Client{
+		Transport: llmTestTransport(func(*http.Request) (*http.Response, error) {
+			attempts++
+			record := httptest.NewRecorder()
+			switch attempts {
+			case 1:
+				return nil, syscall.ECONNREFUSED
+			case 2:
+				record.WriteHeader(http.StatusTooManyRequests)
+			case 3:
+				record.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				_, err := record.WriteString(`{"choices":[{"message":{"role":"assistant","content":"recovered"}}]}`)
+				require.NoError(t, err)
+			}
+			return record.Result(), nil
+		}),
+	})
+	response, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, "recovered", response.Choices[0].Message.Content)
+	assert.Equal(t, 4, attempts)
+}
+
+func TestCreateChatCompletion_RetryOnTimeoutDisabledWithCallerDeadline(t *testing.T) {
+	attempts := 0
+	client := NewClient(&config.Config{LLMRetryOnTimeout: false}, &http.Client{
+		Transport: llmTestTransport(func(req *http.Request) (*http.Response, error) {
+			attempts++
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, err := client.CreateChatCompletion(ctx, openai.ChatCompletionRequest{})
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 1, attempts)
 }
 
 func TestCreateEmbeddings_RequestTimeoutFailsImmediately(t *testing.T) {

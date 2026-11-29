@@ -211,6 +211,8 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 				TailIterations:     cfg.FSMCompactionTailIterations,
 				SoftThresholdBytes: cfg.FSMCompactionSoftThresholdBytes,
 				HardThresholdBytes: cfg.FSMCompactionHardThresholdBytes,
+				ProbeTimeout:       cfg.FSMCompactionProbeTimeout,
+				PressureOnly:       cfg.FSMCompactionPressureOnly,
 			}),
 			fsm.WithRunFinalizer(func(ctx context.Context, run *fsm.FSMRun) error {
 				var errs []error
