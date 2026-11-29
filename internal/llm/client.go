@@ -457,6 +457,15 @@ func (c *Client) formatAPIError(ctx context.Context, err error) error {
 	return fmt.Errorf("LLM API error: %w", err)
 }
 
+func (c *Client) terminalTimeout(err error, attempt int) *TimeoutError {
+	var timeoutErr *TimeoutError
+	if errors.As(err, &timeoutErr) && (!c.cfg.LLMRetryOnTimeout || timeoutErr.Kind == TimeoutKindRequest ||
+		(timeoutErr.Kind == TimeoutKindFirstByte && attempt >= 1)) {
+		return timeoutErr
+	}
+	return nil
+}
+
 // isRetryableError determines if an error from the OpenAI API is transient.
 func isRetryableError(err error) bool {
 	if err == nil {
@@ -464,16 +473,6 @@ func isRetryableError(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) {
 		return false
-	}
-
-	var te *TimeoutError
-	if errors.As(err, &te) {
-		if te.Kind == TimeoutKindRequest {
-			return false
-		}
-		if te.Kind == TimeoutKindFirstByte {
-			return true
-		}
 	}
 
 	var apiErr *openai.APIError
@@ -493,7 +492,7 @@ func isRetryableError(err error) bool {
 		return false
 	}
 
-	// Network / transport errors (including request timeouts when parent context is still active) are retryable
+	// Retry transient network and transport errors after handling timeouts separately.
 	return true
 }
 
@@ -539,14 +538,8 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req openai.ChatComple
 			err = tErr
 		}
 
-		var timeoutErr *TimeoutError
-		if errors.As(err, &timeoutErr) {
-			if timeoutErr.Kind == TimeoutKindRequest {
-				return nil, timeoutErr
-			}
-			if timeoutErr.Kind == TimeoutKindFirstByte && attempt >= 1 {
-				return nil, timeoutErr
-			}
+		if timeoutErr := c.terminalTimeout(err, attempt); timeoutErr != nil {
+			return nil, timeoutErr
 		}
 
 		lastErr = err

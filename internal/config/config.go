@@ -21,6 +21,9 @@ const DefaultUserAgent = "Besedka-Bot/1.0"
 // DefaultMaxAttachmentSizeBytes is the default maximum size for attachment downloads/uploads (25MB).
 const DefaultMaxAttachmentSizeBytes int64 = 25 * 1024 * 1024
 
+// DefaultCompactionProbeTimeout is the timeout for an LLM compaction probe.
+const DefaultCompactionProbeTimeout = 5 * time.Minute
+
 // System-1 (bob-s1) inference defaults and bounds.
 const (
 	DefaultSystemOneModel         = "bob-s1-0.8b"
@@ -44,6 +47,7 @@ type Config struct {
 	GeminiBaseURL                     string // Deprecated: backward-compatible fallback for OpenAIBaseURL
 	LLMRequestTimeout                 time.Duration
 	LLMFirstByteTimeout               time.Duration
+	LLMRetryOnTimeout                 bool
 	TownhallMaxParagraphs             int
 	DMMaxParagraphs                   int
 	MsgRingBufferSize                 int
@@ -107,6 +111,8 @@ type Config struct {
 	FSMCompactionTailIterations       int
 	FSMCompactionSoftThresholdBytes   int
 	FSMCompactionHardThresholdBytes   int
+	FSMCompactionProbeTimeout         time.Duration
+	FSMCompactionPressureOnly         bool
 	SystemOneBaseURL                  string
 	SystemOneAPIKey                   string
 	SystemOneModel                    string
@@ -228,6 +234,7 @@ func Defaults() *Config {
 		GeminiBaseURL:                     "https://generativelanguage.googleapis.com/v1beta/openai/",
 		LLMRequestTimeout:                 10 * time.Minute,
 		LLMFirstByteTimeout:               1 * time.Minute,
+		LLMRetryOnTimeout:                 true,
 		TavilyBaseURL:                     "https://api.tavily.com",
 		TownhallMaxParagraphs:             2,
 		DMMaxParagraphs:                   10,
@@ -280,6 +287,7 @@ func Defaults() *Config {
 		FSMCompactionTailIterations:       1,
 		FSMCompactionSoftThresholdBytes:   65536,
 		FSMCompactionHardThresholdBytes:   262144,
+		FSMCompactionProbeTimeout:         DefaultCompactionProbeTimeout,
 		SystemOneBaseURL:                  "",
 		SystemOneAPIKey:                   "",
 		SystemOneModel:                    DefaultSystemOneModel,
@@ -324,6 +332,11 @@ func LoadFromEnv() (*Config, error) {
 
 	cfg.LLMRequestTimeout = getEnvDurationOrDefault("LLM_REQUEST_TIMEOUT", getEnvDurationOrDefault("OPENAI_REQUEST_TIMEOUT", cfg.LLMRequestTimeout))
 	cfg.LLMFirstByteTimeout = getEnvDurationOrDefault("LLM_FIRST_BYTE_TIMEOUT", getEnvDurationOrDefault("OPENAI_FIRST_BYTE_TIMEOUT", cfg.LLMFirstByteTimeout))
+	llmRetryOnTimeout, err := getEnvBoolOrDefault("LLM_RETRY_ON_TIMEOUT", cfg.LLMRetryOnTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.LLMRetryOnTimeout = llmRetryOnTimeout
 
 	cfg.BotHandle = getEnvOrDefault("BOT_HANDLE", cfg.BotHandle)
 	cfg.TavilyAPIKey = getEnvOrDefault("TAVILY_API_KEY", "")
@@ -518,6 +531,18 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.FSMCompactionHardThresholdBytes = fsmCompactionHardBytes
+
+	fsmCompactionProbeTimeout, err := getEnvDurationStrict("FSM_COMPACTION_PROBE_TIMEOUT", cfg.FSMCompactionProbeTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FSMCompactionProbeTimeout = fsmCompactionProbeTimeout
+
+	fsmCompactionPressureOnly, err := getEnvBoolOrDefault("FSM_COMPACTION_PRESSURE_ONLY", cfg.FSMCompactionPressureOnly)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FSMCompactionPressureOnly = fsmCompactionPressureOnly
 
 	cfg.SystemOneBaseURL = strings.TrimSpace(os.Getenv("SYSTEM1_BASE_URL"))
 	cfg.SystemOneAPIKey = strings.TrimSpace(os.Getenv("SYSTEM1_API_KEY"))
@@ -767,6 +792,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if c.FSMCompactionHardThresholdBytes < c.FSMCompactionSoftThresholdBytes {
 		return fmt.Errorf("FSM_COMPACTION_HARD_THRESHOLD_BYTES (%d) cannot be less than FSM_COMPACTION_SOFT_THRESHOLD_BYTES (%d)", c.FSMCompactionHardThresholdBytes, c.FSMCompactionSoftThresholdBytes)
 	}
+	if err := c.validateCompactionProbeTimeout(); err != nil {
+		return err
+	}
 	if c.S3Bucket != "" && c.S3Endpoint == "" {
 		return errors.New("S3_BUCKET and S3_ENDPOINT must be set together")
 	}
@@ -808,6 +836,16 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	sbxCfg := c.SandboxConfig()
 	if err := sbxCfg.Validate(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (c *Config) validateCompactionProbeTimeout() error {
+	if c.FSMCompactionProbeTimeout < 0 {
+		return fmt.Errorf("invalid FSM compaction probe timeout: %v", c.FSMCompactionProbeTimeout)
+	}
+	if c.FSMCompactionProbeTimeout == 0 {
+		c.FSMCompactionProbeTimeout = DefaultCompactionProbeTimeout
 	}
 	return nil
 }

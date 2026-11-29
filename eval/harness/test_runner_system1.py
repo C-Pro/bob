@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for System-1 sidecar support in eval/harness/runner.py."""
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import threading
@@ -122,6 +124,48 @@ class RunnerSystemOneTest(unittest.TestCase):
         self.assertEqual(runner._extract_cli_value(argv, "--system1-url"), "http://127.0.0.1:8090/v1")
         self.assertEqual(runner._extract_cli_bool(argv, "--system1-fallback-on-error"), "true")
         self.assertEqual(runner._extract_cli_value(argv, "--limit"), "4")
+
+    def test_local_model_config_defaults_and_overrides(self):
+        args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)
+        default_yaml = runner.build_config_yaml(*args)
+        self.assertIn("  retry_on_timeout: true\n", default_yaml)
+        self.assertIn('  compaction_probe_timeout: "5m"\n', default_yaml)
+        self.assertIn("  compaction_pressure_only: false\n", default_yaml)
+
+        local_yaml = runner.build_config_yaml(
+            *args, retry_on_timeout=False, compaction_probe_timeout="12m", compaction_pressure_only=True,
+        )
+        self.assertIn("  retry_on_timeout: false\n", local_yaml)
+        self.assertIn('  compaction_probe_timeout: "12m"\n', local_yaml)
+        self.assertIn("  compaction_pressure_only: true\n", local_yaml)
+
+    def test_local_model_cli_flags_reach_task_runner(self):
+        cases = [
+            ([], (True, "5m", False)),
+            (["--retry-on-timeout=false", "--compaction-probe-timeout", "12m", "--compaction-pressure-only"],
+             (False, "12m", True)),
+            (["--retry-on-timeout", "true", "--compaction-probe-timeout=90s", "--compaction-pressure-only=false"],
+             (True, "90s", False)),
+        ]
+        for flags, (retry, timeout, pressure_only) in cases:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                manifest = Path(tmp) / "manifest.json"
+                manifest.write_text(json.dumps([{"task_id": "test-task"}]))
+                argv = ["runner.py", str(manifest), "--output-dir", str(Path(tmp) / "output"), *flags]
+                with (
+                    mock.patch.object(runner.sys, "argv", argv),
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch.object(
+                        runner, "run_single_task", return_value={"task_id": "test-task", "benchmark": "test"},
+                    ) as run_task,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    runner.main()
+
+                run_task.assert_called_once()
+                self.assertIs(run_task.call_args.kwargs["retry_on_timeout"], retry)
+                self.assertEqual(run_task.call_args.kwargs["compaction_probe_timeout"], timeout)
+                self.assertIs(run_task.call_args.kwargs["compaction_pressure_only"], pressure_only)
 
     def test_extract_and_summarize_telemetry(self):
         traj = {

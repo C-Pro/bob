@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"bob/internal/config"
 	"bob/internal/llm"
 	"bob/internal/trajectory"
 
@@ -17,7 +18,6 @@ import (
 )
 
 const (
-	compactionProbeTimeout  = 5 * time.Minute
 	maxProbeStepArgsBytes   = 512
 	maxProbeStepOutputBytes = 1024
 	maxProbePrevStateBytes  = 8192
@@ -46,6 +46,8 @@ type CompactionConfig struct {
 	TailIterations     int
 	SoftThresholdBytes int
 	HardThresholdBytes int
+	ProbeTimeout       time.Duration
+	PressureOnly       bool
 }
 
 // DefaultCompactionConfig returns the standard SelfCompact configuration matching internal/config defaults.
@@ -57,6 +59,7 @@ func DefaultCompactionConfig() CompactionConfig {
 		TailIterations:     1,
 		SoftThresholdBytes: 65536,
 		HardThresholdBytes: 262144,
+		ProbeTimeout:       config.DefaultCompactionProbeTimeout,
 	}
 }
 
@@ -296,7 +299,7 @@ func evaluateCompactionTrigger(
 		return compactionTriggerNone, 0
 	}
 
-	if (currentIter-prevCompactedIter) >= cfg.IntervalIterations || activeBytes >= cfg.SoftThresholdBytes {
+	if activeBytes >= cfg.SoftThresholdBytes || (!cfg.PressureOnly && currentIter-prevCompactedIter >= cfg.IntervalIterations) {
 		return compactionTriggerProbeRubric, targetIter
 	}
 
@@ -714,20 +717,27 @@ func (a compactionStepAliases) remapStateSourceStepIDs(state *CompactedTaskState
 }
 
 type llmCompactionDecider struct {
-	client LLMClient
+	client       LLMClient
+	probeTimeout time.Duration
 }
 
 func (d *llmCompactionDecider) DecideCompaction(ctx context.Context, input CompactionProbeInput) (*CompactionProbeResult, error) {
-	return runCompactionLLMQuery(ctx, d.client, selfCompactRubricSystemPrompt, input)
+	probeCtx, cancel := newCompactionProbeContext(ctx, d.probeTimeout)
+	defer cancel()
+	return runCompactionLLMQuery(probeCtx, d.client, selfCompactRubricSystemPrompt, input)
+}
+
+func newCompactionProbeContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = config.DefaultCompactionProbeTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt string, input CompactionProbeInput) (*CompactionProbeResult, error) {
 	if client == nil {
 		return nil, fmt.Errorf("llm client is not configured for compaction decider")
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, compactionProbeTimeout)
-	defer cancel()
 
 	userPrompt, aliases := renderFullCompactionPromptWithAliases(input)
 
@@ -746,7 +756,7 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 		},
 	}
 
-	resp, err := client.CreateChatCompletion(probeCtx, req)
+	resp, err := client.CreateChatCompletion(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -835,6 +845,7 @@ type systemOneCompactionDecider struct {
 	llmClient       LLMClient
 	fallbackDecider CompactionDecider
 	cfg             SystemOneControlConfig
+	probeTimeout    time.Duration
 }
 
 func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input CompactionProbeInput) (*CompactionProbeResult, error) {
@@ -847,7 +858,7 @@ func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input
 
 	fallback := d.fallbackDecider
 	if fallback == nil {
-		fallback = &llmCompactionDecider{client: d.llmClient}
+		fallback = &llmCompactionDecider{client: d.llmClient, probeTimeout: d.probeTimeout}
 	}
 
 	rendered := RenderSystemOneCompactionState(input)
@@ -944,7 +955,7 @@ func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input
 	}
 
 	sumStart := time.Now()
-	sumCtx, cancel := context.WithTimeout(ctx, compactionProbeTimeout)
+	sumCtx, cancel := newCompactionProbeContext(ctx, d.probeTimeout)
 	defer cancel()
 	sumRes, sumErr := runCompactionLLMQuery(sumCtx, d.llmClient, selfCompactSummarizerSystemPrompt, input)
 	if errors.Is(sumErr, errMalformedCompactionJSON) && sumCtx.Err() == nil {
@@ -1319,13 +1330,14 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 	}
 
 	if decider == nil {
-		baseDecider := CompactionDecider(&llmCompactionDecider{client: r.llmClient})
+		baseDecider := CompactionDecider(&llmCompactionDecider{client: r.llmClient, probeTimeout: cfg.ProbeTimeout})
 		if s1Client != nil && s1Cfg.CompactionEnabled {
 			decider = &systemOneCompactionDecider{
 				s1Client:        s1Client,
 				llmClient:       r.llmClient,
 				fallbackDecider: baseDecider,
 				cfg:             s1Cfg,
+				probeTimeout:    cfg.ProbeTimeout,
 			}
 		} else {
 			decider = baseDecider

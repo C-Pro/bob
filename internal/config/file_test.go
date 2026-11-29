@@ -127,6 +127,7 @@ llm:
   base_url: "https://custom.openai.api/v1/"
   request_timeout: "12m"
   first_byte_timeout: "2m"
+  retry_on_timeout: false
   embedding_model: "custom-embed"
   embedding_precision: "fp32"
 
@@ -171,6 +172,8 @@ fsm:
   compaction_tail_iterations: 2
   compaction_soft_threshold_bytes: 32768
   compaction_hard_threshold_bytes: 131072
+  compaction_probe_timeout: "9m"
+  compaction_pressure_only: true
 `
 
 	require.NoError(t, os.WriteFile(cfgFile, []byte(content), 0600))
@@ -186,6 +189,7 @@ fsm:
 	assert.Equal(t, "https://custom.openai.api/v1/", cfg.OpenAIBaseURL)
 	assert.Equal(t, 12*time.Minute, cfg.LLMRequestTimeout)
 	assert.Equal(t, 2*time.Minute, cfg.LLMFirstByteTimeout)
+	assert.False(t, cfg.LLMRetryOnTimeout)
 	assert.Equal(t, "custom-embed", cfg.EmbeddingModel)
 	assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
 
@@ -229,6 +233,8 @@ fsm:
 	assert.Equal(t, 2, cfg.FSMCompactionTailIterations)
 	assert.Equal(t, 32768, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 131072, cfg.FSMCompactionHardThresholdBytes)
+	assert.Equal(t, 9*time.Minute, cfg.FSMCompactionProbeTimeout)
+	assert.True(t, cfg.FSMCompactionPressureOnly)
 
 	// Passes ValidateCLI
 	assert.NoError(t, cfg.ValidateCLI())
@@ -357,9 +363,14 @@ func TestValidateCLI(t *testing.T) {
 		assert.ErrorContains(t, c.ValidateCLI(), "invalid LLM first byte timeout")
 
 		c.LLMFirstByteTimeout = 0
+		c.FSMCompactionProbeTimeout = -time.Second
+		assert.ErrorContains(t, c.ValidateCLI(), "invalid FSM compaction probe timeout")
+
+		c.FSMCompactionProbeTimeout = 0
 		require.NoError(t, c.ValidateCLI())
 		assert.Equal(t, 10*time.Minute, c.LLMRequestTimeout)
 		assert.Equal(t, 1*time.Minute, c.LLMFirstByteTimeout)
+		assert.Equal(t, 5*time.Minute, c.FSMCompactionProbeTimeout)
 	})
 }
 
