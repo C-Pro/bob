@@ -15,6 +15,7 @@ import (
 	"bob/internal/sandbox"
 	"bob/internal/tools/tavily"
 	"bob/internal/tools/webfetch"
+	"bob/internal/tools/websearch"
 
 	openai "github.com/sashabaranov/go-openai"
 )
@@ -84,6 +85,7 @@ func ChatSessionFromContext(ctx context.Context) (ChatSessionContext, bool) {
 // Registry manages available LLM tool definitions and executes tool calls.
 type Registry struct {
 	tavilyClient                   *tavily.Client
+	webSearchService               *websearch.Service
 	memoryManager                  *memory.Manager
 	sandboxManager                 *sandbox.Manager
 	attachmentClient               AttachmentClient
@@ -134,6 +136,12 @@ func NewRegistry(tavilyClient *tavily.Client, memoryManager *memory.Manager, san
 // SetMemoryManager updates the memory manager.
 func (r *Registry) SetMemoryManager(m *memory.Manager) {
 	r.memoryManager = m
+}
+
+// SetWebSearchService configures the resilient multi-provider web search service.
+// This method is initialization-only and must be called before concurrent Execute invocations.
+func (r *Registry) SetWebSearchService(svc *websearch.Service) {
+	r.webSearchService = svc
 }
 
 // SetSandboxManager updates the sandbox manager.
@@ -218,7 +226,7 @@ func (r *Registry) initToolDefinitions() {
 			},
 			"max_results": map[string]interface{}{
 				"type":        "integer",
-				"description": "Maximum number of search results to return (1-5, default 5).",
+				"description": "Maximum number of search results to return (1-20, default 5).",
 			},
 		},
 		"required": []string{"query"},
@@ -372,7 +380,7 @@ func (r *Registry) initToolDefinitions() {
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        "web_search",
-				Description: "Search the live web for current information, news, documentation, and facts using Tavily search. When using results from this tool in your response, always cite sources and include the original markdown links [Title](URL) provided in the search results.",
+				Description: "Search the live web for current information, news, documentation, and facts. When using results from this tool in your response, always cite sources and include the original markdown links [Title](URL) provided in the search results.",
 				Parameters:  webSearchSchema,
 			},
 		},
@@ -965,10 +973,6 @@ func truncateUTF8String(s string, maxBytes int) string {
 }
 
 func (r *Registry) executeWebSearch(ctx context.Context, argsJSON string) (string, error) {
-	if r.tavilyClient == nil {
-		return "", ClassifyWebSearchError(errors.New("tavily client is not configured"))
-	}
-
 	var args WebSearchArgs
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return "", ClassifyWebSearchError(fmt.Errorf("failed to parse arguments: %w", err))
@@ -979,22 +983,69 @@ func (r *Registry) executeWebSearch(ctx context.Context, argsJSON string) (strin
 		return "", ClassifyWebSearchError(errors.New("query cannot be empty"))
 	}
 
+	searchDepth := strings.ToLower(strings.TrimSpace(args.SearchDepth))
+	if searchDepth != "" && searchDepth != "basic" && searchDepth != "advanced" {
+		return "", ClassifyWebSearchError(fmt.Errorf("invalid search_depth %q: must be 'basic' or 'advanced'", args.SearchDepth))
+	}
+
+	maxResults := args.MaxResults
+	if maxResults <= 0 {
+		maxResults = websearch.DefaultMaxResults
+	} else if maxResults > websearch.MaxAllowedResults {
+		maxResults = websearch.MaxAllowedResults
+	}
+
+	if r.webSearchService != nil {
+		resp, err := r.webSearchService.Search(ctx, websearch.SearchRequest{
+			Query:       args.Query,
+			SearchDepth: searchDepth,
+			MaxResults:  maxResults,
+		})
+		if err != nil {
+			return "", ClassifyWebSearchError(fmt.Errorf("search error: %w", err))
+		}
+
+		payload := map[string]interface{}{
+			"query":       resp.Query,
+			"answer":      resp.Answer,
+			"results":     resp.Results,
+			"provider":    resp.Provider,
+			"coverage":    resp.Coverage,
+			"instruction": "When presenting these search findings to the user, cite your sources with original markdown links [Title](URL) from the results.",
+		}
+		if resp.FallbackReason != "" {
+			payload["fallback_reason"] = resp.FallbackReason
+		}
+
+		respBytes, err := json.Marshal(payload)
+		if err != nil {
+			return "", ClassifyWebSearchError(fmt.Errorf("failed to format search response: %w", err))
+		}
+		return string(respBytes), nil
+	}
+
+	if r.tavilyClient == nil {
+		return "", ClassifyWebSearchError(errors.New("web search is not configured"))
+	}
+
 	req := tavily.SearchRequest{
 		Query:         args.Query,
-		SearchDepth:   args.SearchDepth,
-		MaxResults:    args.MaxResults,
+		SearchDepth:   searchDepth,
+		MaxResults:    maxResults,
 		IncludeAnswer: true,
 	}
 
 	resp, err := r.tavilyClient.Search(ctx, req)
 	if err != nil {
-		return "", ClassifyWebSearchError(fmt.Errorf("search error: %w", err))
+		return "", sanitizeTavilyToolError("web_search", "search error", err)
 	}
 
 	payload := map[string]interface{}{
 		"query":       resp.Query,
 		"answer":      resp.Answer,
 		"results":     resp.Results,
+		"provider":    websearch.ProviderTavily,
+		"coverage":    websearch.CoverageWeb,
 		"instruction": "When presenting these search findings to the user, cite your sources with original markdown links [Title](URL) from the results.",
 	}
 
@@ -1004,6 +1055,17 @@ func (r *Registry) executeWebSearch(ctx context.Context, argsJSON string) (strin
 	}
 
 	return string(respBytes), nil
+}
+
+func sanitizeTavilyToolError(toolName, prefix string, err error) error {
+	var apiErr *tavily.APIError
+	if errors.As(err, &apiErr) {
+		return NewToolError(toolName, fmt.Errorf("%s: upstream status %d", prefix, apiErr.StatusCode), apiErr.IsRetryable())
+	}
+	if toolName == "web_fetch" {
+		return ClassifyWebFetchError(fmt.Errorf("%s: %w", prefix, err))
+	}
+	return ClassifyWebSearchError(fmt.Errorf("%s: %w", prefix, err))
 }
 
 func (r *Registry) executeWebFetch(ctx context.Context, argsJSON string) (string, error) {
@@ -1041,12 +1103,12 @@ func (r *Registry) executeFetchExtractMode(ctx context.Context, targetURL string
 
 	resp, err := r.tavilyClient.Extract(ctx, targetURL)
 	if err != nil {
-		return "", ClassifyWebFetchError(fmt.Errorf("extract error: %w", err))
+		return "", sanitizeTavilyToolError("web_fetch", "extract error", err)
 	}
 
 	if len(resp.Results) == 0 {
 		if len(resp.FailedResults) > 0 {
-			return "", ClassifyWebFetchError(fmt.Errorf("extract failed for url %s: %s", resp.FailedResults[0].URL, resp.FailedResults[0].Error))
+			return "", ClassifyWebFetchError(errors.New("extract failed for requested url"))
 		}
 		return "", ClassifyWebFetchError(fmt.Errorf("no content extracted from %s", targetURL))
 	}

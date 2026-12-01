@@ -141,13 +141,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	usableSearchProviders := cfg.UsableWebSearchProviders()
 	slog.Info("configuration loaded",
 		"botHandle", cfg.BotHandle,
 		"besedkaURL", cfg.BesedkaURL,
 		"openAIModel", cfg.OpenAIModel,
 		"openAIBaseURL", cfg.OpenAIBaseURL,
 		"embeddingModel", cfg.EmbeddingModel,
-		"webSearchEnabled", cfg.TavilyAPIKey != "",
+		"webSearchEnabled", len(usableSearchProviders) > 0,
+		"webSearchProviders", usableSearchProviders,
 		"townhallMaxParagraphs", cfg.TownhallMaxParagraphs,
 		"dmMaxParagraphs", cfg.DMMaxParagraphs,
 		"msgRingBufferSize", cfg.MsgRingBufferSize,

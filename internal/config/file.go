@@ -93,8 +93,12 @@ type fileConfig struct {
 		GeminiBaseURL *string `yaml:"gemini_base_url,omitempty"`
 	} `yaml:"llm"`
 	Web struct {
-		TavilyAPIKey  *string `yaml:"tavily_api_key"`
-		TavilyBaseURL *string `yaml:"tavily_base_url"`
+		TavilyAPIKey            *string        `yaml:"tavily_api_key"`
+		TavilyBaseURL           *string        `yaml:"tavily_base_url"`
+		SearXNGURL              *string        `yaml:"searxng_url"`
+		WebSearchProviders      *[]string      `yaml:"web_search_providers"`
+		TavilyQuotaCooldown     *time.Duration `yaml:"tavily_quota_cooldown"`
+		TavilyRateLimitCooldown *time.Duration `yaml:"tavily_rate_limit_cooldown"`
 	} `yaml:"web"`
 	DataDir *string `yaml:"data_dir"`
 	CLI     struct {
@@ -277,10 +281,33 @@ func LoadFromFile(path string) (*Config, error) {
 
 	// 2. Web Settings
 	if fc.Web.TavilyAPIKey != nil {
-		cfg.TavilyAPIKey = *fc.Web.TavilyAPIKey
+		cfg.TavilyAPIKey = strings.TrimSpace(*fc.Web.TavilyAPIKey)
 	}
 	if fc.Web.TavilyBaseURL != nil {
-		cfg.TavilyBaseURL = strings.TrimSuffix(*fc.Web.TavilyBaseURL, "/")
+		cfg.TavilyBaseURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.TavilyBaseURL), "/")
+	}
+	if fc.Web.SearXNGURL != nil {
+		cfg.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.SearXNGURL), "/")
+	}
+	if fc.Web.WebSearchProviders != nil {
+		cfg.webSearchProvidersExplicit = true
+		copied := make([]string, len(*fc.Web.WebSearchProviders))
+		for i, p := range *fc.Web.WebSearchProviders {
+			copied[i] = strings.ToLower(strings.TrimSpace(p))
+		}
+		cfg.WebSearchProviders = copied
+	}
+	if fc.Web.TavilyQuotaCooldown != nil {
+		cfg.TavilyQuotaCooldown = *fc.Web.TavilyQuotaCooldown
+		if *fc.Web.TavilyQuotaCooldown <= 0 {
+			cfg.tavilyQuotaExplicitInvalid = true
+		}
+	}
+	if fc.Web.TavilyRateLimitCooldown != nil {
+		cfg.TavilyRateLimitCooldown = *fc.Web.TavilyRateLimitCooldown
+		if *fc.Web.TavilyRateLimitCooldown <= 0 {
+			cfg.tavilyRateExplicitInvalid = true
+		}
 	}
 
 	// 3. DataDir
@@ -540,6 +567,9 @@ func (c *Config) ValidateCLI() error {
 	if err := c.validateSystemOne(); err != nil {
 		return err
 	}
+	if err := c.validateWebSearch(); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -577,8 +607,12 @@ llm:
 #   fallback_on_error: true
 
 web:
-  # tavily_api_key: "" # Optional: enables web_search tool (web_fetch is always available)
+  # tavily_api_key: "" # Optional primary web_search provider (also enables web_fetch extract mode)
   # tavily_base_url: "https://api.tavily.com"
+  # searxng_url: "" # Optional self-hosted SearXNG JSON instance (e.g. "http://127.0.0.1:8088")
+  # web_search_providers: ["tavily", "searxng", "wikipedia"]
+  # tavily_quota_cooldown: "30m"
+  # tavily_rate_limit_cooldown: "60s"
 
 # data_dir: "~/.local/share/bob"
 

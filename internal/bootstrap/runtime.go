@@ -24,6 +24,7 @@ import (
 	"bob/internal/sandbox/docker"
 	"bob/internal/tools"
 	"bob/internal/tools/tavily"
+	"bob/internal/tools/websearch"
 
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 )
@@ -41,17 +42,18 @@ type Options struct {
 
 // Runtime contains the shared core agent subsystems instantiated and wired together.
 type Runtime struct {
-	Config          *config.Config
-	HTTPClient      *http.Client
-	LLMClient       *llm.Client
-	SystemOneClient *llm.SystemOneClient
-	MemoryManager   *memory.Manager
-	StoreProvider   *agentstore.MemoryStoreProvider
-	ToolsRegistry   *tools.Registry
-	SandboxManager  *sandbox.Manager
-	FSMEngine       *fsm.Engine
-	AgentEngine     *agent.Engine
-	SessionLocker   *agent.SessionLocker
+	Config           *config.Config
+	HTTPClient       *http.Client
+	LLMClient        *llm.Client
+	SystemOneClient  *llm.SystemOneClient
+	MemoryManager    *memory.Manager
+	StoreProvider    *agentstore.MemoryStoreProvider
+	ToolsRegistry    *tools.Registry
+	WebSearchService *websearch.Service
+	SandboxManager   *sandbox.Manager
+	FSMEngine        *fsm.Engine
+	AgentEngine      *agent.Engine
+	SessionLocker    *agent.SessionLocker
 
 	closeOnce sync.Once
 	closeErr  error
@@ -161,11 +163,14 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	}
 
 	var tavilyClient *tavily.Client
-	if cfg.TavilyAPIKey != "" {
-		tavilyClient = tavily.NewClient(cfg.TavilyAPIKey, cfg.TavilyBaseURL, httpClient)
+	if apiKey := strings.TrimSpace(cfg.TavilyAPIKey); apiKey != "" {
+		tavilyClient = tavily.NewClient(apiKey, cfg.TavilyBaseURL, httpClient)
 	}
 
+	webSearchService := buildWebSearchService(cfg, tavilyClient, httpClient)
+
 	toolsRegistry := tools.NewRegistry(tavilyClient, memoryManager, sandboxManager)
+	toolsRegistry.SetWebSearchService(webSearchService)
 	toolsRegistry.SetSchedulerStoreProvider(storeProvider)
 	toolsRegistry.SetKnowledgeStoreProvider(storeProvider)
 	toolsRegistry.SetKnowledgeSearcherProvider(storeProvider)
@@ -300,17 +305,18 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	}
 
 	return &Runtime{
-		Config:          cfg,
-		HTTPClient:      httpClient,
-		LLMClient:       llmClient,
-		SystemOneClient: systemOneClient,
-		MemoryManager:   memoryManager,
-		StoreProvider:   storeProvider,
-		ToolsRegistry:   toolsRegistry,
-		SandboxManager:  sandboxManager,
-		FSMEngine:       fsmEngine,
-		AgentEngine:     agentEngine,
-		SessionLocker:   sessionLocker,
+		Config:           cfg,
+		HTTPClient:       httpClient,
+		LLMClient:        llmClient,
+		SystemOneClient:  systemOneClient,
+		MemoryManager:    memoryManager,
+		StoreProvider:    storeProvider,
+		ToolsRegistry:    toolsRegistry,
+		WebSearchService: webSearchService,
+		SandboxManager:   sandboxManager,
+		FSMEngine:        fsmEngine,
+		AgentEngine:      agentEngine,
+		SessionLocker:    sessionLocker,
 	}, nil
 }
 
@@ -371,4 +377,41 @@ func (r *Runtime) Close() error {
 		}
 	})
 	return r.closeErr
+}
+
+func buildWebSearchService(cfg *config.Config, tavilyClient *tavily.Client, httpClient *http.Client) *websearch.Service {
+	providerNames := cfg.WebSearchProviders
+	if providerNames == nil {
+		// Uninitialized Config structs (e.g. raw struct literals in unit tests) only wire
+		// explicitly configured keyed/self-hosted providers instead of reaching live public fallbacks.
+		// Production/CLI configs loaded via Defaults(), LoadFromEnv(), LoadFromFile(), or Validate()
+		// populate WebSearchProviders explicitly.
+		providerNames = []string{config.WebSearchProviderTavily, config.WebSearchProviderSearXNG}
+	}
+
+	providers := make([]websearch.SearchProvider, 0, len(providerNames))
+	for _, rawName := range providerNames {
+		switch strings.ToLower(strings.TrimSpace(rawName)) {
+		case config.WebSearchProviderTavily:
+			if tavilyClient != nil {
+				providers = append(providers, websearch.NewTavilyProvider(tavilyClient, websearch.TavilyProviderConfig{
+					QuotaCooldown:     cfg.TavilyQuotaCooldown,
+					RateLimitCooldown: cfg.TavilyRateLimitCooldown,
+				}))
+			}
+		case config.WebSearchProviderSearXNG:
+			if baseURL := strings.TrimSpace(cfg.SearXNGURL); baseURL != "" {
+				providers = append(providers, websearch.NewSearXNGProvider(websearch.SearXNGConfig{
+					BaseURL:    baseURL,
+					HTTPClient: httpClient,
+				}))
+			}
+		case config.WebSearchProviderWikipedia:
+			providers = append(providers, websearch.NewWikipediaProvider(websearch.WikipediaConfig{
+				HTTPClient: httpClient,
+			}))
+		}
+	}
+
+	return websearch.NewService(providers, websearch.ServiceConfig{})
 }

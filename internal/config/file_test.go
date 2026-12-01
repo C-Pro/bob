@@ -750,3 +750,62 @@ system1:
 		assert.Equal(t, DefaultSystemOneLoopGuardMode, cfg.SystemOneLoopGuardMode)
 	})
 }
+
+func TestWebSearchConfigYAML(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("valid_web_fields", func(t *testing.T) {
+		yamlContent := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+web:
+  tavily_api_key: "  tvly-123  "
+  searxng_url: "http://127.0.0.1:8088/search-base/"
+  web_search_providers: ["searxng", "wikipedia"]
+  tavily_quota_cooldown: "1h"
+  tavily_rate_limit_cooldown: "2m"
+`
+		f := filepath.Join(tempDir, "web_valid.yaml")
+		require.NoError(t, os.WriteFile(f, []byte(yamlContent), 0600))
+		cfg, err := LoadFromFile(f)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.Equal(t, "tvly-123", cfg.TavilyAPIKey)
+		assert.Equal(t, "http://127.0.0.1:8088/search-base", cfg.SearXNGURL)
+		assert.Equal(t, []string{"searxng", "wikipedia"}, cfg.WebSearchProviders)
+		assert.Equal(t, time.Hour, cfg.TavilyQuotaCooldown)
+		assert.Equal(t, 2*time.Minute, cfg.TavilyRateLimitCooldown)
+	})
+
+	t.Run("explicit_empty_providers", func(t *testing.T) {
+		yamlContent := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+web:
+  web_search_providers: []
+`
+		f := filepath.Join(tempDir, "web_empty_providers.yaml")
+		require.NoError(t, os.WriteFile(f, []byte(yamlContent), 0600))
+		cfg, err := LoadFromFile(f)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.Empty(t, cfg.WebSearchProviders)
+	})
+
+	t.Run("explicit_zero_cooldown_rejected", func(t *testing.T) {
+		yamlContent := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+web:
+  tavily_quota_cooldown: "0s"
+`
+		f := filepath.Join(tempDir, "web_zero_cooldown.yaml")
+		require.NoError(t, os.WriteFile(f, []byte(yamlContent), 0600))
+		cfg, err := LoadFromFile(f)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "invalid tavily_quota_cooldown")
+	})
+}

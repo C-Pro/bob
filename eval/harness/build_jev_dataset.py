@@ -913,9 +913,9 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
                     if row["split"] == split:
                         handle.write(compact_json(row) + "\n")
     stats["recall"] = {"source_events": sum(s["tool_name"] == "recall_task_history" for r in records for s in ordered_steps(r)),
-                       "linked_count": sum(r["recall_linked_count"] for r in rows["compaction"]),
-                       "compactions_paginated": sum(r["recall_paginated"] for r in rows["compaction"]),
-                       "compactions_empty": sum(r["recall_empty"] for r in rows["compaction"])}
+                       "linked_count": sum(r.get("recall_linked_count", 0) for r in rows["compaction"]),
+                       "compactions_paginated": sum(bool(r.get("recall_paginated", False)) for r in rows["compaction"]),
+                       "compactions_empty": sum(bool(r.get("recall_empty", False)) for r in rows["compaction"])}
     stats["loop_raw_actions"] = dict(Counter(r["raw_detect_loop_action"] for r in rows["loop_guard"]))
     stats["loop_progress_filtered_count"] = sum(r["label"] != r["raw_detect_loop_action"] for r in rows["loop_guard"])
     with (output_dir / "excluded.jsonl").open("w") as handle:

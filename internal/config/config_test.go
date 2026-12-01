@@ -1337,3 +1337,83 @@ func TestSystemOneValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestWebSearchConfigEnvAndValidation(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg := Defaults()
+		require.NoError(t, cfg.Validate(false))
+		assert.Equal(t, DefaultWebSearchProviders, cfg.WebSearchProviders)
+		assert.Equal(t, DefaultTavilyQuotaCooldown, cfg.TavilyQuotaCooldown)
+		assert.Equal(t, DefaultTavilyRateLimitCooldown, cfg.TavilyRateLimitCooldown)
+		assert.Empty(t, cfg.SearXNGURL)
+	})
+
+	t.Run("env_overrides", func(t *testing.T) {
+		t.Setenv("SEARXNG_URL", "http://127.0.0.1:8088/sub/")
+		t.Setenv("WEB_SEARCH_PROVIDERS", "searxng, wikipedia")
+		t.Setenv("TAVILY_QUOTA_COOLDOWN", "45m")
+		t.Setenv("TAVILY_RATE_LIMIT_COOLDOWN", "90s")
+
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate(false))
+		assert.Equal(t, "http://127.0.0.1:8088/sub", cfg.SearXNGURL)
+		assert.Equal(t, []string{"searxng", "wikipedia"}, cfg.WebSearchProviders)
+		assert.Equal(t, 45*time.Minute, cfg.TavilyQuotaCooldown)
+		assert.Equal(t, 90*time.Second, cfg.TavilyRateLimitCooldown)
+	})
+
+	t.Run("env_explicit_empty_providers", func(t *testing.T) {
+		t.Setenv("WEB_SEARCH_PROVIDERS", "")
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate(false))
+		assert.Empty(t, cfg.WebSearchProviders)
+	})
+
+	t.Run("validation_errors", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+			errSub string
+		}{
+			{
+				name:   "invalid searxng scheme",
+				mutate: func(c *Config) { c.SearXNGURL = "ftp://example.com" },
+				errSub: "invalid searxng_url",
+			},
+			{
+				name:   "unknown provider",
+				mutate: func(c *Config) { c.WebSearchProviders = []string{"tavily", "bing"} },
+				errSub: "unknown web_search provider",
+			},
+			{
+				name:   "removed ddg_html provider rejected",
+				mutate: func(c *Config) { c.WebSearchProviders = []string{"tavily", "ddg_html"} },
+				errSub: "unknown web_search provider",
+			},
+			{
+				name:   "duplicate provider",
+				mutate: func(c *Config) { c.WebSearchProviders = []string{"tavily", "tavily"} },
+				errSub: "duplicate web_search provider",
+			},
+			{
+				name:   "negative quota cooldown",
+				mutate: func(c *Config) { c.TavilyQuotaCooldown = -5 * time.Second },
+				errSub: "invalid tavily_quota_cooldown",
+			},
+			{
+				name:   "negative rate limit cooldown",
+				mutate: func(c *Config) { c.TavilyRateLimitCooldown = -1 * time.Second },
+				errSub: "invalid tavily_rate_limit_cooldown",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Defaults()
+				tc.mutate(cfg)
+				assert.ErrorContains(t, cfg.Validate(false), tc.errSub)
+			})
+		}
+	})
+}

@@ -17,6 +17,7 @@ import (
 	"bob/internal/models"
 	"bob/internal/sandbox"
 	"bob/internal/tools/tavily"
+	"bob/internal/tools/websearch"
 
 	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
@@ -355,6 +356,72 @@ func TestExecuteEmptyQuery(t *testing.T) {
 
 	_, err := registry.Execute(context.Background(), "web_search", `{"query": ""}`)
 	assert.ErrorContains(t, err, "query cannot be empty")
+}
+
+func TestExecuteWebSearchWithFallbackServiceAndValidation(t *testing.T) {
+	wikiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "20", r.URL.Query().Get("srlimit"))
+		_, _ = w.Write([]byte(`{"query":{"search":[{"pageid":7,"title":"Wiki Hit","snippet":"Snippet text"}]}}`))
+	}))
+	defer wikiSrv.Close()
+
+	// Nil tavilyClient: web_search must still work via injected websearch.Service
+	registry := NewRegistry(nil, nil)
+	svc := websearch.NewService([]websearch.SearchProvider{
+		websearch.NewWikipediaProvider(websearch.WikipediaConfig{
+			Endpoint:    wikiSrv.URL,
+			HTTPClient:  wikiSrv.Client(),
+			MinInterval: -1,
+		}),
+	}, websearch.ServiceConfig{})
+	registry.SetWebSearchService(svc)
+
+	// Validation happens before provider selection even when tavilyClient is nil
+	_, err := registry.Execute(context.Background(), "web_search", `{"query": "ok", "search_depth": "ultra"}`)
+	assert.ErrorContains(t, err, "invalid search_depth")
+
+	// max_results > 20 clamped to 20; normalized fields returned
+	out, err := registry.Execute(context.Background(), "web_search", `{"query": "  test query  ", "max_results": 99}`)
+	require.NoError(t, err)
+
+	var payload map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(out), &payload))
+	assert.Equal(t, "test query", payload["query"])
+	assert.Equal(t, websearch.ProviderWikipedia, payload["provider"])
+	assert.Equal(t, websearch.CoverageWikipediaOnly, payload["coverage"])
+	assert.Equal(t, "", payload["answer"])
+	assert.NotContains(t, payload, "fallback_reason")
+}
+
+func TestRegistrySanitizesUpstreamTavilyErrorBodies(t *testing.T) {
+	secretMarker := "tvly-secret-echo-12345"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(tavily.StatusPlanLimitExceeded)
+		_, _ = w.Write([]byte(`{"detail":"quota exceeded for key ` + secretMarker + `"}`))
+	}))
+	defer ts.Close()
+
+	registry := NewRegistry(tavily.NewClient("test-key", ts.URL, ts.Client()), nil)
+
+	_, searchErr := registry.Execute(context.Background(), "web_search", `{"query":"hello"}`)
+	require.Error(t, searchErr)
+	assert.NotContains(t, searchErr.Error(), secretMarker)
+	assert.Contains(t, searchErr.Error(), "432")
+
+	_, fetchErr := registry.Execute(context.Background(), "web_fetch", `{"url":"https://example.com","mode":"extract"}`)
+	require.Error(t, fetchErr)
+	assert.NotContains(t, fetchErr.Error(), secretMarker)
+	assert.Contains(t, fetchErr.Error(), "432")
+
+	// Also verify HTTP 200 failed_results does not leak raw upstream error text
+	failedResSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[],"failed_results":[{"url":"https://example.com","error":"leaked ` + secretMarker + `"}]}`))
+	}))
+	defer failedResSrv.Close()
+	registry2 := NewRegistry(tavily.NewClient("test-key", failedResSrv.URL, failedResSrv.Client()), nil)
+	_, failedFetchErr := registry2.Execute(context.Background(), "web_fetch", `{"url":"https://example.com","mode":"extract"}`)
+	require.Error(t, failedFetchErr)
+	assert.NotContains(t, failedFetchErr.Error(), secretMarker)
 }
 
 func TestExecuteRecallMemory_Success(t *testing.T) {

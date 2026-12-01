@@ -32,7 +32,26 @@ const (
 	DefaultSystemOneLoopGuardMode = "hybrid"
 	MinSystemOneMaxSeqLen         = 256
 	MaxSystemOneMaxSeqLen         = 262144
+
+	// WebSearchProviderTavily is the primary Tavily web search provider.
+	WebSearchProviderTavily = "tavily"
+	// WebSearchProviderSearXNG is the optional configured SearXNG JSON provider.
+	WebSearchProviderSearXNG = "searxng"
+	// WebSearchProviderWikipedia is the Wikipedia Action API fallback provider.
+	WebSearchProviderWikipedia = "wikipedia"
+
+	// DefaultTavilyQuotaCooldown is the suspension window after Tavily HTTP 432/433.
+	DefaultTavilyQuotaCooldown = 30 * time.Minute
+	// DefaultTavilyRateLimitCooldown is the base cooldown after Tavily HTTP 429.
+	DefaultTavilyRateLimitCooldown = 60 * time.Second
 )
+
+// DefaultWebSearchProviders is the default ordered fallback chain for web_search.
+var DefaultWebSearchProviders = []string{
+	WebSearchProviderTavily,
+	WebSearchProviderSearXNG,
+	WebSearchProviderWikipedia,
+}
 
 // Config holds runtime configuration settings for the agent.
 type Config struct {
@@ -56,6 +75,13 @@ type Config struct {
 	FSMRetentionDays                  int
 	TavilyAPIKey                      string
 	TavilyBaseURL                     string
+	SearXNGURL                        string
+	WebSearchProviders                []string
+	TavilyQuotaCooldown               time.Duration
+	TavilyRateLimitCooldown           time.Duration
+	webSearchProvidersExplicit        bool
+	tavilyQuotaExplicitInvalid        bool
+	tavilyRateExplicitInvalid         bool
 	DataDir                           string
 	EmbeddingModel                    string
 	EmbeddingPrecision                string
@@ -236,6 +262,10 @@ func Defaults() *Config {
 		LLMFirstByteTimeout:               1 * time.Minute,
 		LLMRetryOnTimeout:                 true,
 		TavilyBaseURL:                     "https://api.tavily.com",
+		SearXNGURL:                        "",
+		WebSearchProviders:                append([]string(nil), DefaultWebSearchProviders...),
+		TavilyQuotaCooldown:               DefaultTavilyQuotaCooldown,
+		TavilyRateLimitCooldown:           DefaultTavilyRateLimitCooldown,
 		TownhallMaxParagraphs:             2,
 		DMMaxParagraphs:                   10,
 		MsgRingBufferSize:                 100,
@@ -339,8 +369,36 @@ func LoadFromEnv() (*Config, error) {
 	cfg.LLMRetryOnTimeout = llmRetryOnTimeout
 
 	cfg.BotHandle = getEnvOrDefault("BOT_HANDLE", cfg.BotHandle)
-	cfg.TavilyAPIKey = getEnvOrDefault("TAVILY_API_KEY", "")
+	cfg.TavilyAPIKey = strings.TrimSpace(getEnvOrDefault("TAVILY_API_KEY", ""))
 	cfg.TavilyBaseURL = strings.TrimSuffix(getEnvOrDefault("TAVILY_BASE_URL", cfg.TavilyBaseURL), "/")
+	cfg.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(os.Getenv("SEARXNG_URL")), "/")
+
+	if rawProviders, ok := os.LookupEnv("WEB_SEARCH_PROVIDERS"); ok {
+		cfg.webSearchProvidersExplicit = true
+		trimmed := strings.TrimSpace(rawProviders)
+		if trimmed == "" {
+			cfg.WebSearchProviders = []string{}
+		} else {
+			parts := strings.Split(trimmed, ",")
+			providers := make([]string, 0, len(parts))
+			for _, p := range parts {
+				providers = append(providers, strings.ToLower(strings.TrimSpace(p)))
+			}
+			cfg.WebSearchProviders = providers
+		}
+	}
+
+	tavilyQuotaCooldown, err := getEnvDurationStrict("TAVILY_QUOTA_COOLDOWN", cfg.TavilyQuotaCooldown)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TavilyQuotaCooldown = tavilyQuotaCooldown
+
+	tavilyRateLimitCooldown, err := getEnvDurationStrict("TAVILY_RATE_LIMIT_COOLDOWN", cfg.TavilyRateLimitCooldown)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TavilyRateLimitCooldown = tavilyRateLimitCooldown
 
 	backupIntervalStr := getEnvOrDefault("S3_BACKUP_INTERVAL", "1h")
 	backupInterval, err := time.ParseDuration(backupIntervalStr)
@@ -833,6 +891,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if err := c.validateSystemOne(); err != nil {
 		return err
 	}
+	if err := c.validateWebSearch(); err != nil {
+		return err
+	}
 	sbxCfg := c.SandboxConfig()
 	if err := sbxCfg.Validate(); err != nil {
 		return err
@@ -892,6 +953,77 @@ func (c *Config) validateSystemOne() error {
 		c.SystemOneLoopGuardMode = DefaultSystemOneLoopGuardMode
 	}
 	return nil
+}
+
+func (c *Config) validateWebSearch() error {
+	if strings.TrimSpace(c.SearXNGURL) != "" {
+		c.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(c.SearXNGURL), "/")
+		if err := validateURL(c.SearXNGURL); err != nil {
+			return fmt.Errorf("invalid searxng_url: %w", err)
+		}
+	}
+
+	if !c.webSearchProvidersExplicit && c.WebSearchProviders == nil {
+		c.WebSearchProviders = append([]string(nil), DefaultWebSearchProviders...)
+	} else {
+		seen := make(map[string]struct{}, len(c.WebSearchProviders))
+		normalized := make([]string, 0, len(c.WebSearchProviders))
+		for _, raw := range c.WebSearchProviders {
+			p := strings.ToLower(strings.TrimSpace(raw))
+			switch p {
+			case WebSearchProviderTavily, WebSearchProviderSearXNG, WebSearchProviderWikipedia:
+			default:
+				return fmt.Errorf("unknown web_search provider %q: allowed values are tavily, searxng, wikipedia", raw)
+			}
+			if _, dup := seen[p]; dup {
+				return fmt.Errorf("duplicate web_search provider %q", p)
+			}
+			seen[p] = struct{}{}
+			normalized = append(normalized, p)
+		}
+		c.WebSearchProviders = normalized
+	}
+
+	if c.tavilyQuotaExplicitInvalid || c.TavilyQuotaCooldown < 0 {
+		return fmt.Errorf("invalid tavily_quota_cooldown: must be positive, got %v", c.TavilyQuotaCooldown)
+	}
+	if c.TavilyQuotaCooldown == 0 {
+		c.TavilyQuotaCooldown = DefaultTavilyQuotaCooldown
+	}
+
+	if c.tavilyRateExplicitInvalid || c.TavilyRateLimitCooldown < 0 {
+		return fmt.Errorf("invalid tavily_rate_limit_cooldown: must be positive, got %v", c.TavilyRateLimitCooldown)
+	}
+	if c.TavilyRateLimitCooldown == 0 {
+		c.TavilyRateLimitCooldown = DefaultTavilyRateLimitCooldown
+	}
+
+	return nil
+}
+
+// UsableWebSearchProviders returns the ordered subset of configured WebSearchProviders
+// that have all required credentials/endpoints present.
+func (c *Config) UsableWebSearchProviders() []string {
+	if c == nil {
+		return nil
+	}
+	usable := make([]string, 0, len(c.WebSearchProviders))
+	for _, raw := range c.WebSearchProviders {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		switch p {
+		case WebSearchProviderTavily:
+			if strings.TrimSpace(c.TavilyAPIKey) != "" {
+				usable = append(usable, p)
+			}
+		case WebSearchProviderSearXNG:
+			if strings.TrimSpace(c.SearXNGURL) != "" {
+				usable = append(usable, p)
+			}
+		case WebSearchProviderWikipedia:
+			usable = append(usable, p)
+		}
+	}
+	return usable
 }
 
 // ValidateBesedka checks both general runtime configuration and daemon-specific Besedka requirements.
