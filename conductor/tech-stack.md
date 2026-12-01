@@ -36,7 +36,7 @@
 - **CI/CD Orchestration:** GitHub Actions (`pipeline.yml` with `workflow_dispatch`, `push` to `main` for test VM, and `v*` tag triggers for prod VM)
 
 ## 7. Tools & External Integrations
-- **Web Search API:** Tavily REST API (`POST /search`) with native Go HTTP client, exponential retry backoff, and OpenAI function calling integration.
+- **Web Search API:** Resilient multi-provider fallback orchestrator (`internal/tools/websearch`) supporting Tavily REST API (`POST /search` with `432`/`433`/`429` cooldowns and single-flight recovery probes), optional configured SearXNG JSON (`GET /search?format=json`), and Wikipedia Action API (`action=query&list=search`, `golang.org/x/net/html` snippet stripping) with OpenAI function calling integration.
 - **Web Extraction & Readability:** `github.com/go-shiori/go-readability` for HTML DOM extraction and content sanitization; Tavily Extract REST API (`POST /extract`) for dynamic client-rendered SPA fallback.
 - **Long-Term Memory & Isolated RAG:** Pure-Go SQLite Vector & FTS5 engine via `github.com/liliang-cn/cortexdb/v2` (`internal/memory`), supporting `recall_memory` function calling tool, sequence watermark tracking, asynchronous eviction batch indexing, startup historical backfill catch-up, and strict privacy isolation across DMs and Townhall.
 - **Embedding Providers:**

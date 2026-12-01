@@ -334,9 +334,9 @@ def test_calibration_math_winner_flip_mismatch_disclosures_and_tie_breaking():
     assert tied["expected_score"] == pytest.approx(5.0, abs=1e-9)
 
     # 2. Controlled logits where raw_argmax ('skip') flips to calibrated_argmax ('compact')
-    # margin = (-1.0 - 1.0 + 4.25) / 1.895898683669047 = +2.25 / 1.8959 > 0 -> p_compact > 0.5
+    # margin = (0.9 - 1.0 + 0.26249999999999984) / 0.4213156827458128 > 0 -> p_compact > 0.5
     flipped = score_decision(
-        logits=[1.0, -1.0],
+        logits=[1.0, 0.9],
         option_ids=["skip", "compact"],
         option_values=[0.0, 1.0],
         task="compaction",
@@ -352,7 +352,7 @@ def test_calibration_math_winner_flip_mismatch_disclosures_and_tie_breaking():
     assert flipped["choice"] == "compact"
     assert flipped["choice_basis"] == "calibrated_argmax"
     assert flipped["probability_kind"] == "calibrated_affine"
-    expected_p1 = 1.0 / (1.0 + math.exp(-((-1.0 - 1.0 + 4.25) / 1.895898683669047)))
+    expected_p1 = 1.0 / (1.0 + math.exp(-((0.9 - 1.0 + 0.26249999999999984) / 0.4213156827458128)))
     assert flipped["scores"][1]["probability"] == pytest.approx(expected_p1, abs=1e-9)
     assert flipped["expected_score"] == pytest.approx(expected_p1, abs=1e-9)
 

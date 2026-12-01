@@ -247,3 +247,29 @@ func TestNew_CreatesRequiredDirectories(t *testing.T) {
 
 	require.NoError(t, rt.Close())
 }
+
+func TestBuildWebSearchService_ProviderSelectionAndOrder(t *testing.T) {
+	t.Run("default_chain_skips_unconfigured_tavily_and_searxng", func(t *testing.T) {
+		cfg := config.Defaults()
+		svc := buildWebSearchService(cfg, nil, nil)
+		assert.Equal(t, []string{"wikipedia"}, svc.ProviderNames())
+	})
+
+	t.Run("preserves_configured_order_with_searxng_and_tavily", func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.TavilyAPIKey = "tvly-key"
+		cfg.SearXNGURL = "http://127.0.0.1:8088"
+		cfg.WebSearchProviders = []string{"searxng", "tavily", "wikipedia"}
+
+		rt, err := New(cfg, Options{EnableSandbox: new(bool)})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+		assert.Equal(t, []string{"searxng", "tavily", "wikipedia"}, rt.WebSearchService.ProviderNames())
+	})
+
+	t.Run("uninitialized_nil_providers_omits_public_wikipedia", func(t *testing.T) {
+		cfg := &config.Config{}
+		svc := buildWebSearchService(cfg, nil, nil)
+		assert.Empty(t, svc.ProviderNames())
+	})
+}

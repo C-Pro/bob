@@ -107,18 +107,35 @@ def image_fingerprints(row: dict, key: str = "state_images", dataset_root: Path 
     return tuple(fps)
 
 
+_CERTIFIED_SPLIT_FALLBACK = {
+    "train": "train_fit",
+    "cal": "train_calibration",
+    "dev": "train_dev",
+}
+
+
+def resolve_split_name(directory, family, split):
+    path = Path(directory) / f"{family}_{split}.jsonl"
+    if not path.exists() and split in _CERTIFIED_SPLIT_FALLBACK:
+        alt = _CERTIFIED_SPLIT_FALLBACK[split]
+        if (Path(directory) / f"{family}_{alt}.jsonl").exists():
+            return alt
+    return split
+
+
 def read_rows(directory, family, split, limit=None):
     rows = []
-    with (Path(directory) / f"{family}_{split}.jsonl").open() as handle:
+    resolved = resolve_split_name(directory, family, split)
+    with (Path(directory) / f"{family}_{resolved}.jsonl").open() as handle:
         for line in handle:
             line = line.strip()
             if not line:
                 continue
             row = json.loads(line)
-            if row["split"] != split:
-                raise ValueError(f"Unexpected split in {family}_{split}.jsonl")
+            if row["split"] != resolved:
+                raise ValueError(f"Unexpected split in {family}_{resolved}.jsonl")
             if family in RETRIEVAL_FAMILIES:
-                if row["task_group"] == row["hard_negative_task_group"] or row["hard_negative_split"] != split:
+                if row["task_group"] == row["hard_negative_task_group"] or row["hard_negative_split"] != resolved:
                     raise ValueError("Unsafe embedding negative: shared group or different split")
             if "options" in row:
                 names = [opt[0] for opt in row["options"]]

@@ -24,6 +24,7 @@ try:
         resolve_decision_spec,
         resolve_images,
         resolve_label_index,
+        resolve_split_name,
         smoke_rows,
     )
 except ImportError:
@@ -37,6 +38,7 @@ except ImportError:
         resolve_decision_spec,
         resolve_images,
         resolve_label_index,
+        resolve_split_name,
         smoke_rows,
     )
 
@@ -512,7 +514,7 @@ def latency_metrics(model, rows, max_seq_len, count=8):
 def baseline_logits(rows, name):
     if name == "always_compact":
         return np.tile([-12., 12.], (len(rows), 1))
-    return np.asarray([[-12., 12.] if r["recorded_verdict"] == "probed_compact" else [12., -12.] for r in rows])
+    return np.asarray([[-12., 12.] if r.get("recorded_verdict") == "probed_compact" else [12., -12.] for r in rows])
 
 
 def write_report(report, directory, prefix="experiment_report"):
@@ -725,7 +727,8 @@ def _load_optional_v2_split(dataset_dir: Path, split: str, max_eval: int, includ
         return {f: sr[f] for f in v2_families}
     loaded = {}
     for fam in v2_families:
-        path = Path(dataset_dir) / f"{fam}_{split}.jsonl"
+        resolved = resolve_split_name(dataset_dir, fam, split)
+        path = Path(dataset_dir) / f"{fam}_{resolved}.jsonl"
         if path.exists():
             loaded[fam] = read_rows(dataset_dir, fam, split, max_eval or None)
     return loaded if include_v2 else {}
@@ -891,17 +894,19 @@ def run_evaluation(args):
         torch.set_num_threads(1)
         args.max_seq_len = min(args.max_seq_len, 512)
     families = ("compaction", "outcome_prefix", "emb_pairs", "loop_guard")
-    data = {split: smoke_rows(split) if args.smoke else {
-        family: read_rows(args.dataset, family, split, None if family == "loop_guard" else (args.max_eval or None))
+    eval_split = getattr(args, "dev_split", "dev")
+    split_map = {"cal": "cal", "dev": eval_split}
+    data = {key: smoke_rows(key) if args.smoke else {
+        family: read_rows(args.dataset, family, src_split, None if family == "loop_guard" else (args.max_eval or None))
         for family in families}
-        for split in ("cal", "dev")}
+        for key, src_split in split_map.items()}
     if any(not data[split][family] for split in data for family in families):
         raise ValueError("Evaluation requires nonempty calibration and dev splits")
     include_v2 = getattr(args, "include_v2", True)
-    for split in ("cal", "dev"):
-        v2_rows = _load_optional_v2_split(args.dataset, split, args.max_eval, include_v2, args.smoke)
+    for key, src_split in split_map.items():
+        v2_rows = _load_optional_v2_split(args.dataset, src_split, args.max_eval, include_v2, args.smoke)
         for fam, rows in v2_rows.items():
-            data[split][fam] = rows
+            data[key][fam] = rows
     dataset_root = None if args.smoke else args.dataset
     need_vision = bool(
         getattr(args, "include_vision", False)
@@ -999,6 +1004,7 @@ def parser():
     p.add_argument("--loop-limit", type=int, default=128)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--models", nargs="+", default=None)
+    p.add_argument("--dev-split", default="dev", help="Evaluation split name (e.g. dev, train_dev, train_acceptance)")
     p.add_argument("--cal-cv", action="store_true", help="Evaluate strictly via 5-fold grouped CV on cal without reading dev")
     p.add_argument("--smoke", action="store_true")
     return p

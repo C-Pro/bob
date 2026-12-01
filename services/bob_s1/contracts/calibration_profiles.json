@@ -1,19 +1,19 @@
 {
   "schema_version": "bob-s1-calibration-v1",
   "checkpoint_id": "bob-s1-0.8b",
-  "source_report": "eval/results/jev_dataset/dev_final_v2_4k/experiment_report.json",
-  "source_experiment_key": "exp_b_v2_4k_emb_onlymm",
-  "calibration_split": "cal",
+  "source_report": "eval/results/jev_dataset_hardened/dev_hardened_v2/experiment_report.json",
+  "source_experiment_key": "exp_b_v2_hardened_emb_onlymm",
+  "calibration_split": "train_calibration",
   "provenance": {
     "base_model": "Qwen/Qwen3.5-0.8B-Base",
     "base_model_revision": "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68",
     "adapter_donor": "jaredpalmer/kev-0.8b",
     "adapter_donor_revision": "bf75a6a8848ea6960ff2ed108d9ed44c2941174f",
-    "checkpoint_model_pt_sha256": "a0cfc5bb5fd214f76acdb2774cc99e2be35f4432c5cc85547ae9b410b731397c"
+    "checkpoint_model_pt_sha256": "9cd8215ff07085f84bba0e5f35538612c801ed2c81417a9b6e009ab1296fcae6"
   },
   "binding_requirements": {
     "checkpoint_id": "bob-s1-0.8b",
-    "checkpoint_model_pt_sha256": "a0cfc5bb5fd214f76acdb2774cc99e2be35f4432c5cc85547ae9b410b731397c",
+    "checkpoint_model_pt_sha256": "9cd8215ff07085f84bba0e5f35538612c801ed2c81417a9b6e009ab1296fcae6",
     "scoring_mode": "joint",
     "prefix_mode": "per_question",
     "effective_max_seq_len": 4096
@@ -35,16 +35,16 @@
           "description": "Summarize a coherent verified checkpoint into task state."
         }
       ],
-      "temperature": 1.895898683669047,
-      "bias": 4.25,
-      "balanced_threshold": 0.8964872561924658,
+      "temperature": 0.4213156827458128,
+      "bias": 0.26249999999999984,
+      "balanced_threshold": 0.6116822133774023,
       "balanced_threshold_target": "positive_class_probability",
       "selective_policy": true,
       "risk_policy": {
-        "threshold": 0.8393841862136965,
+        "threshold": 0.7413466009463437,
         "threshold_target": "max_class_probability",
-        "cal_coverage": 0.8189415041782729,
-        "cal_error": 0.04761904761904767,
+        "cal_coverage": 0.7808219178082192,
+        "cal_error": 0.04678362573099415,
         "target_error": 0.05,
         "guarantee": "empirical_calibration_only_not_a_population_risk_bound"
       }
@@ -65,14 +65,14 @@
           "description": "The task will pass its clean terminal evaluation."
         }
       ],
-      "temperature": 3.1827525323597454,
-      "bias": -3.8375,
-      "balanced_threshold": 0.11540213902052458,
+      "temperature": 1.3492828476735632,
+      "bias": -1.2249999999999996,
+      "balanced_threshold": 0.15392343015059673,
       "balanced_threshold_target": "positive_class_probability",
       "risk_policy": {
-        "threshold": 0.8490737114270981,
+        "threshold": 0.8543037668249224,
         "threshold_target": "max_class_probability",
-        "cal_coverage": 0.5903614457831325,
+        "cal_coverage": 0.7313432835820896,
         "cal_error": 0.04081632653061229,
         "target_error": 0.05,
         "guarantee": "empirical_calibration_only_not_a_population_risk_bound"

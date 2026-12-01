@@ -95,3 +95,8 @@
 
 - [x] **Track: Phase 4c — System-1 Control-Plane Hardening, Train-Only Calibration & Runtime Optimization (`bob-s1`)**
 *Link: [./tracks/bob-s1-control-plane-hardening_20261121/](./tracks/bob-s1-control-plane-hardening_20261121/) (Train-only provenance & 4-fold partitioning, FSM/Stage-2 hardening, section-aware rendering, train-calibration policy, and sidecar prefix cache)*
+
+---
+
+- [x] **Track: Resilient `web_search` Fallback Chain (Tavily -> SearXNG -> Wikipedia)**
+*Link: [./tracks/web-search-fallback_20261130/](./tracks/web-search-fallback_20261130/) (Quota/rate-limit cooldowns for Tavily 432/433/429, configurable SearXNG JSON, Wikipedia Action API fallback, and train-only FRAMES qualification)*

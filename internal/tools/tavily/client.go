@@ -7,11 +7,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"bob/internal/config"
+)
+
+const (
+	// StatusPlanLimitExceeded is returned by Tavily when the plan usage limit is exceeded.
+	StatusPlanLimitExceeded = 432
+	// StatusPayGoLimitExceeded is returned by Tavily when the pay-as-you-go usage limit is exceeded.
+	StatusPayGoLimitExceeded = 433
+
+	maxResponseBodyBytes = 4 << 20  // 4 MiB cap on successful JSON responses
+	maxErrorBodyBytes    = 64 << 10 // 64 KiB cap on error response bodies
 )
 
 // Client is a lightweight HTTP client for the Tavily Search API.
@@ -21,6 +33,7 @@ type Client struct {
 	httpClient *http.Client
 	maxRetries int
 	baseDelay  time.Duration
+	now        func() time.Time
 }
 
 // NewClient creates a new Tavily API client.
@@ -40,13 +53,23 @@ func NewClient(apiKey, baseURL string, httpClient *http.Client) *Client {
 		httpClient: httpClient,
 		maxRetries: 3,
 		baseDelay:  10 * time.Millisecond,
+		now:        time.Now,
 	}
+}
+
+func (c *Client) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // APIError represents an HTTP error response from the Tavily API.
 type APIError struct {
-	StatusCode int
-	Message    string
+	StatusCode    int
+	Message       string
+	RetryAfter    time.Duration
+	HasRetryAfter bool
 }
 
 func (e *APIError) Error() string {
@@ -58,13 +81,68 @@ func (e *APIError) IsRetryable() bool {
 	return isRetryableStatus(e.StatusCode)
 }
 
+// IsQuotaExceeded reports whether the API error indicates plan or pay-as-you-go quota exhaustion (432/433).
+func (e *APIError) IsQuotaExceeded() bool {
+	return e.StatusCode == StatusPlanLimitExceeded || e.StatusCode == StatusPayGoLimitExceeded
+}
+
 // isRetryableStatus checks if an HTTP response status code indicates a temporary failure.
 func isRetryableStatus(statusCode int) bool {
 	return statusCode == http.StatusTooManyRequests || statusCode >= 500
 }
 
-// Search executes a web search request against the Tavily API.
+// parseRetryAfter parses an HTTP Retry-After header value (delta-seconds or HTTP-date) relative to now.
+// Returns (duration, true) when valid, distinguishing a valid 0s value from an absent/invalid header.
+func parseRetryAfter(headerVal string, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(headerVal)
+	if trimmed == "" {
+		return 0, false
+	}
+
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		if secs > math.MaxInt64/int64(time.Second) {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			return 0, true
+		}
+		return d, true
+	}
+
+	return 0, false
+}
+
+func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return data[:maxBytes], true, nil
+	}
+	return data, false, nil
+}
+
+// Search executes a web search request against the Tavily API with configured retries.
 func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
+	return c.search(ctx, req, c.maxRetries)
+}
+
+// SearchSingleAttempt executes a single web search attempt against the Tavily API without internal retries.
+// This is intended for fallback orchestrators that manage their own cooldowns and budgets.
+func (c *Client) SearchSingleAttempt(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
+	return c.search(ctx, req, 0)
+}
+
+func (c *Client) search(ctx context.Context, req SearchRequest, maxRetries int) (*SearchResponse, error) {
 	apiKey := req.APIKey
 	if apiKey == "" {
 		apiKey = c.apiKey
@@ -106,7 +184,7 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 	searchURL := c.baseURL + "/search"
 
 	var lastErr error
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			delay := c.baseDelay * (1 << (attempt - 1))
 			select {
@@ -134,31 +212,54 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 			continue
 		}
 
-		respBody, readErr := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), c.currentTime())
+			var msg string
+			if maxRetries == 0 && (resp.StatusCode == StatusPlanLimitExceeded || resp.StatusCode == StatusPayGoLimitExceeded || resp.StatusCode == http.StatusTooManyRequests) {
+				// Avoid waiting on a stalled error body before falling back and activating cooldowns.
+				_ = resp.Body.Close()
+			} else {
+				errBody, _, _ := readBoundedBody(resp.Body, maxErrorBodyBytes)
+				_ = resp.Body.Close()
+				msg = strings.TrimSpace(string(errBody))
+			}
+
+			lastErr = &APIError{
+				StatusCode:    resp.StatusCode,
+				Message:       msg,
+				RetryAfter:    retryAfter,
+				HasRetryAfter: hasRetryAfter,
+			}
+			if !isRetryableStatus(resp.StatusCode) {
+				return nil, lastErr
+			}
+			continue
+		}
+
+		respBody, oversized, readErr := readBoundedBody(resp.Body, maxResponseBodyBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", readErr)
 			continue
 		}
-
-		if resp.StatusCode == http.StatusOK {
-			var searchResp SearchResponse
-			if err := json.Unmarshal(respBody, &searchResp); err != nil {
-				return nil, fmt.Errorf("failed to decode search response: %w", err)
-			}
-			return &searchResp, nil
+		if oversized {
+			return nil, fmt.Errorf("tavily search response exceeded %d bytes limit", maxResponseBodyBytes)
 		}
 
-		lastErr = &APIError{
-			StatusCode: resp.StatusCode,
-			Message:    strings.TrimSpace(string(respBody)),
+		var searchResp SearchResponse
+		if err := json.Unmarshal(respBody, &searchResp); err != nil {
+			return nil, fmt.Errorf("failed to decode search response: %w", err)
 		}
-		if !isRetryableStatus(resp.StatusCode) {
-			return nil, lastErr
+		if searchResp.Results == nil {
+			return nil, errors.New("failed to decode search response: missing results array")
 		}
+		return &searchResp, nil
 	}
 
-	return nil, fmt.Errorf("tavily API request failed after %d retries; last error: %w", c.maxRetries, lastErr)
+	if maxRetries == 0 {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("tavily API request failed after %d retries; last error: %w", maxRetries, lastErr)
 }
 
 // Extract executes a URL content extraction request against the Tavily API (/extract).
@@ -219,28 +320,41 @@ func (c *Client) Extract(ctx context.Context, urls ...string) (*ExtractResponse,
 			continue
 		}
 
-		respBody, readErr := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), c.currentTime())
+			errBody, _, _ := readBoundedBody(resp.Body, maxErrorBodyBytes)
+			_ = resp.Body.Close()
+
+			lastErr = &APIError{
+				StatusCode:    resp.StatusCode,
+				Message:       strings.TrimSpace(string(errBody)),
+				RetryAfter:    retryAfter,
+				HasRetryAfter: hasRetryAfter,
+			}
+			if !isRetryableStatus(resp.StatusCode) {
+				return nil, lastErr
+			}
+			continue
+		}
+
+		respBody, oversized, readErr := readBoundedBody(resp.Body, maxResponseBodyBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", readErr)
 			continue
 		}
-
-		if resp.StatusCode == http.StatusOK {
-			var extractResp ExtractResponse
-			if err := json.Unmarshal(respBody, &extractResp); err != nil {
-				return nil, fmt.Errorf("failed to decode extract response: %w", err)
-			}
-			return &extractResp, nil
+		if oversized {
+			return nil, fmt.Errorf("tavily extract response exceeded %d bytes limit", maxResponseBodyBytes)
 		}
 
-		lastErr = &APIError{
-			StatusCode: resp.StatusCode,
-			Message:    strings.TrimSpace(string(respBody)),
+		var extractResp ExtractResponse
+		if err := json.Unmarshal(respBody, &extractResp); err != nil {
+			return nil, fmt.Errorf("failed to decode extract response: %w", err)
 		}
-		if !isRetryableStatus(resp.StatusCode) {
-			return nil, lastErr
+		if extractResp.Results == nil && extractResp.FailedResults == nil {
+			return nil, errors.New("failed to decode extract response: missing results array")
 		}
+		return &extractResp, nil
 	}
 
 	return nil, fmt.Errorf("tavily API request failed after %d retries; last error: %w", c.maxRetries, lastErr)
