@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -873,4 +874,313 @@ func (p *MemoryStoreProvider) ActiveTrajectoryStores(ctx context.Context) ([]tra
 	}
 
 	return stores, nil
+}
+
+// SleepTargetInfo describes canonical metadata discovered read-only from a per-chat SQLite database.
+type SleepTargetInfo struct {
+	FrontendID      string
+	ChatID          string
+	IsDM            bool
+	DBPath          string
+	MaintenanceOnly bool
+	KnownActors     []string
+}
+
+// GetRawDB returns the underlying SQLite connection for a chat database.
+func (p *MemoryStoreProvider) GetRawDB(ctx context.Context, chatID string, isDM bool) (*sql.DB, error) {
+	if p == nil || p.memMgr == nil {
+		return nil, fmt.Errorf("memory manager is nil")
+	}
+	cortexDB, err := p.memMgr.GetDB(ctx, chatID, isDM)
+	if err != nil {
+		return nil, err
+	}
+	if cortexDB == nil || cortexDB.SQL() == nil {
+		return nil, fmt.Errorf("raw sql database is nil for chat %s", chatID)
+	}
+	return cortexDB.SQL(), nil
+}
+
+// PruneStaleEpisodes delegates atomic episodic retention pruning to the underlying memory manager.
+func (p *MemoryStoreProvider) PruneStaleEpisodes(ctx context.Context, chatID string, isDM bool, opts memory.EpisodePruneOptions) (*memory.EpisodePruneReport, error) {
+	if p == nil || p.memMgr == nil {
+		return nil, fmt.Errorf("memory manager is nil")
+	}
+	return p.memMgr.PruneStaleEpisodes(ctx, chatID, isDM, opts)
+}
+
+// DiscoverSleepTargets scans per-chat SQLite files read-only to resolve canonical chat identities
+// without relying on lossy sanitized filename stems as authoritative IDs.
+func (p *MemoryStoreProvider) DiscoverSleepTargets(ctx context.Context) ([]SleepTargetInfo, error) {
+	if p == nil || p.dataDir == "" {
+		return nil, nil
+	}
+
+	entries, err := os.ReadDir(p.dataDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read data directory %s: %w", p.dataDir, err)
+	}
+
+	targets := make([]SleepTargetInfo, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		filePath := filepath.Join(p.dataDir, name)
+
+		if name == "townhall.db" {
+			target, err := inspectTownhallSleepTarget(ctx, filePath)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				slog.Warn("skipping unreadable townhall sleep target", "path", filePath, "error", err)
+				continue
+			}
+			targets = append(targets, target)
+			continue
+		}
+
+		if strings.HasPrefix(name, "dm_") && strings.HasSuffix(name, ".db") {
+			stem := strings.TrimSuffix(strings.TrimPrefix(name, "dm_"), ".db")
+			if stem == "" {
+				continue
+			}
+			dmTargets, err := inspectDMSleepTarget(ctx, filePath, stem)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				slog.Warn("skipping unreadable dm sleep target", "path", filePath, "error", err)
+				continue
+			}
+			targets = append(targets, dmTargets...)
+		}
+	}
+
+	return targets, nil
+}
+
+func inspectTownhallSleepTarget(ctx context.Context, dbPath string) (SleepTargetInfo, error) {
+	target := SleepTargetInfo{
+		FrontendID: "besedka",
+		ChatID:     "townhall",
+		IsDM:       false,
+		DBPath:     dbPath,
+	}
+
+	fi, err := os.Stat(dbPath)
+	if err != nil || fi.Size() == 0 {
+		return target, err
+	}
+
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", dbPath))
+	if err != nil {
+		return SleepTargetInfo{}, err
+	}
+	defer func() { _ = db.Close() }()
+
+	if exists, err := tableExistsSQLite(ctx, db, "agent_trajectories"); err != nil {
+		return SleepTargetInfo{}, err
+	} else if exists {
+		frontends, err := queryDistinctStrings(ctx, db, "SELECT DISTINCT frontend_id FROM agent_trajectories WHERE frontend_id != ''")
+		if err != nil {
+			return SleepTargetInfo{}, err
+		}
+		if len(frontends) == 1 {
+			target.FrontendID = frontends[0]
+		}
+	}
+	return target, nil
+}
+
+func inspectDMSleepTarget(ctx context.Context, dbPath, stem string) ([]SleepTargetInfo, error) {
+	fallbackTarget := SleepTargetInfo{
+		ChatID:          stem,
+		IsDM:            true,
+		DBPath:          dbPath,
+		MaintenanceOnly: true,
+	}
+
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() == 0 {
+		return []SleepTargetInfo{fallbackTarget}, nil
+	}
+
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", dbPath))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+
+	chatIDs := make(map[string]struct{})
+	frontendIDs := make(map[string]struct{})
+	actorIDs := make(map[string]struct{})
+
+	if exists, err := tableExistsSQLite(ctx, db, "agent_trajectories"); err != nil {
+		return nil, err
+	} else if exists {
+		rows, err := db.QueryContext(ctx, "SELECT DISTINCT frontend_id, session_id FROM agent_trajectories WHERE session_id != '' AND session_id != 'townhall'")
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var fe, sid string
+			if scanErr := rows.Scan(&fe, &sid); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			if fe != "" {
+				frontendIDs[fe] = struct{}{}
+			}
+			if sid != "" {
+				chatIDs[sid] = struct{}{}
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return nil, rowsErr
+		}
+		_ = rows.Close()
+
+		actors, err := queryDistinctStrings(ctx, db, "SELECT DISTINCT actor_id FROM agent_trajectories WHERE actor_id != ''")
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range actors {
+			actorIDs[a] = struct{}{}
+		}
+	}
+
+	if exists, err := tableExistsSQLite(ctx, db, "knowledge_items"); err != nil {
+		return nil, err
+	} else if exists {
+		cids, err := queryDistinctStrings(ctx, db, "SELECT DISTINCT chat_id FROM knowledge_items WHERE chat_id != '' AND chat_id != 'townhall'")
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cids {
+			chatIDs[c] = struct{}{}
+		}
+
+		users, err := queryDistinctStrings(ctx, db, "SELECT DISTINCT user_id FROM knowledge_items WHERE user_id != ''")
+		if err != nil {
+			return nil, err
+		}
+		for _, u := range users {
+			actorIDs[u] = struct{}{}
+		}
+	}
+
+	if exists, err := tableExistsSQLite(ctx, db, "memory_episodes"); err != nil {
+		return nil, err
+	} else if exists {
+		cids, err := queryDistinctStrings(ctx, db, "SELECT DISTINCT chat_id FROM memory_episodes WHERE chat_id != '' AND chat_id != 'townhall'")
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cids {
+			chatIDs[c] = struct{}{}
+		}
+	}
+
+	knownActors := sortedKeys(actorIDs)
+	fallbackTarget.KnownActors = knownActors
+
+	sortedChats := sortedKeys(chatIDs)
+	if len(sortedChats) == 0 {
+		return []SleepTargetInfo{fallbackTarget}, nil
+	}
+
+	if len(sortedChats) == 1 && len(frontendIDs) <= 1 && memory.SanitizeChatID(sortedChats[0]) == stem {
+		canonicalChatID := sortedChats[0]
+		canonicalFrontend := "besedka"
+		if len(frontendIDs) == 1 {
+			canonicalFrontend = sortedKeys(frontendIDs)[0]
+		} else if canonicalChatID == "cli" {
+			canonicalFrontend = "cli"
+		}
+		return []SleepTargetInfo{{
+			FrontendID:      canonicalFrontend,
+			ChatID:          canonicalChatID,
+			IsDM:            true,
+			DBPath:          dbPath,
+			MaintenanceOnly: false,
+			KnownActors:     knownActors,
+		}}, nil
+	}
+
+	// Ambiguous or colliding database: preserve canonical chat_ids for MaintenanceOnly pruning
+	// without enabling skill reflection or DM notifications.
+	var maintTargets []SleepTargetInfo
+	for _, cid := range sortedChats {
+		if memory.SanitizeChatID(cid) == stem {
+			maintTargets = append(maintTargets, SleepTargetInfo{
+				ChatID:          cid,
+				IsDM:            true,
+				DBPath:          dbPath,
+				MaintenanceOnly: true,
+				KnownActors:     knownActors,
+			})
+		}
+	}
+	if len(maintTargets) == 0 {
+		maintTargets = append(maintTargets, fallbackTarget)
+	}
+	return maintTargets, nil
+}
+
+func tableExistsSQLite(ctx context.Context, db *sql.DB, tableName string) (bool, error) {
+	var exists int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", tableName).Scan(&exists)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
+}
+
+func queryDistinctStrings(ctx context.Context, db *sql.DB, query string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+	for rows.Next() {
+		var val string
+		if err := rows.Scan(&val); err != nil {
+			return nil, err
+		}
+		out = append(out, val)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

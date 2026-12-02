@@ -22,6 +22,7 @@ import (
 	"bob/internal/llm"
 	"bob/internal/memory"
 	"bob/internal/objectstore"
+	"bob/internal/sleep"
 	"bob/internal/store"
 	"bob/internal/trajectory"
 
@@ -254,6 +255,21 @@ func main() {
 		slog.Info("trajectory exporter started", "bucket", cfg.TrajectoryBucket(), "prefix", cfg.TrajectoryS3Prefix)
 	}
 
+	// Start scheduled non-parametric sleep worker if enabled
+	var sleepWorker *sleep.Worker
+	if cfg.SleepEnabled {
+		notifier := sleepDMNotifierFunc(func(notifyCtx context.Context, chatID, msg string) error {
+			return gw.SendMessageContext(notifyCtx, chatID, msg)
+		})
+		sleepWorker, err = rt.NewSleepWorker(notifier)
+		if err != nil {
+			slog.Error("failed to initialize sleep worker", "error", err)
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		sleepWorker.Start(ctx)
+	}
+
 	slog.Info("starting agent gateway event loop")
 	if err := gw.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("gateway exited with error", "error", err)
@@ -261,6 +277,12 @@ func main() {
 
 	slog.Info("shutdown signal received, stopping agent gateway...")
 	gw.Stop()
+
+	// Stop and join sleep worker BEFORE trajectory exporter, S3 backup, and runtime close
+	if sleepWorker != nil {
+		slog.Info("stopping sleep worker...")
+		sleepWorker.Stop()
+	}
 
 	// Stop trajectory exporter and run bounded final flush before database backup and close
 	if trajExporter != nil {
@@ -318,4 +340,10 @@ func resolveRegenerateEmbedder(cfg *config.Config, httpClient *http.Client) (cor
 		}
 		return localEmb, llm.DefaultLocalModel, func() { _ = localEmb.Close() }, nil
 	}
+}
+
+type sleepDMNotifierFunc func(ctx context.Context, chatID, message string) error
+
+func (f sleepDMNotifierFunc) NotifyDM(ctx context.Context, chatID, message string) error {
+	return f(ctx, chatID, message)
 }

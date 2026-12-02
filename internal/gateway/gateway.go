@@ -54,6 +54,7 @@ type Gateway struct {
 	storeProvider        *MemoryStoreProvider
 	conn                 *websocket.Conn
 	mu                   sync.Mutex
+	writeMu              sync.Mutex
 	running              bool
 	botUser              models.User
 	botUserID            string
@@ -907,6 +908,17 @@ func (g *Gateway) SendMessage(chatID, content string) error {
 	return g.SendMessageWithAttachments(chatID, content, nil)
 }
 
+// SendMessageContext sends a response message back to Besedka while honoring context cancellation
+// and deadlines without holding g.mu across the network write.
+func (g *Gateway) SendMessageContext(ctx context.Context, chatID, content string) error {
+	clientMsg := models.ClientMessage{
+		Type:    models.ClientMessageTypeSend,
+		ChatID:  chatID,
+		Content: content,
+	}
+	return g.writeClientMessage(ctx, clientMsg)
+}
+
 // SendMessageWithAttachments sends a response message with optional attachments back to Besedka.
 func (g *Gateway) SendMessageWithAttachments(chatID, content string, attachments []models.Attachment) error {
 	return g.SendMessageWithAttachmentsAndUI(chatID, content, attachments, nil)
@@ -928,13 +940,6 @@ func (g *Gateway) SendMessageWithAttachmentsAndUI(chatID, content string, attach
 		}
 	}
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.conn == nil {
-		return errors.New("websocket connection is not established")
-	}
-
 	clientMsg := models.ClientMessage{
 		Type:        models.ClientMessageTypeSend,
 		ChatID:      chatID,
@@ -946,7 +951,93 @@ func (g *Gateway) SendMessageWithAttachmentsAndUI(chatID, content string, attach
 		clientMsg.UI = sanitizedUI
 	}
 
-	return g.conn.WriteJSON(clientMsg)
+	return g.writeClientMessage(context.Background(), clientMsg)
+}
+
+const defaultWSWriteTimeout = 15 * time.Second
+
+func (g *Gateway) writeClientMessage(ctx context.Context, clientMsg models.ClientMessage) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	if !g.writeMu.TryLock() {
+		if ctx == nil {
+			g.writeMu.Lock()
+		} else {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			locked := false
+			for !locked {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+					locked = g.writeMu.TryLock()
+				}
+			}
+		}
+	}
+	defer g.writeMu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	g.mu.Lock()
+	conn := g.conn
+	g.mu.Unlock()
+	if conn == nil {
+		return errors.New("websocket connection is not established")
+	}
+
+	deadline := time.Now().Add(defaultWSWriteTimeout)
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+			deadline = dl
+		}
+	}
+	_ = conn.SetWriteDeadline(deadline)
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+
+	done := make(chan struct{})
+	var watcherWG sync.WaitGroup
+	if ctx != nil && ctx.Done() != nil {
+		watcherWG.Add(1)
+		go func() {
+			defer watcherWG.Done()
+			select {
+			case <-ctx.Done():
+				// Closing the underlying connection is concurrency-safe, immediately
+				// unblocks stalled writes without mutating websocket writer fields,
+				// and forces a clean reconnect.
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
+
+	writeErr := conn.WriteJSON(clientMsg)
+	close(done)
+	watcherWG.Wait()
+
+	if writeErr != nil {
+		_ = conn.Close()
+		g.mu.Lock()
+		if g.conn == conn {
+			g.conn = nil
+		}
+		g.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return writeErr
+	}
+	return nil
 }
 
 func isLegacyProgressMessage(content string) bool {
@@ -1090,41 +1181,21 @@ func (g *Gateway) SendLocation(loc *models.Location) error {
 		return errors.New("location is nil")
 	}
 
-	g.mu.Lock()
-	conn := g.conn
-	g.mu.Unlock()
-
-	if conn == nil {
-		return errors.New("websocket connection is not established")
-	}
-
 	clientMsg := models.ClientMessage{
 		Type:     models.ClientMessageTypeLocation,
 		Location: loc,
 	}
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return conn.WriteJSON(clientMsg)
+	return g.writeClientMessage(context.Background(), clientMsg)
 }
 
 // SendPong sends an application-level pong heartbeat frame to Besedka.
 func (g *Gateway) SendPong() error {
-	g.mu.Lock()
-	conn := g.conn
-	g.mu.Unlock()
-
-	if conn == nil {
-		return errors.New("websocket connection is not established")
-	}
-
 	clientMsg := models.ClientMessage{
 		Type: models.ClientMessageTypePong,
 	}
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return conn.WriteJSON(clientMsg)
+	return g.writeClientMessage(context.Background(), clientMsg)
 }
 
 func (g *Gateway) handleEvictedBatch(chatID string, evicted []chatcontext.Entry) {

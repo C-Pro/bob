@@ -87,14 +87,14 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 6 (Scheduled sleep worker, canonical discovery & lifecycle wiring)
 **Targets:** `internal/sleep/worker.go`, `internal/sleep/worker_test.go`, `internal/agentstore/provider.go`, `internal/bootstrap/runtime.go`, `cmd/agent/main.go`
 
-- [ ] **Task: Implement canonical chat discovery on `MemoryStoreProvider` (`internal/agentstore/provider.go`)**
-    - [ ] Enumerate `townhall.db` and `dm_*.db` in `DATA_DIR` and resolve canonical `(frontend_id, chat_id, is_dm)` from DB metadata (never trusting lossy `SanitizeChatID` stems as authoritative IDs).
-- [ ] **Task: Implement `sleep.Worker` with cron scheduling, lease claims & clean shutdown**
-    - [ ] Parse `cfg.SleepCron` via `scheduler.ParseCronSchedule`, schedule next future tick without overdue catch-up bursts, use `sleep_claims` per chat, and use optional non-blocking `SessionLocker.TryAcquire(ctx, agent.NormalizeSessionKey(agentapi.SessionRef{FrontendID: frontendID, SessionID: chatID}), 0)` (releasing immediately) only as a courtesy skip when an interactive turn is active.
-    - [ ] Wire `SleepWorker` in `bootstrap.Runtime` / `cmd/agent/main.go` (respecting `SleepEnabled` and excluding `frontend_id == "cli"` from Besedka DM notifications), stopping and joining `SleepWorker` before `Runtime.Close()` and before final shutdown S3 backup.
-- [ ] **Task: Step 6 Verification**
-    - [ ] Write `internal/sleep/worker_test.go` covering cron scheduling, clean `Stop()`, `sleep_claims` mutual exclusion, active-turn courtesy skip using `agent.NormalizeSessionKey(agentapi.SessionRef{...})`, and multi-chat isolation.
-    - [ ] Run `go test -race ./internal/sleep/... ./internal/agentstore/... ./internal/bootstrap/...`.
+- [x] **Task: Implement canonical chat discovery on `MemoryStoreProvider` (`internal/agentstore/provider.go`)**
+    - [x] Enumerate `townhall.db` and `dm_*.db` in `DATA_DIR` and resolve canonical `(frontend_id, chat_id, is_dm)` from DB metadata (never trusting lossy `SanitizeChatID` stems as authoritative IDs).
+- [x] **Task: Implement `sleep.Worker` with cron scheduling, lease claims & clean shutdown**
+    - [x] Parse `cfg.SleepCron` via `scheduler.ParseCronSchedule`, schedule next future tick without overdue catch-up bursts, use `sleep_claims` per chat, and use optional non-blocking `SessionLocker.TryAcquire(ctx, agent.NormalizeSessionKey(agentapi.SessionRef{FrontendID: frontendID, SessionID: chatID}), 0)` (releasing immediately) only as a courtesy skip when an interactive turn is active.
+    - [x] Wire `SleepWorker` in `bootstrap.Runtime` / `cmd/agent/main.go` (respecting `SleepEnabled` and excluding `frontend_id == "cli"` from Besedka DM notifications), stopping and joining `SleepWorker` before `Runtime.Close()` and before final shutdown S3 backup.
+- [x] **Task: Step 6 Verification**
+    - [x] Write `internal/sleep/worker_test.go` covering cron scheduling, clean `Stop()`, `sleep_claims` mutual exclusion, active-turn courtesy skip using `agent.NormalizeSessionKey(agentapi.SessionRef{...})`, and multi-chat isolation.
+    - [x] Run `go test -race ./internal/sleep/... ./internal/agentstore/... ./internal/bootstrap/...`.
 
 ---
 

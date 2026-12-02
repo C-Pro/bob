@@ -22,6 +22,7 @@ import (
 	"bob/internal/sandbox"
 	"bob/internal/sandbox/bwrap"
 	"bob/internal/sandbox/docker"
+	"bob/internal/sleep"
 	"bob/internal/tools"
 	"bob/internal/tools/tavily"
 	"bob/internal/tools/websearch"
@@ -54,6 +55,8 @@ type Runtime struct {
 	FSMEngine        *fsm.Engine
 	AgentEngine      *agent.Engine
 	SessionLocker    *agent.SessionLocker
+	SleepAdapter     *SleepTargetAdapter
+	SleepEngine      *sleep.Engine
 
 	closeOnce sync.Once
 	closeErr  error
@@ -304,6 +307,33 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 		}
 	}
 
+	var sleepAdapter *SleepTargetAdapter
+	var sleepEngine *sleep.Engine
+	if storeProvider != nil {
+		sleepAdapter = NewSleepTargetAdapter(storeProvider)
+		var proposer sleep.Proposer
+		llmProposer, propErr := sleep.NewLLMProposer(cfg, httpClient)
+		if propErr != nil {
+			if cfg.SleepEnabled {
+				if agentEngine != nil {
+					_ = agentEngine.Close()
+				}
+				if fsmEngine != nil {
+					fsmEngine.Stop()
+				}
+				if sandboxManager != nil {
+					_ = sandboxManager.Close()
+				}
+				_ = memoryManager.Close()
+				return nil, fmt.Errorf("failed to initialize sleep proposer: %w", propErr)
+			}
+			slog.Debug("sleep proposer unconfigured; sleep engine initialized without proposer", "error", propErr)
+		} else {
+			proposer = llmProposer
+		}
+		sleepEngine = sleep.NewEngine(cfg, sleepAdapter, proposer)
+	}
+
 	return &Runtime{
 		Config:           cfg,
 		HTTPClient:       httpClient,
@@ -317,7 +347,18 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 		FSMEngine:        fsmEngine,
 		AgentEngine:      agentEngine,
 		SessionLocker:    sessionLocker,
+		SleepAdapter:     sleepAdapter,
+		SleepEngine:      sleepEngine,
 	}, nil
+}
+
+// NewSleepWorker constructs a scheduled sleep Worker wired to the runtime's target adapter,
+// engine, and interactive SessionLocker courtesy checker.
+func (r *Runtime) NewSleepWorker(notifier sleep.DMNotifier) (*sleep.Worker, error) {
+	if r == nil {
+		return nil, errors.New("runtime cannot be nil")
+	}
+	return sleep.NewWorker(r.Config, r.SleepEngine, r.SleepAdapter, notifier, r.SessionLocker)
 }
 
 // RegisterFrontend registers a frontend binding with both the AgentEngine and the FSMEngine.
