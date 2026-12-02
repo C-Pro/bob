@@ -145,18 +145,14 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 }
 
 func inspectTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	rows, err := db.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", tableName)
 	if err != nil {
 		return nil, err
 	}
 	cols := make(map[string]bool)
 	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull int
-		var dfltValue sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}

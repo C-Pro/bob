@@ -667,9 +667,8 @@ func TestIndexer_CursorOrphanSweep_PaginationAndConcurrencyGuard(t *testing.T) {
 	indexer := NewIndexer(kStore, vDB)
 
 	// Create 3 active memories and 1 active skill, index all 4 into CortexDB.
-	var memIDs []string
 	for i := 0; i < 3; i++ {
-		item, ver, err := kStore.ProposeMemory(ctx, &KnowledgeItem{
+		_, ver, err := kStore.ProposeMemory(ctx, &KnowledgeItem{
 			ChatID: "chat_orphan",
 			UserID: "user_orphan",
 		}, &MemoryVersion{
@@ -680,8 +679,6 @@ func TestIndexer_CursorOrphanSweep_PaginationAndConcurrencyGuard(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, kStore.ApproveVersion(ctx, ver.ID, "user_orphan"))
 		require.NoError(t, indexer.IndexVersion(ctx, ver.ID))
-		memIDs = append(memIDs, item.ID+"|"+ver.ID)
-		_ = item
 	}
 
 	sItem, sVer, err := kStore.ProposeSkill(ctx, &KnowledgeItem{

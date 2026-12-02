@@ -16,7 +16,7 @@ updates—before consolidating recurring patterns into model weights.
 |                     Sandboxes, Durable FSM, Cron Scheduler, S3 Backups,           |
 |                     Trajectory Logging, Reward Engine (`/feedback`), S3 Exporter  |
 | [DONE] Phase 1      Context Assembly, Episodic Index & Adaptive Task Compaction   |
-| [NEXT] Phase 2      Non-Parametric "Sleep": GEPA Skill & Memory Consolidation     |
+| [DONE] Phase 2      Non-Parametric "Sleep": GEPA Skill & Memory Consolidation     |
 | [DONE] Phase 3      Evaluation Dataset & Deterministic CLI Gatekeeper Harness     |
 | [DONE] Phase 4      Lightweight Local Control-Plane / Decision Model (Fast/Slow)  |
 | [NEXT] Phase 5      Local Open-Weights Actor Backend & Tiered Model Router        |
@@ -170,7 +170,9 @@ detail.
 
 ---
 
-## Phase 2: Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation
+## Phase 2: Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation [COMPLETED]
+
+> **Implementation Spec:** Completed in Conductor track [`non-parametric-sleep_20261202`](conductor/tracks/non-parametric-sleep_20261202/spec.md) (`Phase 2.1` trajectory tracking in `internal/trajectory`, `Phase 2.2` GEPA reflection & single-transaction staging in `internal/sleep` & `internal/knowledge`, `Phase 2.3` TTL memory/CortexDB orphan/episode maintenance, cron worker in `internal/sleep/worker.go`, `/sleep` + `/skill show` provenance in `internal/commands` & `internal/gateway`, and CLI triggers in `cmd/agent` & `cmd/bob`).
 
 Before spending GPU compute on weight updates, close the Fast-Slow Training (FST)[^fst]
 "Fast Loop" and the non-parametric consolidation stage of *Language Models Need

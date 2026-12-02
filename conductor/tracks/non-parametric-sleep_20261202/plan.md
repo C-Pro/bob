@@ -117,9 +117,9 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 8 (End-to-end integration tests, docs sync & `make check` gate)
 **Targets:** `internal/sleep/integration_test.go`, `ROADMAP.md`, `conductor/index.md`
 
-- [ ] **Task: Add cross-package Phase 2 lifecycle integration test**
-    - [ ] Verify end-to-end flow on real SQLite + CortexDB: record trajectory with tool failure -> `/bad` feedback bumps `revision` -> `sleep` stages skill patch -> `/skill show` shows sleep provenance -> `/skill approve` activates revision -> second `sleep` pass is a no-op -> TTL memory expires and is purged from `memory:global:dm_memories` (while pending proposals stay reviewable) -> raw `chunk_*` and `watermark` rows remain intact.
-- [ ] **Task: Update roadmap and track status upon completion**
-    - [ ] Mark `Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)` as `[DONE]` in `ROADMAP.md` and `[x]` in `conductor/index.md`, updating `metadata.json` status to `"completed"`.
-- [ ] **Task: Full Repository Quality Gate**
-    - [ ] Run `make check` (`lint-go`, `test-go` with `-race`, `semgrep`, `osv-scanner`) and confirm 0 errors across the entire repository.
+- [x] **Task: Add cross-package Phase 2 lifecycle integration test**
+    - [x] Verify end-to-end flow on real SQLite + CortexDB: record trajectory with tool failure -> `/bad` feedback bumps `revision` -> `sleep` stages skill patch -> `/skill show` shows sleep provenance -> `/skill approve` activates revision -> second `sleep` pass is a no-op -> TTL memory expires and is purged from `memory:global:dm_memories` (while pending proposals stay reviewable) -> raw `chunk_*` and `watermark` rows remain intact.
+- [x] **Task: Update roadmap and track status upon completion**
+    - [x] Mark `Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)` as `[DONE]` in `ROADMAP.md` and `[x]` in `conductor/index.md`, updating `metadata.json` status to `"completed"`.
+- [x] **Task: Full Repository Quality Gate**
+    - [x] Run `make check` (`lint-go`, `test-go` with `-race`, `semgrep`, `osv-scanner`) and confirm 0 errors across the entire repository.
