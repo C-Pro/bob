@@ -2164,18 +2164,38 @@ func (s *Store) ExpireMemories(ctx context.Context, nowUnix int64, limit int) ([
 	if s.db == nil {
 		return nil, errors.New("database connection is nil")
 	}
-	if limit <= 0 {
-		limit = 100
-	}
-	if nowUnix <= 0 {
-		nowUnix = time.Now().Unix()
-	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin expire memories tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	expired, err := s.ExpireMemoriesTx(ctx, tx, nowUnix, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit expire memories tx: %w", err)
+	}
+	return expired, nil
+}
+
+// ExpireMemoriesTx expires up to limit approved memory versions inside an existing SQLite transaction.
+func (s *Store) ExpireMemoriesTx(ctx context.Context, tx *sql.Tx, nowUnix int64, limit int) ([]ExpiredMemory, error) {
+	if tx == nil {
+		return nil, errors.New("transaction is nil")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT item_id, id, expires_at
@@ -2249,9 +2269,6 @@ func (s *Store) ExpireMemories(ctx context.Context, nowUnix int64, limit int) ([
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit expire memories tx: %w", err)
-	}
 	return expired, nil
 }
 
