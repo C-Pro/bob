@@ -100,3 +100,8 @@
 
 - [x] **Track: Resilient `web_search` Fallback Chain (Tavily -> SearXNG -> Wikipedia)**
 *Link: [./tracks/web-search-fallback_20261130/](./tracks/web-search-fallback_20261130/) (Quota/rate-limit cooldowns for Tavily 432/433/429, configurable SearXNG JSON, Wikipedia Action API fallback, and train-only FRAMES qualification)*
+
+---
+
+- [~] **Track: Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)**
+*Link: [./tracks/non-parametric-sleep_20261202/](./tracks/non-parametric-sleep_20261202/) (Phase 2.1 trajectory consolidation tracking, Phase 2.2 GEPA reflective skill proposer, Phase 2.3 archival memory & CortexDB garbage collection, scheduled sleep worker, `/sleep` command & CLI triggers)*
