@@ -7,17 +7,17 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 1 (Trajectory consolidation schema, owner-scoped priority queries & stale-revision-safe marking)
 **Targets:** `internal/trajectory/schema.go`, `internal/trajectory/models.go`, `internal/trajectory/store.go`, `internal/trajectory/store_test.go`
 
-- [ ] **Task: Implement concurrency-safe ordered SQLite migration in `internal/trajectory/schema.go`**
-    - [ ] Keep `SchemaSQL` free of the new consolidation index so legacy databases never fail before `ALTER TABLE` runs.
-    - [ ] In `EnsureSchema`: create base tables, inspect `PRAGMA table_info(agent_trajectories)` and **close rows before DDL**, add missing columns (`consolidated_revision`, `consolidation_status`, `consolidated_at`, `consolidation_attempts`, `consolidation_last_error`) with busy/duplicate-column safety, and create `idx_trajectories_consolidation` **after** all columns exist.
-- [ ] **Task: Add owner-scoped consolidation queries & stale-revision-safe CAS methods**
-    - [ ] Add `ConsolidationStatusPending` / `Consolidated` / `Skipped` / `Failed` constants, `ListUnconsolidatedOptions` (`FrontendID`, `ScopeID`, `ActorID`, `Limit`, `MaxAttempts`, `OnlyHighSignal`, `ExcludeIDs`), and `CountUnconsolidatedOptions`.
-    - [ ] Update `insertStagedTx` (preserving stale-generation vs unchanged-replay vs substantive-update distinction) and `UpdateFeedback` so `consolidation_status = 'pending'`, `consolidation_attempts = 0`, and `consolidation_last_error = ''` reset ONLY when `revision` actually advances.
-    - [ ] Implement `ListUnconsolidated(ctx, opts)` filtering by `(frontend_id, scope_id, actor_id)` in SQL **before** `ORDER BY`/`LIMIT`, using `consolidated_revision < revision AND consolidation_attempts < ? AND consolidation_status != 'failed'`, ranked across 5 disjoint tiers (Tier 1 negative feedback > Tier 2 failure / non-positive failed-tool outcome > Tier 3 positive recovery or >=4-tool workflow > Tier 4 clean 1–3-tool turns > Tier 5 trivial 0-tool turns).
-    - [ ] Implement `MarkConsolidated(ctx, id, processedRevision, status, consolidatedAt)` (advancing `consolidated_revision` monotonically while updating current-revision status/attempts/error only when `revision = processedRevision`), `RecordConsolidationFailure(ctx, id, attemptedRevision, errMsg, maxAttempts)` (guarded by `WHERE id = ? AND revision = ? AND consolidated_revision < ?`), and `CountUnconsolidated(ctx, opts)`.
-- [ ] **Task: Step 1 Verification**
-    - [ ] Add unit tests in `internal/trajectory/store_test.go` covering: legacy DB migration ordering, owner-scoped pre-LIMIT filtering (ensuring actor A cannot starve actor B), disjoint surprise priority tiers, idempotent `MarkConsolidated`, late completion/failure callbacks arriving after `/bad` bumped `revision`, and dead-letter capping via `RecordConsolidationFailure`.
-    - [ ] Run `go test -race ./internal/trajectory/...` and verify all tests pass.
+- [x] **Task: Implement concurrency-safe ordered SQLite migration in `internal/trajectory/schema.go`**
+    - [x] Keep `SchemaSQL` free of the new consolidation index so legacy databases never fail before `ALTER TABLE` runs.
+    - [x] In `EnsureSchema`: create base tables, inspect `PRAGMA table_info(agent_trajectories)` and **close rows before DDL**, add missing columns (`consolidated_revision`, `consolidation_status`, `consolidated_at`, `consolidation_attempts`, `consolidation_last_error`) with busy/duplicate-column safety, and create `idx_trajectories_consolidation` **after** all columns exist.
+- [x] **Task: Add owner-scoped consolidation queries & stale-revision-safe CAS methods**
+    - [x] Add `ConsolidationStatusPending` / `Consolidated` / `Skipped` / `Failed` constants, `ListUnconsolidatedOptions` (`FrontendID`, `ScopeID`, `ActorID`, `Limit`, `MaxAttempts`, `OnlyHighSignal`, `ExcludeIDs`), and `CountUnconsolidatedOptions`.
+    - [x] Update `insertStagedTx` (preserving stale-generation vs unchanged-replay vs substantive-update distinction) and `UpdateFeedback` so `consolidation_status = 'pending'`, `consolidation_attempts = 0`, and `consolidation_last_error = ''` reset ONLY when `revision` actually advances.
+    - [x] Implement `ListUnconsolidated(ctx, opts)` filtering by `(frontend_id, scope_id, actor_id)` in SQL **before** `ORDER BY`/`LIMIT`, using `consolidated_revision < revision AND consolidation_attempts < ? AND consolidation_status != 'failed'`, ranked across 5 disjoint tiers (Tier 1 negative feedback > Tier 2 failure / non-positive failed-tool outcome > Tier 3 positive recovery or >=4-tool workflow > Tier 4 clean 1–3-tool turns > Tier 5 trivial 0-tool turns).
+    - [x] Implement `MarkConsolidated(ctx, id, processedRevision, status, consolidatedAt)` (advancing `consolidated_revision` monotonically while updating current-revision status/attempts/error only when `revision = processedRevision`), `RecordConsolidationFailure(ctx, id, attemptedRevision, errMsg, maxAttempts)` (guarded by `WHERE id = ? AND revision = ? AND consolidated_revision < ?`), and `CountUnconsolidated(ctx, opts)`.
+- [x] **Task: Step 1 Verification**
+    - [x] Add unit tests in `internal/trajectory/store_test.go` covering: legacy DB migration ordering, owner-scoped pre-LIMIT filtering (ensuring actor A cannot starve actor B), disjoint surprise priority tiers, idempotent `MarkConsolidated`, late completion/failure callbacks arriving after `/bad` bumped `revision`, and dead-letter capping via `RecordConsolidationFailure`.
+    - [x] Run `go test -race ./internal/trajectory/...` and verify all tests pass.
 
 ---
 

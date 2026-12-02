@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -70,6 +71,10 @@ type Store interface {
 	ListReadyForExport(ctx context.Context, now time.Time, opts ListExportOptions) ([]*Trajectory, error)
 	MarkExported(ctx context.Context, id string, revision int, exportedAt time.Time) error
 	PruneExported(ctx context.Context, olderThan time.Duration) (int64, error)
+	ListUnconsolidated(ctx context.Context, opts ListUnconsolidatedOptions) ([]*Trajectory, error)
+	MarkConsolidated(ctx context.Context, id string, processedRevision int, status ConsolidationStatus, consolidatedAt time.Time) error
+	RecordConsolidationFailure(ctx context.Context, id string, attemptedRevision int, errMsg string, maxAttempts int) error
+	CountUnconsolidated(ctx context.Context, opts CountUnconsolidatedOptions) (int, error)
 	Get(ctx context.Context, id string) (*Trajectory, error)
 	ReconcileTerminalRuns(ctx context.Context) error
 	Close() error
@@ -404,7 +409,10 @@ func (s *SQLiteStore) insertStagedTx(ctx context.Context, tx *sql.Tx, traj *Traj
 			    completed_at = ?,
 			    eligible_at = ?,
 			    privacy_level = ?,
-			    export_approved = ?
+			    export_approved = ?,
+			    consolidation_status = 'pending',
+			    consolidation_attempts = 0,
+			    consolidation_last_error = ''
 			WHERE id = ?
 		`,
 		payloadBytes,
@@ -576,7 +584,10 @@ func (s *SQLiteStore) UpdateFeedback(ctx context.Context, req FeedbackRequest) (
 			    r_eval = ?,
 			    status = 'staged',
 			    revision = ?,
-			    eligible_at = ?
+			    eligible_at = ?,
+			    consolidation_status = 'pending',
+			    consolidation_attempts = 0,
+			    consolidation_last_error = ''
 			WHERE id = ?
 		`,
 			newPayload,
@@ -657,6 +668,274 @@ func (s *SQLiteStore) ListReadyForExport(ctx context.Context, now time.Time, opt
 		return nil, err
 	}
 	return results, nil
+}
+
+const consolidationTierSQL = `
+CASE
+	WHEN (COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.has_user_feedback'), 0) != 0
+	      AND COALESCE(CAST(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.user_feedback') AS REAL), 0.0) < 0.0)
+	  OR (trim(COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.feedback_note'), '')) != ''
+	      AND COALESCE(CAST(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.user_feedback') AS REAL), 0.0) <= 0.0)
+	THEN 1
+	WHEN r_eval < 0.0
+	  OR COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.fsm_failed'), 0) != 0
+	  OR COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.budget_exhausted'), 0) != 0
+	  OR (COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.failed_tool_calls'), 0) > 0 AND r_eval <= 0.0)
+	THEN 2
+	WHEN (r_eval > 0.0 AND COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.failed_tool_calls'), 0) > 0)
+	  OR COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.total_tool_calls'), 0) >= 4
+	THEN 3
+	WHEN COALESCE(json_extract(CAST(payload AS TEXT), '$.eval_breakdown.total_tool_calls'), 0) BETWEEN 1 AND 3
+	THEN 4
+	ELSE 5
+END`
+
+func appendUnconsolidatedScopeFilters(qb *strings.Builder, args *[]any, frontendID, scopeID, actorID string, excludeIDs []string) {
+	if fe := strings.TrimSpace(frontendID); fe != "" {
+		qb.WriteString(" AND frontend_id = ?")
+		*args = append(*args, fe)
+	}
+	if sc := strings.TrimSpace(scopeID); sc != "" {
+		qb.WriteString(" AND scope_id = ?")
+		*args = append(*args, sc)
+	}
+	if ac := strings.TrimSpace(actorID); ac != "" {
+		qb.WriteString(" AND actor_id = ?")
+		*args = append(*args, ac)
+	}
+	if len(excludeIDs) > 0 {
+		placeholders := make([]string, len(excludeIDs))
+		for i, id := range excludeIDs {
+			placeholders[i] = "?"
+			*args = append(*args, id)
+		}
+		fmt.Fprintf(qb, " AND id NOT IN (%s)", strings.Join(placeholders, ", "))
+	}
+}
+
+// ListUnconsolidated returns owner-scoped unconsolidated trajectories ordered by disjoint surprise tier and recency.
+func (s *SQLiteStore) ListUnconsolidated(ctx context.Context, opts ListUnconsolidatedOptions) ([]*Trajectory, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("trajectory store database is nil")
+	}
+
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+
+	var qb strings.Builder
+	qb.WriteString(`
+		SELECT id, revision, payload FROM (
+			SELECT id, revision, payload, completed_at, `)
+	qb.WriteString(consolidationTierSQL)
+	qb.WriteString(` AS tier
+			FROM agent_trajectories
+			WHERE consolidated_revision < revision
+			  AND consolidation_attempts < ?
+			  AND consolidation_status != 'failed'`)
+
+	args := []any{maxAttempts}
+	appendUnconsolidatedScopeFilters(&qb, &args, opts.FrontendID, opts.ScopeID, opts.ActorID, opts.ExcludeIDs)
+
+	qb.WriteString(`
+		) ranked`)
+	if opts.OnlyHighSignal {
+		qb.WriteString(`
+		WHERE tier <= 3`)
+	}
+	qb.WriteString(`
+		ORDER BY tier ASC, completed_at DESC
+		LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, qb.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list unconsolidated trajectories: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []*Trajectory
+	for rows.Next() {
+		var id string
+		var rev int
+		var payloadBytes []byte
+		if err := rows.Scan(&id, &rev, &payloadBytes); err != nil {
+			return nil, fmt.Errorf("failed to scan unconsolidated trajectory: %w", err)
+		}
+		var traj Trajectory
+		if err := json.Unmarshal(payloadBytes, &traj); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal unconsolidated trajectory %s: %w", id, err)
+		}
+		if traj.ID == "" {
+			traj.ID = id
+		}
+		if rev > traj.Revision {
+			traj.Revision = rev
+		}
+		results = append(results, &traj)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// CountUnconsolidated returns the number of eligible unconsolidated trajectories matching the scoped filter.
+func (s *SQLiteStore) CountUnconsolidated(ctx context.Context, opts CountUnconsolidatedOptions) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("trajectory store database is nil")
+	}
+
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+
+	var qb strings.Builder
+	qb.WriteString(`
+		SELECT COUNT(*) FROM agent_trajectories
+		WHERE consolidated_revision < revision
+		  AND consolidation_attempts < ?
+		  AND consolidation_status != 'failed'`)
+
+	args := []any{maxAttempts}
+	appendUnconsolidatedScopeFilters(&qb, &args, opts.FrontendID, opts.ScopeID, opts.ActorID, nil)
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, qb.String(), args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("failed to count unconsolidated trajectories: %w", err)
+	}
+	return count, nil
+}
+
+// MarkConsolidated idempotently marks a specific revision of a trajectory as consolidated or skipped
+// without overwriting retry/status metadata if a newer revision has already arrived.
+func (s *SQLiteStore) MarkConsolidated(ctx context.Context, id string, processedRevision int, status ConsolidationStatus, consolidatedAt time.Time) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("trajectory ID cannot be empty")
+	}
+	if processedRevision <= 0 {
+		return fmt.Errorf("processedRevision must be positive, got %d", processedRevision)
+	}
+	if status != ConsolidationStatusConsolidated && status != ConsolidationStatusSkipped {
+		return fmt.Errorf("invalid consolidation status %q: must be 'consolidated' or 'skipped'", status)
+	}
+	if consolidatedAt.IsZero() {
+		consolidatedAt = time.Now().UTC()
+	}
+
+	return s.withRetryTx(ctx, func(tx *sql.Tx) error {
+		query := `
+			UPDATE agent_trajectories
+			SET consolidated_revision = ?,
+			    consolidated_at = ?,
+			    consolidation_status = CASE WHEN revision = ? THEN ? ELSE consolidation_status END,
+			    consolidation_attempts = CASE WHEN revision = ? THEN 0 ELSE consolidation_attempts END,
+			    consolidation_last_error = CASE WHEN revision = ? THEN '' ELSE consolidation_last_error END
+			WHERE id = ? AND consolidated_revision < ? AND revision >= ?
+		`
+		res, err := tx.ExecContext(ctx, query,
+			processedRevision,
+			formatTime(consolidatedAt),
+			processedRevision,
+			string(status),
+			processedRevision,
+			processedRevision,
+			id,
+			processedRevision,
+			processedRevision,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to mark trajectory consolidated: %w", err)
+		}
+		rowsAffected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 {
+			var exists int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM agent_trajectories WHERE id = ?", id).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrTrajectoryNotFound
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// RecordConsolidationFailure records a failed consolidation attempt for attemptedRevision
+// and transitions the trajectory to 'failed' (dead-lettered) once maxAttempts is reached.
+func (s *SQLiteStore) RecordConsolidationFailure(ctx context.Context, id string, attemptedRevision int, errMsg string, maxAttempts int) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("trajectory ID cannot be empty")
+	}
+	if attemptedRevision <= 0 {
+		return fmt.Errorf("attemptedRevision must be positive, got %d", attemptedRevision)
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	truncatedErr := truncateUTF8Bytes(errMsg, 512)
+
+	return s.withRetryTx(ctx, func(tx *sql.Tx) error {
+		query := `
+			UPDATE agent_trajectories
+			SET consolidation_attempts = consolidation_attempts + 1,
+			    consolidation_last_error = ?,
+			    consolidation_status = CASE
+			        WHEN consolidation_attempts + 1 >= ? THEN 'failed'
+			        ELSE 'pending'
+			    END
+			WHERE id = ? AND revision = ? AND consolidated_revision < ?
+		`
+		res, err := tx.ExecContext(ctx, query,
+			truncatedErr,
+			maxAttempts,
+			id,
+			attemptedRevision,
+			attemptedRevision,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to record consolidation failure: %w", err)
+		}
+		rowsAffected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 {
+			var exists int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM agent_trajectories WHERE id = ?", id).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrTrajectoryNotFound
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // MarkExported marks a specific revision of a trajectory as exported.
