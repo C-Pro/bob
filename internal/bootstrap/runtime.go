@@ -96,27 +96,10 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	// Determine embedder
 	embedder := opts.Embedder
 	if embedder == nil {
-		modelSetting := strings.ToLower(strings.TrimSpace(cfg.EmbeddingModel))
-		switch {
-		case modelSetting == "none" || modelSetting == "disabled" || modelSetting == "off":
-			embedder = nil
-		case modelSetting != "":
-			if llmClient != nil {
-				embedder = llm.NewEmbedder(llmClient, cfg.EmbeddingModel)
-			}
-		case systemOneClient != nil && cfg.SystemOneEmbeddingsEnabled:
-			sysEmb, err := llm.NewSystemOneEmbedder(systemOneClient, cfg.SystemOneEmbeddingDims, cfg.SystemOneMaxSeqLen, cfg.SystemOneFallbackOnError)
-			if err != nil {
-				return nil, fmt.Errorf("failed to initialize system1 embedder: %w", err)
-			}
-			embedder = sysEmb
-		default:
-			// Default empty string uses lazy local embedder
-			if flag.Lookup("test.v") != nil && os.Getenv("BOB_MODELS_DIR") == "" && !memory.HasLocalModelInDir(cfg.DataDir) {
-				embedder = nil
-			} else {
-				embedder = llm.NewLazyLocalEmbedder(cfg)
-			}
+		var err error
+		embedder, err = ResolveEmbedder(cfg, httpClient, llmClient, systemOneClient)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -359,6 +342,63 @@ func (r *Runtime) NewSleepWorker(notifier sleep.DMNotifier) (*sleep.Worker, erro
 		return nil, errors.New("runtime cannot be nil")
 	}
 	return sleep.NewWorker(r.Config, r.SleepEngine, r.SleepAdapter, notifier, r.SessionLocker)
+}
+
+// ResolveEmbedder builds the configured embedder (remote LLM, System1, lazy local, or nil when disabled),
+// matching bootstrap.New embedder selection semantics.
+func ResolveEmbedder(cfg *config.Config, httpClient *http.Client, llmClient *llm.Client, systemOneClient *llm.SystemOneClient) (cortexdb.Embedder, error) {
+	if cfg == nil {
+		return nil, errors.New("configuration is required")
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	if llmClient == nil && (strings.TrimSpace(cfg.OpenAIAPIKey) != "" || strings.TrimSpace(cfg.GeminiAPIKey) != "") {
+		llmClient = llm.NewClient(cfg, httpClient)
+	}
+	if systemOneClient == nil && cfg.SystemOneEnabled() {
+		var err error
+		systemOneClient, err = llm.NewSystemOneClient(cfg, httpClient)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize system1 client: %w", err)
+		}
+	}
+
+	modelSetting := strings.ToLower(strings.TrimSpace(cfg.EmbeddingModel))
+	switch {
+	case modelSetting == "none" || modelSetting == "disabled" || modelSetting == "off":
+		return nil, nil
+	case modelSetting != "":
+		if llmClient == nil {
+			return nil, nil
+		}
+		return llm.NewEmbedder(llmClient, cfg.EmbeddingModel), nil
+	case systemOneClient != nil && cfg.SystemOneEmbeddingsEnabled:
+		sysEmb, err := llm.NewSystemOneEmbedder(systemOneClient, cfg.SystemOneEmbeddingDims, cfg.SystemOneMaxSeqLen, cfg.SystemOneFallbackOnError)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize system1 embedder: %w", err)
+		}
+		return sysEmb, nil
+	default:
+		if flag.Lookup("test.v") != nil && os.Getenv("BOB_MODELS_DIR") == "" && !memory.HasLocalModelInDir(cfg.DataDir) {
+			return nil, nil
+		}
+		return llm.NewLazyLocalEmbedder(cfg), nil
+	}
+}
+
+// ResolveManagementEmbedder resolves the configured embedder for live CLI/maintenance writes and fails
+// loudly when a remote embedding_model is configured without an API key, preventing ready-with-NULL vectors.
+func ResolveManagementEmbedder(cfg *config.Config, httpClient *http.Client) (cortexdb.Embedder, error) {
+	emb, err := ResolveEmbedder(cfg, httpClient, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	modelSetting := strings.ToLower(strings.TrimSpace(cfg.EmbeddingModel))
+	if modelSetting != "" && modelSetting != "none" && modelSetting != "disabled" && modelSetting != "off" && emb == nil {
+		return nil, fmt.Errorf("embedding_model %q requires OpenAI or Gemini API credentials for live index updates", cfg.EmbeddingModel)
+	}
+	return emb, nil
 }
 
 // RegisterFrontend registers a frontend binding with both the AgentEngine and the FSMEngine.

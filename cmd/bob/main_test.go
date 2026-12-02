@@ -20,7 +20,11 @@ import (
 
 	"bob/internal/bootstrap"
 	"bob/internal/config"
+	"bob/internal/knowledge"
+	"bob/internal/memory"
 	"bob/internal/sandbox"
+	"bob/internal/sleep"
+	"bob/internal/trajectory"
 )
 
 func writeValidConfigFile(t *testing.T, llmURL string) string {
@@ -831,4 +835,304 @@ func TestRun_Stdin_Timeout(t *testing.T) {
 	code := run([]string{"-p", "-", "--config", cfgPath, "--timeout", "50ms"}, r, &stdout, &stderr)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "Error: timed out reading stdin")
+}
+
+func TestRun_SleepSkillMemory_Exclusions(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "dry-run without sleep",
+			args: []string{"--dry-run"},
+			want: "--dry-run can only be used with --sleep",
+		},
+		{
+			name: "sleep and prompt mutually exclusive",
+			args: []string{"--sleep", "-p", "hi"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "skill and memory mutually exclusive",
+			args: []string{"--skill", "--memory", "list"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "sleep with mount rejected",
+			args: []string{"--sleep", "--mount", "."},
+			want: "cannot be combined",
+		},
+		{
+			name: "skill with model rejected",
+			args: []string{"--skill", "--model", "gpt-4o", "list"},
+			want: "cannot be combined",
+		},
+		{
+			name: "sleep unexpected positional arg rejected",
+			args: []string{"--sleep", "extra"},
+			want: `unexpected argument "extra"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args, nil, &stdout, &stderr)
+			assert.Equal(t, 2, code)
+			assert.Contains(t, stderr.String(), tc.want)
+		})
+	}
+}
+
+func TestRun_SleepDryRun_KeylessZeroWrite(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := `llm:
+  api_key: ""
+  base_url: "http://127.0.0.1:9999/v1"
+  model: ""
+  embedding_model: "none"
+data_dir: "` + dataDir + `"
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--sleep", "--dry-run", "--config", cfgPath}, nil, &stdout, &stderr)
+	assert.Equal(t, 0, code, stderr.String())
+
+	var rep sleep.RunReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &rep))
+	assert.True(t, rep.DryRun)
+	assert.Equal(t, "cli", rep.ChatID)
+
+	// Strictly read-only dry-run must not materialize dm_cli.db on disk.
+	_, err := os.Stat(filepath.Join(dataDir, "dm_cli.db"))
+	assert.True(t, os.IsNotExist(err), "dry-run must not create dm_cli.db")
+}
+
+func TestRun_SleepSkillAndMemoryLifecycle_LocalCLI(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := `{
+			"action": "create_skill",
+			"rationale": "CLI trajectory showed repeated exit status 1 when running missing script.",
+			"skill": {
+				"name": "cli_verify_paths",
+				"description": "Verify local file paths before running commands.",
+				"triggers": ["no such file", "exit status 1"],
+				"tags": ["cli", "files"],
+				"instructions_markdown": "## Check Paths\nRun ls or stat before executing scripts."
+			}
+		}`
+		resp := openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionChoice{
+				{
+					Message: openai.ChatCompletionMessage{
+						Role:    openai.ChatMessageRoleAssistant,
+						Content: payload,
+					},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer ts.Close()
+
+	cfgPath := writeValidConfigFile(t, ts.URL)
+	cfg, err := config.LoadFromFile(cfgPath)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	memMgr := memory.NewManager(cfg, nil)
+	cdb, err := memMgr.GetDB(ctx, "cli", true)
+	require.NoError(t, err)
+	tStore, err := trajectory.NewStore(cdb.SQL())
+	require.NoError(t, err)
+	require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+		ID:            "traj_local_1",
+		RunID:         "run_local_1",
+		FrontendID:    "cli",
+		SessionID:     "cli",
+		ScopeID:       "cli",
+		ActorID:       "local",
+		ExecutionKind: "interactive",
+		PrivacyLevel:  "private",
+		Generation:    1,
+		Reward:        -1.0,
+		Breakdown:     trajectory.EvalBreakdown{FSMFailed: true, TotalToolCalls: 1, FailedToolCalls: 1},
+		Steps:         []trajectory.Step{{Index: 0, Action: "bash", Observation: "exit status 1"}},
+		CreatedAt:     time.Now().UTC(),
+		CompletedAt:   time.Now().UTC(),
+	}, 0))
+
+	kStore := knowledge.NewStore(cdb.SQL())
+	require.NoError(t, knowledge.EnsureKnowledgeSchema(ctx, cdb.SQL()))
+	_, memVer1, err := kStore.ProposeMemory(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+	}, &knowledge.MemoryVersion{
+		Type:       knowledge.MemoryTypePreference,
+		Content:    "Always run go test -race before finishing.",
+		Confidence: 0.95,
+	})
+	require.NoError(t, err)
+	_, memVer2, err := kStore.ProposeMemory(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+	}, &knowledge.MemoryVersion{
+		Type:       knowledge.MemoryTypeFact,
+		Content:    "Obsolete flag --foo removed.",
+		Confidence: 0.80,
+	})
+	require.NoError(t, err)
+	require.NoError(t, memMgr.Close())
+
+	// 1. Run bob --sleep to stage a skill proposal from traj_local_1.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--sleep", "--config", cfgPath}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+
+	var sleepRep sleep.RunReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &sleepRep))
+	assert.Equal(t, 1, sleepRep.SkillsProposed)
+	assert.Equal(t, 1, sleepRep.PendingProposalsAfter)
+
+	// 2. bob --skill list pending shows proposed skill.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--skill", "--config", cfgPath, "list", "pending"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "cli_verify_paths")
+
+	// Extract pending version ID via knowledge store so we can test show & approve.
+	memMgr2 := memory.NewManager(cfg, nil)
+	cdb2, err := memMgr2.GetDB(ctx, "cli", true)
+	require.NoError(t, err)
+	ks2 := knowledge.NewStore(cdb2.SQL())
+	pendingSkills, err := ks2.ListItems(ctx, "cli", knowledge.KindSkill, "pending")
+	require.NoError(t, err)
+	require.Len(t, pendingSkills, 1)
+	skillVerID := pendingSkills[0].ID + "@1"
+	require.NoError(t, memMgr2.Close())
+
+	// 3. bob --skill show <verID> includes sleep provenance (trajectory + rationale).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--skill", "--config", cfgPath, "show", skillVerID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "traj_local_1@1")
+	assert.Contains(t, stdout.String(), "repeated exit status 1")
+
+	// 4. bob --skill approve <verID> activates it cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--skill", "--config", cfgPath, "approve", skillVerID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "has been approved and activated")
+
+	// 5. bob --memory list pending / approve / reject works locally.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--memory", "--config", cfgPath, "list", "pending"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "Always run go test -race")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--memory", "--config", cfgPath, "approve", memVer1.ID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "has been approved")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--memory", "--config", cfgPath, "reject", memVer2.ID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "has been rejected")
+}
+
+func TestRun_SkillApprove_ResolvesConfiguredEmbedder(t *testing.T) {
+	var embedCalls int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			embedCalls++
+			_ = json.NewEncoder(w).Encode(openai.EmbeddingResponse{
+				Data: []openai.Embedding{{Embedding: []float32{0.1, 0.2, 0.3, 0.4}, Index: 0}},
+			})
+			return
+		}
+		http.Error(w, "unexpected endpoint", http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	unkeyedCfg := filepath.Join(dir, "unkeyed.yaml")
+	require.NoError(t, os.WriteFile(unkeyedCfg, []byte(`llm:
+  api_key: ""
+  base_url: "`+ts.URL+`"
+  model: "test-model"
+  embedding_model: "text-embedding-3-small"
+data_dir: "`+dataDir+`"
+`), 0o600))
+
+	// Unkeyed remote embedding_model must fail loudly before approving/indexing NULL vectors.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--skill", "--config", unkeyedCfg, "approve", "skill_1@1"}, nil, &stdout, &stderr)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr.String(), "Error initializing embedder")
+
+	// Keyed remote embedding_model calls configured embeddings endpoint when approving.
+	keyedCfg := filepath.Join(dir, "keyed.yaml")
+	require.NoError(t, os.WriteFile(keyedCfg, []byte(`llm:
+  api_key: "test-key"
+  base_url: "`+ts.URL+`"
+  model: "test-model"
+  embedding_model: "text-embedding-3-small"
+data_dir: "`+dataDir+`"
+`), 0o600))
+	cfg, err := config.LoadFromFile(keyedCfg)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	memMgr := memory.NewManager(cfg, nil)
+	cdb, err := memMgr.GetDB(ctx, "cli", true)
+	require.NoError(t, err)
+	require.NoError(t, knowledge.EnsureKnowledgeSchema(ctx, cdb.SQL()))
+	kStore := knowledge.NewStore(cdb.SQL())
+	_, ver, err := kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+	}, &knowledge.SkillVersion{
+		Name:                 "embed_skill",
+		Description:          "Embed check",
+		InstructionsMarkdown: "Run checks.",
+	})
+	require.NoError(t, err)
+	_, memVer, err := kStore.ProposeMemory(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+	}, &knowledge.MemoryVersion{
+		Type:       knowledge.MemoryTypeFact,
+		Content:    "Pending memory to reject without key",
+		Confidence: 0.9,
+	})
+	require.NoError(t, err)
+	require.NoError(t, memMgr.Close())
+
+	// Non-embedding mutations (reject) succeed even without API credentials under remote embedding_model.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--memory", "--config", unkeyedCfg, "reject", memVer.ID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Contains(t, stdout.String(), "has been rejected")
+
+	// Keyed approval calls configured embeddings endpoint when approving.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--skill", "--config", keyedCfg, "approve", ver.ID}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.GreaterOrEqual(t, embedCalls, 1)
+	assert.Contains(t, stdout.String(), "has been approved and activated")
 }

@@ -101,16 +101,16 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 7 (Manual `/sleep` Besedka command, `/skill show` provenance & CLI triggers + review)
 **Targets:** `internal/commands/sleep.go`, `internal/commands/sleep_test.go`, `internal/commands/skill.go`, `internal/gateway/sleep_commands.go`, `internal/gateway/gateway.go`, `cmd/agent/main.go`, `cmd/bob/main.go`, `cmd/bob/main_test.go`
 
-- [ ] **Task: Implement `/sleep` Besedka command and `/skill show` sleep provenance**
-    - [ ] Create `internal/commands/sleep.go` (`SleepHandler`) supporting `/sleep status` and `/sleep run [--dry-run]`, strictly DM-only, owner-authorized, and scoped to `(frontend_id, chat_id, actor_id)`.
-    - [ ] Update `commands.SkillHandler.handleShow` (via narrow optional provenance lookup) to display `sleep_proposals` source trajectory IDs and rationale when viewing a sleep-staged skill version.
-    - [ ] Wire `handleSleepCommand` in `internal/gateway/sleep_commands.go` and `internal/gateway/gateway.go` using `VerifyDMOwner`.
-- [ ] **Task: Add one-shot CLI sleep triggers & local CLI proposal review**
-    - [ ] In `cmd/agent/main.go`, branch `-sleep`, `-sleep-dry-run`, `-sleep-chat`, and opt-in `-sleep-prune-graph` *before* `ValidateBesedka`, S3 recovery, GEOIP, and gateway startup (mirroring `-backup` / `-regenerate-vectors`).
-    - [ ] In `cmd/bob/main.go`, branch `--sleep [--dry-run]` and local proposal review (`--skill list|show|approve|reject <id>`, `--memory list|show|approve|reject <id>`) *before* `-p` enforcement and `ValidateCLI`, enforcing mutual exclusion with `-p`/`--mount`/`--sandbox`/`--net`/`--image` and operating on `dm_cli.db` (`chatID="cli"`, `actorID="local"`).
-- [ ] **Task: Step 7 Verification**
-    - [ ] Add tests in `internal/commands/sleep_test.go`, `internal/commands/skill_test.go`, `internal/gateway/`, and `cmd/bob/main_test.go` verifying DM-only enforcement, owner authorization, `/sleep status`, `/sleep run --dry-run`, `/skill show` provenance, and `bob --sleep` + `bob --skill approve`.
-    - [ ] Run `go test -race ./internal/commands/... ./internal/gateway/... ./cmd/...`.
+- [x] **Task: Implement `/sleep` Besedka command and `/skill show` sleep provenance**
+    - [x] Create `internal/commands/sleep.go` (`SleepHandler`) supporting `/sleep status` and `/sleep run [--dry-run]`, strictly DM-only, owner-authorized, and scoped to `(frontend_id, chat_id, actor_id)`.
+    - [x] Update `commands.SkillHandler.handleShow` (via narrow optional provenance lookup) to display `sleep_proposals` source trajectory IDs and rationale when viewing a sleep-staged skill version.
+    - [x] Wire `handleSleepCommand` in `internal/gateway/sleep_commands.go` and `internal/gateway/gateway.go` using `VerifyDMOwner`.
+- [x] **Task: Add one-shot CLI sleep triggers & local CLI proposal review**
+    - [x] In `cmd/agent/main.go`, branch `-sleep`, `-sleep-dry-run`, `-sleep-chat`, and opt-in `-sleep-prune-graph` *before* `ValidateBesedka`, S3 recovery, GEOIP, and gateway startup (mirroring `-backup` / `-regenerate-vectors`).
+    - [x] In `cmd/bob/main.go`, branch `--sleep [--dry-run]` and local proposal review (`--skill list|show|approve|reject <id>`, `--memory list|show|approve|reject <id>`) *before* `-p` enforcement and `ValidateCLI`, enforcing mutual exclusion with `-p`/`--mount`/`--sandbox`/`--net`/`--image` and operating on `dm_cli.db` (`chatID="cli"`, `actorID="local"`).
+- [x] **Task: Step 7 Verification**
+    - [x] Add tests in `internal/commands/sleep_test.go`, `internal/commands/skill_test.go`, `internal/gateway/`, and `cmd/bob/main_test.go` verifying DM-only enforcement, owner authorization, `/sleep status`, `/sleep run --dry-run`, `/skill show` provenance, and `bob --sleep` + `bob --skill approve`.
+    - [x] Run `go test -race ./internal/commands/... ./internal/gateway/... ./cmd/...`.
 
 ---
 

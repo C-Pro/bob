@@ -1610,7 +1610,7 @@ func (g *Gateway) ProcessMessage(ctx context.Context, msg models.Message) error 
 	if cmdToCheck == "" {
 		cmdToCheck = strings.ToLower(promptRootCommand)
 	}
-	if cmdToCheck == "/memory" || cmdToCheck == "/skill" || cmdToCheck == "/schedule" || cmdToCheck == "/sandbox" ||
+	if cmdToCheck == "/memory" || cmdToCheck == "/skill" || cmdToCheck == "/sleep" || cmdToCheck == "/schedule" || cmdToCheck == "/sandbox" ||
 		cmdToCheck == "/good" || cmdToCheck == "/bad" || cmdToCheck == "/rate" {
 		shouldProcess = true
 		if promptText == "" {
@@ -1691,6 +1691,15 @@ func (g *Gateway) ProcessMessage(ctx context.Context, msg models.Message) error 
 	}
 	if strings.EqualFold(rootCommand, "/skill") {
 		return g.handleSkillCommand(ctx, msg, skillCmdText, senderName, isChatDM)
+	}
+
+	sleepCmdText := cleanText
+	if strings.EqualFold(promptRootCommand, "/sleep") {
+		sleepCmdText = strings.TrimSpace(promptText)
+		rootCommand = promptRootCommand
+	}
+	if strings.EqualFold(rootCommand, "/sleep") {
+		return g.handleSleepCommand(ctx, msg, sleepCmdText, senderName, isChatDM)
 	}
 
 	feedbackCmdText := cleanText

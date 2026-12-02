@@ -317,3 +317,74 @@ func TestSkillHandler_Lifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, res.Reply, "has been permanently deleted")
 }
+
+func TestSkillHandler_ShowSleepProvenance(t *testing.T) {
+	ctx := context.Background()
+	store, _ := setupTestKnowledgeStore(t)
+
+	allowAuth := commands.AuthorizerFunc(func(_ context.Context, _ agentapi.SessionRef, _ agentapi.Actor, _, _ string) error {
+		return nil
+	})
+	h := commands.NewSkillHandler(store, nil, allowAuth, "bot_1")
+
+	session := agentapi.SessionRef{
+		FrontendID: "besedka",
+		SessionID:  "chat_dm_1",
+		ScopeID:    "chat_dm_1",
+	}
+	actor := agentapi.Actor{ID: "user_alice"}
+
+	item, ver, err := store.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "chat_dm_1",
+		UserID: "user_alice",
+	}, &knowledge.SkillVersion{
+		Name:                 "git_verify",
+		Description:          "Verify git status before committing",
+		InstructionsMarkdown: "Run git status",
+	})
+	require.NoError(t, err)
+
+	h.SetSleepProvenanceLookup(commands.SleepProvenanceLookupFunc(func(_ context.Context, versionID string) (*commands.SleepProposalProvenance, bool, error) {
+		if versionID != ver.ID {
+			return nil, false, nil
+		}
+		return &commands.SleepProposalProvenance{
+			ProposalID: "sprop_123",
+			SleepRunID: "sleep_run_456",
+			Action:     "create_skill",
+			Rationale:  "Observed repeated failed git commits due to dirty submodules.",
+			SourceTrajectories: []commands.SleepSourceRef{
+				{ID: "traj_a", Revision: 2},
+				{ID: "traj_b", Revision: 1},
+			},
+			CreatedAt: 1700000000,
+		}, true, nil
+	}))
+
+	// Version view shows full sleep proposal provenance
+	res, err := h.Handle(ctx, commands.Request{
+		Session:    session,
+		Actor:      actor,
+		Command:    "skill",
+		Subcommand: "show",
+		Args:       []string{ver.ID},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, res.Reply, "sprop_123")
+	assert.Contains(t, res.Reply, "sleep_run_456")
+	assert.Contains(t, res.Reply, "traj_a@2")
+	assert.Contains(t, res.Reply, "traj_b@1")
+	assert.Contains(t, res.Reply, "dirty submodules")
+
+	// Item view for unapproved item also includes staged proposal provenance
+	res, err = h.Handle(ctx, commands.Request{
+		Session:    session,
+		Actor:      actor,
+		Command:    "skill",
+		Subcommand: "show",
+		Args:       []string{item.ID},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, res.Reply, "sprop_123")
+	assert.Contains(t, res.Reply, "traj_a@2")
+}

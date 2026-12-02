@@ -9,6 +9,7 @@ import (
 	"bob/internal/agentapi"
 	"bob/internal/commands"
 	"bob/internal/models"
+	"bob/internal/sleep"
 )
 
 func (g *Gateway) handleSkillCommand(ctx context.Context, msg models.Message, text, senderName string, isDM bool) error {
@@ -27,6 +28,7 @@ func (g *Gateway) handleSkillCommand(ctx context.Context, msg models.Message, te
 	}
 
 	g.mu.Lock()
+	sp := g.storeProvider
 	botID := g.botUserID
 	botUser := g.botUser
 	if botUser.ID == "" && botID != "" {
@@ -66,6 +68,35 @@ func (g *Gateway) handleSkillCommand(ctx context.Context, msg models.Message, te
 	})
 
 	handler := commands.NewSkillHandler(kStore, indexer, auth, botID)
+	if sp != nil {
+		handler.SetSleepProvenanceLookup(commands.SleepProvenanceLookupFunc(func(lookupCtx context.Context, versionID string) (*commands.SleepProposalProvenance, bool, error) {
+			rawDB, dbErr := sp.GetRawDB(lookupCtx, msg.ChatID, isDM)
+			if dbErr != nil {
+				return nil, false, dbErr
+			}
+			prov, ok, lookupErr := sleep.LookupProposalProvenance(lookupCtx, rawDB, versionID)
+			if lookupErr != nil || !ok || prov == nil {
+				return nil, ok, lookupErr
+			}
+			out := &commands.SleepProposalProvenance{
+				ProposalID: prov.ProposalID,
+				SleepRunID: prov.SleepRunID,
+				Action:     prov.Action,
+				Rationale:  prov.Rationale,
+				CreatedAt:  prov.CreatedAt,
+			}
+			if len(prov.SourceTrajectories) > 0 {
+				out.SourceTrajectories = make([]commands.SleepSourceRef, 0, len(prov.SourceTrajectories))
+				for _, src := range prov.SourceTrajectories {
+					out.SourceTrajectories = append(out.SourceTrajectories, commands.SleepSourceRef{
+						ID:       src.ID,
+						Revision: src.Revision,
+					})
+				}
+			}
+			return out, true, nil
+		}))
+	}
 	res, err := handler.Handle(ctx, req)
 	if err != nil {
 		return err
