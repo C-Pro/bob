@@ -40,13 +40,13 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 3 (Atomic cross-process episodic index pruning with immutable raw-chunk & watermark guarantee)
 **Targets:** `internal/memory/episode.go`, `internal/memory/episode_test.go`
 
-- [ ] **Task: Implement atomic `Manager.PruneStaleEpisodes` in `internal/memory/episode.go`**
-    - [ ] Synchronize `PruneStaleEpisodes` with `IndexMessages` by acquiring `m.acquireChatLock(ctx, chatID, isDM)` once at `PruneStaleEpisodes` entry (preserving single lock acquisition in `IndexMessages`; `saveEpisode` does NOT re-acquire).
-    - [ ] Deduplicate `model_derived = 1` rows sharing identical `(chat_id, chat_type, thread_id, start_seq, end_seq)` (keeping the newest row) and prune `model_derived = 1` rows older than `RetentionDays` when `task_status != EpisodeStatusOngoing`.
-    - [ ] Inside one `BEGIN IMMEDIATE` SQLite transaction on `db.SQL()`, conditionally delete from `memory_episodes` (`WHERE id = ? AND model_derived = 1 AND task_status != 'ongoing' AND end_time = ?`) and, only when `RowsAffected() == 1`, delete the corresponding `episode:<id>` row from `messages` (`session_id = 'memory:global:episode'`) and clean up empty `sessions`—eliminating cross-process and crash races while preserving 100% of raw `chunk_*` records and `watermark`.
-- [ ] **Task: Step 3 Verification**
-    - [ ] Add unit tests in `internal/memory/episode_test.go` verifying duplicate episode deduplication across `thread_id`/`chat_type`, retention pruning (skipping `ongoing` and `model_derived = 0`), two-manager/two-connection cross-process race safety with `saveEpisode`, and strict immutability of `chunk_*` and `watermark`.
-    - [ ] Run `go test -race ./internal/memory/...` and verify all tests pass.
+- [x] **Task: Implement atomic `Manager.PruneStaleEpisodes` in `internal/memory/episode.go`**
+    - [x] Synchronize `PruneStaleEpisodes` with `IndexMessages` by acquiring `m.acquireChatLock(ctx, chatID, isDM)` once at `PruneStaleEpisodes` entry (preserving single lock acquisition in `IndexMessages`; `saveEpisode` does NOT re-acquire).
+    - [x] Deduplicate `model_derived = 1` rows sharing identical `(chat_id, chat_type, thread_id, start_seq, end_seq)` (keeping the newest row) and prune `model_derived = 1` rows older than `RetentionDays` when `task_status != EpisodeStatusOngoing`.
+    - [x] Inside one `BEGIN IMMEDIATE` SQLite transaction on `db.SQL()`, conditionally delete from `memory_episodes` (`WHERE id = ? AND model_derived = 1 AND task_status != 'ongoing' AND end_time = ?`) and, only when `RowsAffected() == 1`, delete the corresponding `episode:<id>` row from `messages` (`session_id = 'memory:global:episode'`) and clean up empty `sessions`—eliminating cross-process and crash races while preserving 100% of raw `chunk_*` records and `watermark`.
+- [x] **Task: Step 3 Verification**
+    - [x] Add unit tests in `internal/memory/episode_test.go` verifying duplicate episode deduplication across `thread_id`/`chat_type`, retention pruning (skipping `ongoing` and `model_derived = 0`), two-manager/two-connection cross-process race safety with `saveEpisode`, and strict immutability of `chunk_*` and `watermark`.
+    - [x] Run `go test -race ./internal/memory/...` and verify all tests pass.
 
 ---
 
