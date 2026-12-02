@@ -151,6 +151,21 @@ type fileConfig struct {
 		EpisodesEnabled          *bool          `yaml:"episodes_enabled"`
 		FallbackOnError          *bool          `yaml:"fallback_on_error"`
 	} `yaml:"system1"`
+	Sleep struct {
+		Enabled                         *bool          `yaml:"enabled"`
+		Cron                            *string        `yaml:"cron"`
+		ProposerModel                   *string        `yaml:"proposer_model"`
+		ProposerBaseURL                 *string        `yaml:"proposer_base_url"`
+		ProposerAPIKey                  *string        `yaml:"proposer_api_key"`
+		ProposerAllowUnauthenticated    *bool          `yaml:"proposer_allow_unauthenticated"`
+		ProposerAllowCrossOriginPrivate *bool          `yaml:"proposer_allow_cross_origin_private"`
+		MaxTrajectoriesPerChat          *int           `yaml:"max_trajectories_per_chat"`
+		MaxProposerCallsPerPass         *int           `yaml:"max_proposer_calls_per_pass"`
+		MaxPendingProposalsPerChat      *int           `yaml:"max_pending_proposals_per_chat"`
+		EpisodeRetentionDays            *int           `yaml:"episode_retention_days"`
+		NotifyDM                        *bool          `yaml:"notify_dm"`
+		ChatTimeout                     *time.Duration `yaml:"chat_timeout"`
+	} `yaml:"sleep"`
 }
 
 // checkFileSecurity verifies that a file is regular, has safe permissions, and is owned by expectedUID.
@@ -485,6 +500,65 @@ func LoadFromFile(path string) (*Config, error) {
 		cfg.SystemOneFallbackOnError = *fc.SystemOne.FallbackOnError
 	}
 
+	// 9. Sleep Settings
+	if fc.Sleep.Enabled != nil {
+		cfg.SleepEnabled = *fc.Sleep.Enabled
+	}
+	if fc.Sleep.Cron != nil {
+		cfg.SleepCron = strings.TrimSpace(*fc.Sleep.Cron)
+		if cfg.SleepCron == "" {
+			cfg.sleepCronExplicitInvalid = true
+		}
+	}
+	if fc.Sleep.ProposerModel != nil {
+		cfg.SleepProposerModel = strings.TrimSpace(*fc.Sleep.ProposerModel)
+	}
+	if fc.Sleep.ProposerBaseURL != nil {
+		cfg.SleepProposerBaseURL = strings.TrimSpace(*fc.Sleep.ProposerBaseURL)
+	}
+	if fc.Sleep.ProposerAPIKey != nil {
+		cfg.SleepProposerAPIKey = strings.TrimSpace(*fc.Sleep.ProposerAPIKey)
+	}
+	if fc.Sleep.ProposerAllowUnauthenticated != nil {
+		cfg.SleepProposerAllowUnauthenticated = *fc.Sleep.ProposerAllowUnauthenticated
+	}
+	if fc.Sleep.ProposerAllowCrossOriginPrivate != nil {
+		cfg.SleepProposerAllowCrossOriginPrivate = *fc.Sleep.ProposerAllowCrossOriginPrivate
+	}
+	if fc.Sleep.MaxTrajectoriesPerChat != nil {
+		cfg.SleepMaxTrajectoriesPerChat = *fc.Sleep.MaxTrajectoriesPerChat
+		if *fc.Sleep.MaxTrajectoriesPerChat <= 0 {
+			cfg.sleepMaxTrajectoriesExplicitInvalid = true
+		}
+	}
+	if fc.Sleep.MaxProposerCallsPerPass != nil {
+		cfg.SleepMaxProposerCallsPerPass = *fc.Sleep.MaxProposerCallsPerPass
+		if *fc.Sleep.MaxProposerCallsPerPass <= 0 {
+			cfg.sleepMaxProposerCallsExplicitInvalid = true
+		}
+	}
+	if fc.Sleep.MaxPendingProposalsPerChat != nil {
+		cfg.SleepMaxPendingProposalsPerChat = *fc.Sleep.MaxPendingProposalsPerChat
+		if *fc.Sleep.MaxPendingProposalsPerChat <= 0 {
+			cfg.sleepMaxPendingExplicitInvalid = true
+		}
+	}
+	if fc.Sleep.EpisodeRetentionDays != nil {
+		cfg.SleepEpisodeRetentionDays = *fc.Sleep.EpisodeRetentionDays
+		if *fc.Sleep.EpisodeRetentionDays < 0 {
+			cfg.sleepEpisodeRetentionExplicitInvalid = true
+		}
+	}
+	if fc.Sleep.NotifyDM != nil {
+		cfg.SleepNotifyDM = *fc.Sleep.NotifyDM
+	}
+	if fc.Sleep.ChatTimeout != nil {
+		cfg.SleepChatTimeout = *fc.Sleep.ChatTimeout
+		if *fc.Sleep.ChatTimeout <= 0 {
+			cfg.sleepChatTimeoutExplicitInvalid = true
+		}
+	}
+
 	return cfg, nil
 }
 
@@ -570,6 +644,9 @@ func (c *Config) ValidateCLI() error {
 	if err := c.validateWebSearch(); err != nil {
 		return err
 	}
+	if err := c.ValidateSleep(); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -640,6 +717,21 @@ sandbox:
   # tasks_max: 1024
   # extra_paths: [] # Additional host directories to mount read-only and prepend to sandbox $PATH
   # auto_toolchains: false # Automatically discover and mount host dev toolchains (mise, pyenv, cargo)
+
+# sleep:
+#   enabled: false
+#   cron: "0 3 * * *"
+#   proposer_model: ""
+#   proposer_base_url: ""
+#   proposer_api_key: ""
+#   proposer_allow_unauthenticated: false
+#   proposer_allow_cross_origin_private: false
+#   max_trajectories_per_chat: 20
+#   max_proposer_calls_per_pass: 5
+#   max_pending_proposals_per_chat: 5
+#   episode_retention_days: 90
+#   notify_dm: true
+#   chat_timeout: "3m"
 `
 
 // WriteTemplate creates a commented default configuration file at path with 0600 permissions,

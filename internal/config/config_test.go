@@ -1417,3 +1417,123 @@ func TestWebSearchConfigEnvAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestSleepConfigEnvAndValidation(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg := Defaults()
+		assert.False(t, cfg.SleepEnabled)
+		assert.Equal(t, DefaultSleepCron, cfg.SleepCron)
+		assert.Equal(t, DefaultSleepMaxTrajectoriesPerChat, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, DefaultSleepMaxProposerCallsPerPass, cfg.SleepMaxProposerCallsPerPass)
+		assert.Equal(t, DefaultSleepMaxPendingProposalsPerChat, cfg.SleepMaxPendingProposalsPerChat)
+		assert.Equal(t, DefaultSleepEpisodeRetentionDays, cfg.SleepEpisodeRetentionDays)
+		assert.True(t, cfg.SleepNotifyDM)
+		assert.Equal(t, DefaultSleepChatTimeout, cfg.SleepChatTimeout)
+		require.NoError(t, cfg.Validate(false))
+	})
+
+	t.Run("env_overrides", func(t *testing.T) {
+		t.Setenv("SLEEP_ENABLED", "true")
+		t.Setenv("SLEEP_CRON", "30 4 * * *")
+		t.Setenv("SLEEP_PROPOSER_MODEL", "gpt-proposer")
+		t.Setenv("SLEEP_PROPOSER_BASE_URL", "http://127.0.0.1:8091/v1")
+		t.Setenv("SLEEP_PROPOSER_ALLOW_UNAUTHENTICATED", "true")
+		t.Setenv("SLEEP_PROPOSER_ALLOW_CROSS_ORIGIN_PRIVATE", "true")
+		t.Setenv("SLEEP_MAX_TRAJECTORIES_PER_CHAT", "12")
+		t.Setenv("SLEEP_MAX_PROPOSER_CALLS_PER_PASS", "3")
+		t.Setenv("SLEEP_MAX_PENDING_PROPOSALS_PER_CHAT", "4")
+		t.Setenv("SLEEP_EPISODE_RETENTION_DAYS", "0")
+		t.Setenv("SLEEP_NOTIFY_DM", "false")
+		t.Setenv("SLEEP_CHAT_TIMEOUT", "5m")
+
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate(false))
+		assert.True(t, cfg.SleepEnabled)
+		assert.Equal(t, "30 4 * * *", cfg.SleepCron)
+		assert.Equal(t, "gpt-proposer", cfg.SleepProposerModel)
+		assert.Equal(t, "http://127.0.0.1:8091/v1", cfg.SleepProposerBaseURL)
+		assert.True(t, cfg.SleepProposerAllowUnauthenticated)
+		assert.True(t, cfg.SleepProposerAllowCrossOriginPrivate)
+		assert.Equal(t, 12, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 3, cfg.SleepMaxProposerCallsPerPass)
+		assert.Equal(t, 4, cfg.SleepMaxPendingProposalsPerChat)
+		assert.Equal(t, 0, cfg.SleepEpisodeRetentionDays)
+		assert.False(t, cfg.SleepNotifyDM)
+		assert.Equal(t, 5*time.Minute, cfg.SleepChatTimeout)
+	})
+
+	t.Run("same_origin_vs_cross_origin_credentials", func(t *testing.T) {
+		same, err := SameOrigin("https://api.example.com:443/v1", "https://API.EXAMPLE.COM/other")
+		require.NoError(t, err)
+		assert.True(t, same)
+
+		sameDiffPort, err := SameOrigin("http://127.0.0.1:8080/v1", "http://127.0.0.1:8090/v1")
+		require.NoError(t, err)
+		assert.False(t, sameDiffPort)
+
+		// Same origin permits inheriting primary LLM key without SleepProposerAPIKey.
+		cfgSame := Defaults()
+		cfgSame.OpenAIBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfgSame.OpenAIAPIKey = "primary-key"
+		cfgSame.SleepProposerBaseURL = "https://generativelanguage.googleapis.com/v1/"
+		require.NoError(t, cfgSame.ValidateBesedka(true))
+
+		// Distinct origin without SleepProposerAPIKey or SleepProposerAllowUnauthenticated MUST fail.
+		cfgCross := Defaults()
+		cfgCross.OpenAIBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfgCross.OpenAIAPIKey = "primary-key"
+		cfgCross.SleepProposerBaseURL = "http://127.0.0.1:8091/v1"
+		assert.ErrorContains(t, cfgCross.ValidateBesedka(true), "sleep.proposer_api_key")
+
+		// Distinct origin succeeds with explicit SleepProposerAPIKey.
+		cfgCross.SleepProposerAPIKey = "proposer-key"
+		require.NoError(t, cfgCross.ValidateBesedka(true))
+	})
+
+	t.Run("validation_errors", func(t *testing.T) {
+		t.Setenv("SLEEP_CRON", "")
+		cfgEmptyCron, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgEmptyCron.Validate(false), "SLEEP_CRON")
+
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+			errSub string
+		}{
+			{
+				name:   "invalid cron",
+				mutate: func(c *Config) { c.SleepCron = "not a cron" },
+				errSub: "invalid sleep.cron",
+			},
+			{
+				name:   "negative max trajectories",
+				mutate: func(c *Config) { c.SleepMaxTrajectoriesPerChat = -1 },
+				errSub: "invalid sleep.max_trajectories_per_chat",
+			},
+			{
+				name:   "negative retention days",
+				mutate: func(c *Config) { c.SleepEpisodeRetentionDays = -1 },
+				errSub: "invalid sleep.episode_retention_days",
+			},
+			{
+				name:   "negative chat timeout",
+				mutate: func(c *Config) { c.SleepChatTimeout = -1 * time.Second },
+				errSub: "invalid sleep.chat_timeout",
+			},
+			{
+				name:   "invalid proposer url",
+				mutate: func(c *Config) { c.SleepProposerBaseURL = "ftp://example.com" },
+				errSub: "invalid sleep.proposer_base_url",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Defaults()
+				tc.mutate(cfg)
+				assert.ErrorContains(t, cfg.Validate(false), tc.errSub)
+			})
+		}
+	})
+}

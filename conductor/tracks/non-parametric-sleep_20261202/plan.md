@@ -53,13 +53,13 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 4 (Sleep configuration, origin-safe credential checks & validation)
 **Targets:** `internal/config/config.go`, `internal/config/file.go`, `internal/config/config_test.go`, `internal/config/file_test.go`
 
-- [ ] **Task: Add Sleep settings to `Config`, env loader, YAML schema, and template**
-    - [ ] Add `SleepEnabled`, `SleepCron`, `SleepProposerModel`, `SleepProposerBaseURL`, `SleepProposerAPIKey`, `SleepProposerAllowUnauthenticated`, `SleepProposerAllowCrossOriginPrivate`, `SleepMaxTrajectoriesPerChat`, `SleepMaxProposerCallsPerPass`, `SleepMaxPendingProposalsPerChat`, `SleepEpisodeRetentionDays`, `SleepNotifyDM`, and `SleepChatTimeout` to `internal/config/config.go`.
-    - [ ] Add pointer YAML fields (`*bool`, `*int`, `*string`, `*time.Duration`) under `sleep:` in `internal/config/file.go` (`fileConfig` and `WriteTemplate`) so explicit `false`/`0` overrides work cleanly.
-    - [ ] Implement a shared `validateSleepConfig()` helper invoked by `Validate`, `ValidateBesedka`, and `ValidateCLI` (in `internal/config/file.go`): validate `SleepCron` via `scheduler.ParseCronSchedule`, require limits `>= 1` (and `SleepEpisodeRetentionDays >= 0`), positive `SleepChatTimeout`, valid URL for `SleepProposerBaseURL`, and cross-origin credential rules (never inheriting `OpenAIAPIKey` across distinct URL origins).
-- [ ] **Task: Step 4 Verification**
-    - [ ] Add unit tests in `internal/config/config_test.go` and `internal/config/file_test.go` covering defaults, explicit `false`/`0` YAML overrides, invalid cron/limits rejection, and cross-origin key isolation validation.
-    - [ ] Run `go test -race ./internal/config/...` and verify all tests pass.
+- [x] **Task: Add Sleep settings to `Config`, env loader, YAML schema, and template**
+    - [x] Add `SleepEnabled`, `SleepCron`, `SleepProposerModel`, `SleepProposerBaseURL`, `SleepProposerAPIKey`, `SleepProposerAllowUnauthenticated`, `SleepProposerAllowCrossOriginPrivate`, `SleepMaxTrajectoriesPerChat`, `SleepMaxProposerCallsPerPass`, `SleepMaxPendingProposalsPerChat`, `SleepEpisodeRetentionDays`, `SleepNotifyDM`, and `SleepChatTimeout` to `internal/config/config.go`.
+    - [x] Add pointer YAML fields (`*bool`, `*int`, `*string`, `*time.Duration`) under `sleep:` in `internal/config/file.go` (`fileConfig` and `WriteTemplate`) so explicit `false`/`0` overrides work cleanly.
+    - [x] Implement a shared `validateSleepConfig()` helper invoked by `Validate`, `ValidateBesedka`, and `ValidateCLI` (in `internal/config/file.go`): validate `SleepCron` via `scheduler.ParseCronSchedule`, require limits `>= 1` (and `SleepEpisodeRetentionDays >= 0`), positive `SleepChatTimeout`, valid URL for `SleepProposerBaseURL`, and cross-origin credential rules (never inheriting `OpenAIAPIKey` across distinct URL origins).
+- [x] **Task: Step 4 Verification**
+    - [x] Add unit tests in `internal/config/config_test.go` and `internal/config/file_test.go` covering defaults, explicit `false`/`0` YAML overrides, invalid cron/limits rejection, and cross-origin key isolation validation.
+    - [x] Run `go test -race ./internal/config/...` and verify all tests pass.
 
 ---
 

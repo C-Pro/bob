@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"bob/internal/sandbox"
+	"bob/internal/scheduler"
 )
 
 // DefaultUserAgent is the standard User-Agent header used for outgoing HTTP requests.
@@ -44,6 +46,14 @@ const (
 	DefaultTavilyQuotaCooldown = 30 * time.Minute
 	// DefaultTavilyRateLimitCooldown is the base cooldown after Tavily HTTP 429.
 	DefaultTavilyRateLimitCooldown = 60 * time.Second
+
+	// Non-parametric Sleep defaults (Phase 2).
+	DefaultSleepCron                       = "0 3 * * *"
+	DefaultSleepMaxTrajectoriesPerChat     = 20
+	DefaultSleepMaxProposerCallsPerPass    = 5
+	DefaultSleepMaxPendingProposalsPerChat = 5
+	DefaultSleepEpisodeRetentionDays       = 90
+	DefaultSleepChatTimeout                = 3 * time.Minute
 )
 
 // DefaultWebSearchProviders is the default ordered fallback chain for web_search.
@@ -155,6 +165,27 @@ type Config struct {
 	systemOneTimeoutExplicitInvalid   bool
 	systemOneDimsExplicitInvalid      bool
 	systemOneLoopGuardExplicitInvalid bool
+
+	SleepEnabled                         bool
+	SleepCron                            string
+	SleepProposerModel                   string
+	SleepProposerBaseURL                 string
+	SleepProposerAPIKey                  string
+	SleepProposerAllowUnauthenticated    bool
+	SleepProposerAllowCrossOriginPrivate bool
+	SleepMaxTrajectoriesPerChat          int
+	SleepMaxProposerCallsPerPass         int
+	SleepMaxPendingProposalsPerChat      int
+	SleepEpisodeRetentionDays            int
+	SleepNotifyDM                        bool
+	SleepChatTimeout                     time.Duration
+
+	sleepCronExplicitInvalid               bool
+	sleepMaxTrajectoriesExplicitInvalid    bool
+	sleepMaxProposerCallsExplicitInvalid   bool
+	sleepMaxPendingExplicitInvalid         bool
+	sleepEpisodeRetentionExplicitInvalid   bool
+	sleepChatTimeoutExplicitInvalid        bool
 }
 
 // DefaultSandboxAllowedImages defines standard safe container images.
@@ -330,6 +361,14 @@ func Defaults() *Config {
 		SystemOneLoopGuardMode:            DefaultSystemOneLoopGuardMode,
 		SystemOneEpisodesEnabled:          true,
 		SystemOneFallbackOnError:          true,
+		SleepEnabled:                      false,
+		SleepCron:                         DefaultSleepCron,
+		SleepMaxTrajectoriesPerChat:       DefaultSleepMaxTrajectoriesPerChat,
+		SleepMaxProposerCallsPerPass:      DefaultSleepMaxProposerCallsPerPass,
+		SleepMaxPendingProposalsPerChat:   DefaultSleepMaxPendingProposalsPerChat,
+		SleepEpisodeRetentionDays:         DefaultSleepEpisodeRetentionDays,
+		SleepNotifyDM:                     true,
+		SleepChatTimeout:                  DefaultSleepChatTimeout,
 	}
 }
 
@@ -656,6 +695,70 @@ func LoadFromEnv() (*Config, error) {
 	}
 	cfg.SystemOneFallbackOnError = sys1FallbackOnError
 
+	sleepEnabled, err := getEnvBoolOrDefault("SLEEP_ENABLED", cfg.SleepEnabled)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepEnabled = sleepEnabled
+
+	if rawCron, ok := os.LookupEnv("SLEEP_CRON"); ok {
+		cfg.SleepCron = strings.TrimSpace(rawCron)
+		if cfg.SleepCron == "" {
+			cfg.sleepCronExplicitInvalid = true
+		}
+	}
+	cfg.SleepProposerModel = strings.TrimSpace(os.Getenv("SLEEP_PROPOSER_MODEL"))
+	cfg.SleepProposerBaseURL = strings.TrimSpace(os.Getenv("SLEEP_PROPOSER_BASE_URL"))
+	cfg.SleepProposerAPIKey = strings.TrimSpace(os.Getenv("SLEEP_PROPOSER_API_KEY"))
+
+	sleepAllowUnauth, err := getEnvBoolOrDefault("SLEEP_PROPOSER_ALLOW_UNAUTHENTICATED", cfg.SleepProposerAllowUnauthenticated)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepProposerAllowUnauthenticated = sleepAllowUnauth
+
+	sleepAllowCrossOriginPriv, err := getEnvBoolOrDefault("SLEEP_PROPOSER_ALLOW_CROSS_ORIGIN_PRIVATE", cfg.SleepProposerAllowCrossOriginPrivate)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepProposerAllowCrossOriginPrivate = sleepAllowCrossOriginPriv
+
+	sleepMaxTraj, err := getEnvIntStrict("SLEEP_MAX_TRAJECTORIES_PER_CHAT", cfg.SleepMaxTrajectoriesPerChat)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepMaxTrajectoriesPerChat = sleepMaxTraj
+
+	sleepMaxCalls, err := getEnvIntStrict("SLEEP_MAX_PROPOSER_CALLS_PER_PASS", cfg.SleepMaxProposerCallsPerPass)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepMaxProposerCallsPerPass = sleepMaxCalls
+
+	sleepMaxPending, err := getEnvIntStrict("SLEEP_MAX_PENDING_PROPOSALS_PER_CHAT", cfg.SleepMaxPendingProposalsPerChat)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepMaxPendingProposalsPerChat = sleepMaxPending
+
+	sleepRetention, err := getEnvNonNegIntStrict("SLEEP_EPISODE_RETENTION_DAYS", cfg.SleepEpisodeRetentionDays)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepEpisodeRetentionDays = sleepRetention
+
+	sleepNotifyDM, err := getEnvBoolOrDefault("SLEEP_NOTIFY_DM", cfg.SleepNotifyDM)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepNotifyDM = sleepNotifyDM
+
+	sleepChatTimeout, err := getEnvDurationStrict("SLEEP_CHAT_TIMEOUT", cfg.SleepChatTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepChatTimeout = sleepChatTimeout
+
 	cfg.SandboxDrivers = getEnvSliceOrDefault("SANDBOX_DRIVERS", cfg.SandboxDrivers)
 	cfg.SandboxDockerSocket = getEnvOrDefault("SANDBOX_DOCKER_SOCKET", cfg.SandboxDockerSocket)
 	cfg.SandboxAllowedImages = getEnvSliceOrDefault("SANDBOX_ALLOWED_IMAGES", cfg.SandboxAllowedImages)
@@ -894,6 +997,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if err := c.validateWebSearch(); err != nil {
 		return err
 	}
+	if err := c.ValidateSleep(); err != nil {
+		return err
+	}
 	sbxCfg := c.SandboxConfig()
 	if err := sbxCfg.Validate(); err != nil {
 		return err
@@ -996,6 +1102,122 @@ func (c *Config) validateWebSearch() error {
 	}
 	if c.TavilyRateLimitCooldown == 0 {
 		c.TavilyRateLimitCooldown = DefaultTavilyRateLimitCooldown
+	}
+
+	return nil
+}
+
+// NormalizeOrigin extracts and normalizes the scheme://host:port origin of rawURL.
+func NormalizeOrigin(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("URL cannot be empty")
+	}
+	u, err := url.ParseRequestURI(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid URL scheme %q, must be http or https", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", errors.New("URL must specify a hostname")
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port)), nil
+}
+
+// SameOrigin reports whether two HTTP(S) URLs share the exact same normalized scheme, host, and effective port.
+func SameOrigin(rawA, rawB string) (bool, error) {
+	if strings.TrimSpace(rawA) == "" || strings.TrimSpace(rawB) == "" {
+		return false, nil
+	}
+	origA, err := NormalizeOrigin(rawA)
+	if err != nil {
+		return false, err
+	}
+	origB, err := NormalizeOrigin(rawB)
+	if err != nil {
+		return false, err
+	}
+	return origA == origB, nil
+}
+
+// ValidateSleep validates Phase 2 non-parametric sleep configuration and cross-origin proposer credentials.
+func (c *Config) ValidateSleep() error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	if c.sleepCronExplicitInvalid {
+		return errors.New("invalid sleep.cron / SLEEP_CRON: cannot be empty")
+	}
+	if strings.TrimSpace(c.SleepCron) == "" {
+		c.SleepCron = DefaultSleepCron
+	}
+	if _, err := scheduler.ParseCronSchedule(c.SleepCron); err != nil {
+		return fmt.Errorf("invalid sleep.cron %q: %w", c.SleepCron, err)
+	}
+
+	if c.sleepMaxTrajectoriesExplicitInvalid || c.SleepMaxTrajectoriesPerChat < 0 {
+		return fmt.Errorf("invalid sleep.max_trajectories_per_chat: must be >= 1, got %d", c.SleepMaxTrajectoriesPerChat)
+	}
+	if c.SleepMaxTrajectoriesPerChat == 0 {
+		c.SleepMaxTrajectoriesPerChat = DefaultSleepMaxTrajectoriesPerChat
+	}
+
+	if c.sleepMaxProposerCallsExplicitInvalid || c.SleepMaxProposerCallsPerPass < 0 {
+		return fmt.Errorf("invalid sleep.max_proposer_calls_per_pass: must be >= 1, got %d", c.SleepMaxProposerCallsPerPass)
+	}
+	if c.SleepMaxProposerCallsPerPass == 0 {
+		c.SleepMaxProposerCallsPerPass = DefaultSleepMaxProposerCallsPerPass
+	}
+
+	if c.sleepMaxPendingExplicitInvalid || c.SleepMaxPendingProposalsPerChat < 0 {
+		return fmt.Errorf("invalid sleep.max_pending_proposals_per_chat: must be >= 1, got %d", c.SleepMaxPendingProposalsPerChat)
+	}
+	if c.SleepMaxPendingProposalsPerChat == 0 {
+		c.SleepMaxPendingProposalsPerChat = DefaultSleepMaxPendingProposalsPerChat
+	}
+
+	if c.sleepEpisodeRetentionExplicitInvalid || c.SleepEpisodeRetentionDays < 0 {
+		return fmt.Errorf("invalid sleep.episode_retention_days: must be >= 0, got %d", c.SleepEpisodeRetentionDays)
+	}
+
+	if c.sleepChatTimeoutExplicitInvalid || c.SleepChatTimeout < 0 {
+		return fmt.Errorf("invalid sleep.chat_timeout: must be positive, got %v", c.SleepChatTimeout)
+	}
+	if c.SleepChatTimeout == 0 {
+		c.SleepChatTimeout = DefaultSleepChatTimeout
+	}
+
+	c.SleepProposerModel = strings.TrimSpace(c.SleepProposerModel)
+	c.SleepProposerBaseURL = strings.TrimSpace(c.SleepProposerBaseURL)
+	c.SleepProposerAPIKey = strings.TrimSpace(c.SleepProposerAPIKey)
+
+	if c.SleepProposerBaseURL != "" {
+		if err := validateURL(c.SleepProposerBaseURL); err != nil {
+			return fmt.Errorf("invalid sleep.proposer_base_url: %w", err)
+		}
+		primaryBaseURL := strings.TrimSpace(c.OpenAIBaseURL)
+		if primaryBaseURL == "" {
+			primaryBaseURL = strings.TrimSpace(c.GeminiBaseURL)
+		}
+		sameOrigin, err := SameOrigin(c.SleepProposerBaseURL, primaryBaseURL)
+		if err != nil {
+			sameOrigin = false
+		}
+		if !sameOrigin && c.SleepProposerAPIKey == "" && !c.SleepProposerAllowUnauthenticated {
+			return errors.New("sleep.proposer_api_key (or sleep.proposer_allow_unauthenticated: true) is required when sleep.proposer_base_url uses a distinct origin from the primary LLM endpoint")
+		}
 	}
 
 	return nil
