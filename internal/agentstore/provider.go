@@ -362,6 +362,48 @@ func (p *MemoryStoreProvider) ReconcileChat(ctx context.Context, chatID string, 
 	return idx.ReconcilePending(ctx, limit)
 }
 
+// KnowledgeMaintenanceResult summarizes one bounded orphan-sweep and index-reconciliation pass.
+type KnowledgeMaintenanceResult struct {
+	EnqueuedOrphans int
+	Reconciled      int
+	NextCursor      string
+	EOF             bool
+}
+
+// MaintainKnowledgeChat runs orphan detection and pending index reconciliation for a DM chat
+// inside a single entry.reconcileGate acquisition without recursive locking.
+func (p *MemoryStoreProvider) MaintainKnowledgeChat(ctx context.Context, chatID string, isDM bool, afterID string, limit int) (*KnowledgeMaintenanceResult, error) {
+	if !isDM || chatID == "townhall" {
+		return &KnowledgeMaintenanceResult{EOF: true}, nil
+	}
+
+	entry := p.getOrCreateKnowledgeEntry(chatID, isDM)
+	select {
+	case entry.reconcileGate <- struct{}{}:
+		defer func() { <-entry.reconcileGate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	idx, err := p.GetKnowledgeIndexer(ctx, chatID, isDM)
+	if err != nil {
+		return nil, err
+	}
+
+	enqueued, nextCursor, eof, err := idx.EnqueueOrphanedIndexDeletions(ctx, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	reconciled, recErr := idx.ReconcilePending(ctx, limit)
+	return &KnowledgeMaintenanceResult{
+		EnqueuedOrphans: enqueued,
+		Reconciled:      reconciled,
+		NextCursor:      nextCursor,
+		EOF:             eof,
+	}, recErr
+}
+
 // GetKnowledgeSearcher resolves a knowledge.Searcher for a chat context and user.
 func (p *MemoryStoreProvider) GetKnowledgeSearcher(ctx context.Context, chatID string, isDM bool, userID string) (*knowledge.Searcher, error) {
 	if !isDM || chatID == "townhall" {

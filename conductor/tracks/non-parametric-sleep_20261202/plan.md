@@ -24,16 +24,16 @@ Each step below is scoped to remain independently verifiable with green `go test
 ## Step 2 (Knowledge TTL expiration, transactional skill staging helpers & cursor-based orphan cleanup)
 **Targets:** `internal/knowledge/store.go`, `internal/knowledge/indexer.go`, `internal/agentstore/provider.go`, `internal/knowledge/store_test.go`, `internal/knowledge/indexer_test.go`
 
-- [ ] **Task: Implement atomic TTL expiration and transaction-aware staging helpers in `internal/knowledge/store.go`**
-    - [ ] Define `ExpiredMemory` (`ItemID`, `VersionID`, `ExpiresAt`) and implement `Store.ExpireMemories(ctx, nowUnix, limit)` (requiring `limit > 0`, default 100): mark expired approved `memory_versions` as `VersionStatusExpired`, update parent `knowledge_items` (`active_version_id = NULL`, `status = 'pending'` if proposed revisions remain else `'archived'`), and enqueue `version_id` into `pending_index_deletions`.
-    - [ ] Expose transaction-aware helpers for atomic sleep staging: `ProposeSkillTx(ctx, tx, item, version)`, `CountPendingVersionsTx(ctx, tx, chatID, userID, kind)`, and `ListActiveOrProposedSkillVersionsTx` (for exact composite deduplication inside the same transaction).
-- [ ] **Task: Implement cursor-paginated CortexDB `memory:global:dm_*` orphan sweep via deletion queue**
-    - [ ] Add a narrow SQL keyset-paginated enumerator in `internal/knowledge/indexer.go` querying `messages WHERE session_id IN ('memory:global:dm_memories', 'memory:global:dm_skills') AND id > ? ORDER BY id ASC LIMIT ?` (including expired records) and returning `(versionIDs, nextCursor, eof, err)`.
-    - [ ] Add `Indexer.EnqueueOrphanedIndexDeletions(ctx, afterID, limit)` checking `store.IsVersionActiveAndApproved` and calling `store.EnqueueIndexDeletion` (never bypassing `PurgePendingDeletion` / `DiscardStaleDeletionJob`).
-    - [ ] Expose serialized per-chat maintenance on `MemoryStoreProvider` (`MaintainKnowledgeChat`) running `EnqueueOrphanedIndexDeletions` + `ReconcilePending` inside a single `entry.reconcileGate` acquisition without recursive locking.
-- [ ] **Task: Step 2 Verification**
-    - [ ] Add unit tests in `internal/knowledge/store_test.go` and `internal/knowledge/indexer_test.go` verifying: TTL expiration archiving items without pending revisions, transitioning items with pending revisions to `'pending'` so `/memory approve` still succeeds, `ProposeSkillTx` + `CountPendingVersionsTx` rollback/commit atomicity, keyset cursor pagination + EOF wraparound on `memory:global:dm_*` buckets, and concurrent re-enable/approval protection via `DiscardStaleDeletionJob`.
-    - [ ] Run `go test -race ./internal/knowledge/... ./internal/agentstore/...` and verify all tests pass.
+- [x] **Task: Implement atomic TTL expiration and transaction-aware staging helpers in `internal/knowledge/store.go`**
+    - [x] Define `ExpiredMemory` (`ItemID`, `VersionID`, `ExpiresAt`) and implement `Store.ExpireMemories(ctx, nowUnix, limit)` (requiring `limit > 0`, default 100): mark expired approved `memory_versions` as `VersionStatusExpired`, update parent `knowledge_items` (`active_version_id = NULL`, `status = 'pending'` if proposed revisions remain else `'archived'`), and enqueue `version_id` into `pending_index_deletions`.
+    - [x] Expose transaction-aware helpers for atomic sleep staging: `ProposeSkillTx(ctx, tx, item, version)`, `CountPendingVersionsTx(ctx, tx, chatID, userID, kind)`, and `ListActiveOrProposedSkillVersionsTx` (for exact composite deduplication inside the same transaction).
+- [x] **Task: Implement cursor-paginated CortexDB `memory:global:dm_*` orphan sweep via deletion queue**
+    - [x] Add a narrow SQL keyset-paginated enumerator in `internal/knowledge/indexer.go` querying `messages WHERE session_id IN ('memory:global:dm_memories', 'memory:global:dm_skills') AND id > ? ORDER BY id ASC LIMIT ?` (including expired records) and returning `(versionIDs, nextCursor, eof, err)`.
+    - [x] Add `Indexer.EnqueueOrphanedIndexDeletions(ctx, afterID, limit)` checking `store.IsVersionActiveAndApproved` and calling `store.EnqueueIndexDeletion` (never bypassing `PurgePendingDeletion` / `DiscardStaleDeletionJob`).
+    - [x] Expose serialized per-chat maintenance on `MemoryStoreProvider` (`MaintainKnowledgeChat`) running `EnqueueOrphanedIndexDeletions` + `ReconcilePending` inside a single `entry.reconcileGate` acquisition without recursive locking.
+- [x] **Task: Step 2 Verification**
+    - [x] Add unit tests in `internal/knowledge/store_test.go` and `internal/knowledge/indexer_test.go` verifying: TTL expiration archiving items without pending revisions, transitioning items with pending revisions to `'pending'` so `/memory approve` still succeeds, `ProposeSkillTx` + `CountPendingVersionsTx` rollback/commit atomicity, keyset cursor pagination + EOF wraparound on `memory:global:dm_*` buckets, and concurrent re-enable/approval protection via `DiscardStaleDeletionJob`.
+    - [x] Run `go test -race ./internal/knowledge/... ./internal/agentstore/...` and verify all tests pass.
 
 ---
 

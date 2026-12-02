@@ -656,3 +656,89 @@ func TestIndexer_PurgePendingDeletion_AuthoritativePreAndPostChecks(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, IndexStatusPending, sv.IndexStatus)
 }
+
+func TestIndexer_CursorOrphanSweep_PaginationAndConcurrencyGuard(t *testing.T) {
+	ctx := context.Background()
+	vDB := setupTestVectorDB(t)
+	// Share the same SQLite DB so knowledge tables and CortexDB messages table reside together.
+	rawDB := vDB.SQL()
+	require.NoError(t, EnsureKnowledgeSchema(ctx, rawDB))
+	kStore := NewStore(rawDB)
+	indexer := NewIndexer(kStore, vDB)
+
+	// Create 3 active memories and 1 active skill, index all 4 into CortexDB.
+	var memIDs []string
+	for i := 0; i < 3; i++ {
+		item, ver, err := kStore.ProposeMemory(ctx, &KnowledgeItem{
+			ChatID: "chat_orphan",
+			UserID: "user_orphan",
+		}, &MemoryVersion{
+			Type:       MemoryTypeFact,
+			Content:    "Orphan sweep memory " + string(rune('A'+i)),
+			Confidence: 1.0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, kStore.ApproveVersion(ctx, ver.ID, "user_orphan"))
+		require.NoError(t, indexer.IndexVersion(ctx, ver.ID))
+		memIDs = append(memIDs, item.ID+"|"+ver.ID)
+		_ = item
+	}
+
+	sItem, sVer, err := kStore.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "chat_orphan",
+		UserID: "user_orphan",
+	}, &SkillVersion{
+		Name:                 "orphan_skill",
+		Description:          "desc",
+		Triggers:             []string{"orphan"},
+		Tags:                 []string{"test"},
+		InstructionsMarkdown: "steps",
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, sVer.ID, "user_orphan"))
+	require.NoError(t, indexer.IndexVersion(ctx, sVer.ID))
+
+	// Make memory #0 and skill orphaned directly in SQLite (simulating crashed deletion/TTL).
+	_, err = rawDB.ExecContext(ctx, "UPDATE knowledge_items SET status = 'archived', active_version_id = NULL WHERE id = ?", sItem.ID)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, "UPDATE memory_versions SET status = 'expired' WHERE item_id = (SELECT item_id FROM memory_versions LIMIT 1)")
+	require.NoError(t, err)
+
+	// Paginate across all 4 CortexDB records with page limit = 2.
+	var totalEnqueued int
+	cursor := ""
+	pages := 0
+	for {
+		enq, nextCur, eof, err := indexer.EnqueueOrphanedIndexDeletions(ctx, cursor, 2)
+		require.NoError(t, err)
+		totalEnqueued += enq
+		pages++
+		cursor = nextCur
+		if eof {
+			assert.Empty(t, cursor)
+			break
+		}
+		assert.NotEmpty(t, cursor)
+	}
+	assert.GreaterOrEqual(t, pages, 2)
+	assert.Equal(t, 2, totalEnqueued)
+
+	// Re-enable skill before ReconcilePending drains deletions -> DiscardStaleDeletionJob protects it.
+	_, err = rawDB.ExecContext(ctx, "UPDATE knowledge_items SET status = 'active', active_version_id = ? WHERE id = ?", sVer.ID, sItem.ID)
+	require.NoError(t, err)
+
+	_, err = indexer.ReconcilePending(ctx, 20)
+	require.NoError(t, err)
+
+	// Re-enabled skill remains in CortexDB messages, while expired memory orphan was purged.
+	var skillMsgCount int
+	err = rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE id = ?", sVer.ID).Scan(&skillMsgCount)
+	require.NoError(t, err)
+	assert.Equal(t, 1, skillMsgCount)
+
+	// Check remaining indexed records count is 3 (2 active memories + 1 re-enabled skill).
+	recs, _, eof, err := ListIndexedKnowledgeIDs(ctx, rawDB, "", 50)
+	require.NoError(t, err)
+	assert.True(t, eof)
+	assert.Len(t, recs, 3)
+}

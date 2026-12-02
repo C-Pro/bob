@@ -1177,3 +1177,175 @@ func TestStore_ActiveCounts(t *testing.T) {
 	assert.Equal(t, 1, counts.MemoryCount, "expired memory must be excluded")
 	assert.Equal(t, 1, counts.SkillCount)
 }
+
+func TestStore_ExpireMemories_ArchivesAndPreservesPending(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	now := time.Now().Unix()
+
+	// 1. Expired memory with NO pending revisions -> transitions to archived + enqueues deletion.
+	itemArch, verArch, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Temporary note",
+		Confidence: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verArch.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now-10, verArch.ID)
+	require.NoError(t, err)
+
+	// 2. Expired memory WITH a pending proposed revision -> transitions to pending (reviewable).
+	itemPend, verPend1, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Old temporary goal",
+		Confidence: 0.9,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verPend1.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now-5, verPend1.ID)
+	require.NoError(t, err)
+
+	_, verPend2, err := store.ProposeMemory(ctx, nil, &MemoryVersion{
+		ItemID:     itemPend.ID,
+		Type:       MemoryTypeFact,
+		Content:    "Updated goal",
+		Confidence: 1.0,
+		Provenance: Provenance{ChatID: "chat_exp", UserID: "user_exp"},
+	})
+	require.NoError(t, err)
+
+	// 3. Unexpired memory must remain untouched.
+	itemKeep, verKeep, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Future note",
+		Confidence: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verKeep.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now+3600, verKeep.ID)
+	require.NoError(t, err)
+
+	expired, err := store.ExpireMemories(ctx, now, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 2)
+
+	// Verify itemArch -> archived, active_version_id == "", and remains discoverable in ListItems(..., "expired")
+	gotArch, err := store.GetItem(ctx, itemArch.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusArchived, gotArch.Status)
+	assert.Empty(t, gotArch.ActiveVersionID)
+	gotVerArch, err := store.GetMemoryVersion(ctx, verArch.ID)
+	require.NoError(t, err)
+	assert.Equal(t, VersionStatusExpired, gotVerArch.Status)
+	expiredList, err := store.ListItems(ctx, "chat_exp", KindMemory, "expired")
+	require.NoError(t, err)
+	var expiredItemIDs []string
+	for _, it := range expiredList {
+		expiredItemIDs = append(expiredItemIDs, it.ID)
+	}
+	assert.Contains(t, expiredItemIDs, itemArch.ID)
+
+	// Verify itemPend -> pending, active_version_id == "", and /memory approve still succeeds on verPend2
+	gotPend, err := store.GetItem(ctx, itemPend.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusPending, gotPend.Status)
+	assert.Empty(t, gotPend.ActiveVersionID)
+	require.NoError(t, store.ApproveVersion(ctx, verPend2.ID, "user_exp"))
+	gotPendAfter, err := store.GetItem(ctx, itemPend.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusActive, gotPendAfter.Status)
+	assert.Equal(t, verPend2.ID, gotPendAfter.ActiveVersionID)
+
+	// Verify itemKeep remains active
+	gotKeep, err := store.GetItem(ctx, itemKeep.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusActive, gotKeep.Status)
+	assert.Equal(t, verKeep.ID, gotKeep.ActiveVersionID)
+
+	// Verify pending_index_deletions contains both expired versions
+	dels, err := store.GetPendingIndexDeletions(ctx, 10)
+	require.NoError(t, err)
+	var delIDs []string
+	for _, d := range dels {
+		delIDs = append(delIDs, d.VersionID)
+	}
+	assert.Contains(t, delIDs, verArch.ID)
+	assert.Contains(t, delIDs, verPend1.ID)
+}
+
+func TestStore_TransactionalSkillStagingHelpers(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	// Rollback atomicity
+	tx1, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, _, err = store.ProposeSkillTx(ctx, tx1, &KnowledgeItem{
+		ChatID: "chat_tx",
+		UserID: "user_tx",
+	}, &SkillVersion{
+		Name:                 "rolled_back_skill",
+		Description:          "desc",
+		Triggers:             []string{"t1"},
+		Tags:                 []string{"tag1"},
+		InstructionsMarkdown: "# steps",
+	})
+	require.NoError(t, err)
+	cnt, err := store.CountPendingVersionsTx(ctx, tx1, "chat_tx", "user_tx", KindSkill)
+	require.NoError(t, err)
+	assert.Equal(t, 1, cnt)
+	require.NoError(t, tx1.Rollback())
+
+	// After rollback, count is 0
+	tx2, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	cnt, err = store.CountPendingVersionsTx(ctx, tx2, "chat_tx", "user_tx", KindSkill)
+	require.NoError(t, err)
+	assert.Equal(t, 0, cnt)
+
+	// Commit and verify composite hash deduplication (ignores trigger/tag order & whitespace)
+	_, ver, err := store.ProposeSkillTx(ctx, tx2, &KnowledgeItem{
+		ChatID: "chat_tx",
+		UserID: "user_tx",
+	}, &SkillVersion{
+		Name:                 "deploy_helper",
+		Description:          "Deploy guide",
+		Triggers:             []string{"deploy", "release"},
+		Tags:                 []string{"ops", "ci"},
+		InstructionsMarkdown: "Run make deploy",
+	})
+	require.NoError(t, err)
+	require.NoError(t, tx2.Commit())
+
+	tx3, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx3.Rollback() }()
+
+	hashSame := ComputeSkillCompositeHash(" deploy_helper ", "Deploy guide", []string{"release", "deploy", "deploy"}, []string{"ci", "ops"}, "  Run make deploy\n")
+	dup, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "user_tx", hashSame)
+	require.NoError(t, err)
+	assert.True(t, dup)
+
+	// Scoped per user: another user does not match
+	dupOther, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "other_user", hashSame)
+	require.NoError(t, err)
+	assert.False(t, dupOther)
+
+	hashDiff := ComputeSkillCompositeHash("deploy_helper", "Deploy guide", []string{"deploy"}, []string{"ops"}, "Different instructions")
+	dupDiff, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "user_tx", hashDiff)
+	require.NoError(t, err)
+	assert.False(t, dupDiff)
+	_ = ver
+}
