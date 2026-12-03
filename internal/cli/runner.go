@@ -279,9 +279,24 @@ func Run(ctx context.Context, rt *bootstrap.Runtime, opts Options, stdout, stder
 	if rt.StoreProvider != nil {
 		if kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true); err == nil && kStore != nil {
 			if counts, err := kStore.ActiveCounts(ctx, "cli"); err == nil {
+				var skillCatalog []prompt.CLISkillSummary
+				if entries, err := kStore.ListActiveSkillCatalog(ctx, "cli", "local", prompt.MaxCLISkillCatalogItems); err == nil {
+					skillCatalog = make([]prompt.CLISkillSummary, 0, len(entries))
+					for _, e := range entries {
+						skillCatalog = append(skillCatalog, prompt.CLISkillSummary{
+							ItemID:      e.ItemID,
+							Name:        e.Name,
+							Description: e.Description,
+							Triggers:    e.Triggers,
+						})
+					}
+				} else {
+					slog.Warn("failed to load active skill catalog for CLI prompt", "error", err)
+				}
 				kInfo = &prompt.CLIKnowledgeInfo{
 					MemoryCount: counts.MemoryCount,
 					SkillCount:  counts.SkillCount,
+					Skills:      skillCatalog,
 				}
 			}
 		}

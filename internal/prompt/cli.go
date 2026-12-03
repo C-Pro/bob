@@ -4,8 +4,18 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"bob/internal/agentapi"
+)
+
+const (
+	// MaxCLISkillCatalogItems bounds how many active skills appear in the CLI prompt catalog.
+	MaxCLISkillCatalogItems = 20
+	maxCLISkillCatalogBytes = 3072
+	maxCLISkillDescRunes    = 160
+	maxCLISkillTriggerItems = 3
+	maxCLISkillTrigRunes    = 100
 )
 
 // CLISandboxInfo holds sandbox execution environment details for prompt rendering.
@@ -16,10 +26,19 @@ type CLISandboxInfo struct {
 	Network           string
 }
 
-// CLIKnowledgeInfo holds counts of stored knowledge items for prompt rendering.
+// CLISkillSummary holds compact active-skill metadata rendered into the CLI Knowledge Base catalog.
+type CLISkillSummary struct {
+	ItemID      string
+	Name        string
+	Description string
+	Triggers    []string
+}
+
+// CLIKnowledgeInfo holds counts and compact active-skill summaries for CLI prompt rendering.
 type CLIKnowledgeInfo struct {
 	MemoryCount int
 	SkillCount  int
+	Skills      []CLISkillSummary
 }
 
 // CLIPromptContext specifies the environment and available capabilities for the CLI runner.
@@ -108,13 +127,109 @@ func RenderCLI(ctx CLIPromptContext) string {
 	// Knowledge Base
 	if ctx.Knowledge != nil {
 		b.WriteString("\nKnowledge Base:\n")
-		if ctx.Knowledge.MemoryCount == 0 && ctx.Knowledge.SkillCount == 0 {
+		if ctx.Knowledge.MemoryCount == 0 && ctx.Knowledge.SkillCount == 0 && len(ctx.Knowledge.Skills) == 0 {
 			b.WriteString("Currently empty (0 memories, 0 skills stored). Do not attempt to query or load memories or skills.\n")
 		} else {
 			fmt.Fprintf(&b, "Available: %d memories, %d skills stored. Use discover_memories or discover_skills to query when relevant.\n",
 				ctx.Knowledge.MemoryCount, ctx.Knowledge.SkillCount)
+			renderCLISkillCatalog(&b, ctx.Knowledge)
 		}
 	}
 
 	return strings.TrimSpace(b.String())
+}
+
+func renderCLISkillCatalog(b *strings.Builder, info *CLIKnowledgeInfo) {
+	if info == nil || len(info.Skills) == 0 {
+		return
+	}
+
+	b.WriteString("Active Skills Catalog (check before acting or when hitting errors; call load_skill(skill_id=...) or discover_skills(...) when a skill's description or triggers match):\n")
+
+	usedBytes := 0
+	shown := 0
+	for _, skill := range info.Skills {
+		if shown >= MaxCLISkillCatalogItems {
+			break
+		}
+		line := formatCLISkillCatalogLine(skill)
+		if line == "" {
+			continue
+		}
+		if shown > 0 && usedBytes+len(line) > maxCLISkillCatalogBytes {
+			break
+		}
+		b.WriteString(line)
+		usedBytes += len(line)
+		shown++
+	}
+
+	totalSkills := info.SkillCount
+	if len(info.Skills) > totalSkills {
+		totalSkills = len(info.Skills)
+	}
+	if remaining := totalSkills - shown; remaining > 0 {
+		fmt.Fprintf(b, "... and %d more active skill(s); use discover_skills to search.\n", remaining)
+	}
+}
+
+func formatCLISkillCatalogLine(skill CLISkillSummary) string {
+	name := collapseAndTruncateRunes(skill.Name, 64)
+	itemID := collapseAndTruncateRunes(skill.ItemID, 64)
+	desc := collapseAndTruncateRunes(skill.Description, maxCLISkillDescRunes)
+	if name == "" && itemID == "" {
+		return ""
+	}
+
+	var label string
+	switch {
+	case name != "" && itemID != "":
+		label = fmt.Sprintf("%s [%s]", name, itemID)
+	case name != "":
+		label = name
+	default:
+		label = itemID
+	}
+
+	var triggers []string
+	for _, raw := range skill.Triggers {
+		if len(triggers) >= maxCLISkillTriggerItems {
+			break
+		}
+		cleaned := collapseAndTruncateRunes(raw, 48)
+		if cleaned != "" {
+			triggers = append(triggers, cleaned)
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString("- ")
+	sb.WriteString(label)
+	if desc != "" {
+		sb.WriteString(": ")
+		sb.WriteString(desc)
+	}
+	if len(triggers) > 0 {
+		joined := collapseAndTruncateRunes(strings.Join(triggers, ", "), maxCLISkillTrigRunes)
+		if joined != "" {
+			sb.WriteString(" (triggers: ")
+			sb.WriteString(joined)
+			sb.WriteByte(')')
+		}
+	}
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
+func collapseAndTruncateRunes(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if maxRunes <= 0 || utf8.RuneCountInString(collapsed) <= maxRunes {
+		return collapsed
+	}
+	if maxRunes <= 3 {
+		runes := []rune(collapsed)
+		return string(runes[:maxRunes])
+	}
+	runes := []rune(collapsed)
+	return strings.TrimSpace(string(runes[:maxRunes-3])) + "..."
 }

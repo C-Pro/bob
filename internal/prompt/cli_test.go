@@ -132,4 +132,31 @@ func TestRenderCLI(t *testing.T) {
 		assert.Contains(t, p, "Knowledge Base:")
 		assert.Contains(t, p, "Available: 14 memories, 3 skills stored. Use discover_memories or discover_skills to query when relevant.")
 	})
+
+	t.Run("populated knowledge base with skill catalog", func(t *testing.T) {
+		ctx := CLIPromptContext{
+			Now: fixedTime,
+			TZ:  "UTC",
+			OS:  "linux",
+			Knowledge: &CLIKnowledgeInfo{
+				MemoryCount: 0,
+				SkillCount:  4,
+				Skills: []CLISkillSummary{
+					{
+						ItemID:      "skill_abc123",
+						Name:        "python_environment_discovery",
+						Description: "Locate\nconda\tand venv Python binaries.",
+						Triggers:    []string{"ModuleNotFoundError", "pip: command not found", "missing package", "extra skipped"},
+					},
+				},
+			},
+		}
+
+		p := RenderCLI(ctx)
+		assert.Contains(t, p, "Available: 0 memories, 4 skills stored.")
+		assert.Contains(t, p, "Active Skills Catalog")
+		assert.Contains(t, p, "- python_environment_discovery [skill_abc123]: Locate conda and venv Python binaries. (triggers: ModuleNotFoundError, pip: command not found, missing package)")
+		assert.NotContains(t, p, "extra skipped")
+		assert.Contains(t, p, "... and 3 more active skill(s); use discover_skills to search.")
+	})
 }

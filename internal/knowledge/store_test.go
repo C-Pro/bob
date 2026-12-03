@@ -1178,6 +1178,80 @@ func TestStore_ActiveCounts(t *testing.T) {
 	assert.Equal(t, 1, counts.SkillCount)
 }
 
+func TestStore_ListActiveSkillCatalog(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	_, s1Ver, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "python_env_discovery",
+		Description:          "Find pre-installed Python env",
+		Triggers:             []string{"ModuleNotFoundError", "pip not found"},
+		Tags:                 []string{"python"},
+		InstructionsMarkdown: "Use conda env",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, s1Ver.ID, "local"))
+
+	// Proposed-only skill must be excluded.
+	_, _, err = store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "pending_skill",
+		Description:          "Not approved yet",
+		Triggers:             []string{"pending"},
+		Tags:                 []string{"draft"},
+		InstructionsMarkdown: "Wait for review",
+	})
+	require.NoError(t, err)
+
+	// Disabled skill must be excluded.
+	disItem, disVer, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "disabled_skill",
+		Description:          "Disabled",
+		Triggers:             []string{"disabled"},
+		Tags:                 []string{"disabled"},
+		InstructionsMarkdown: "Disabled steps",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, disVer.ID, "local"))
+	require.NoError(t, store.DisableSkill(ctx, disItem.ID, "local"))
+
+	// Foreign user skill in same chat must be excluded.
+	_, foreignVer, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "other-user",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "foreign_skill",
+		Description:          "Other user",
+		Triggers:             []string{"other"},
+		Tags:                 []string{"other"},
+		InstructionsMarkdown: "Other steps",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, foreignVer.ID, "other-user"))
+
+	catalog, err := store.ListActiveSkillCatalog(ctx, "cli", "local", 10)
+	require.NoError(t, err)
+	require.Len(t, catalog, 1)
+	assert.Equal(t, s1Ver.ItemID, catalog[0].ItemID)
+	assert.Equal(t, s1Ver.ID, catalog[0].VersionID)
+	assert.Equal(t, "python_env_discovery", catalog[0].Name)
+	assert.Equal(t, "Find pre-installed Python env", catalog[0].Description)
+	assert.Equal(t, []string{"ModuleNotFoundError", "pip not found"}, catalog[0].Triggers)
+}
+
 func TestStore_ExpireMemories_ArchivesAndPreservesPending(t *testing.T) {
 	ctx := context.Background()
 	store, db := setupTestStore(t)

@@ -583,6 +583,15 @@ type KnowledgeCounts struct {
 	SkillCount  int
 }
 
+// SkillCatalogEntry holds lightweight metadata for an active approved skill shown in prompts.
+type SkillCatalogEntry struct {
+	ItemID      string
+	VersionID   string
+	Name        string
+	Description string
+	Triggers    []string
+}
+
 // ActiveCounts returns the number of active, non-expired memories and skills for a chat context.
 func (s *Store) ActiveCounts(ctx context.Context, chatID string) (KnowledgeCounts, error) {
 	if s.db == nil {
@@ -606,6 +615,58 @@ func (s *Store) ActiveCounts(ctx context.Context, chatID string) (KnowledgeCount
 		return KnowledgeCounts{}, fmt.Errorf("failed to query knowledge counts: %w", err)
 	}
 	return counts, nil
+}
+
+// ListActiveSkillCatalog returns lightweight summaries of active approved skills owned by (chatID, userID),
+// ordered most recently updated first.
+func (s *Store) ListActiveSkillCatalog(ctx context.Context, chatID, userID string, limit int) ([]SkillCatalogEntry, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database connection is nil")
+	}
+	if strings.TrimSpace(chatID) == "" || strings.TrimSpace(userID) == "" {
+		return nil, errors.New("chatID and userID are required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT i.id, v.id, v.name, v.description, v.triggers_json
+		FROM knowledge_items i
+		JOIN skill_versions v ON i.active_version_id = v.id
+		WHERE i.chat_id = ?
+		  AND i.user_id = ?
+		  AND i.kind = 'skill'
+		  AND i.status = 'active'
+		  AND i.active_version_id IS NOT NULL
+		  AND i.active_version_id != ''
+		  AND v.status = 'approved'
+		ORDER BY i.updated_at DESC, i.id ASC
+		LIMIT ?
+	`, chatID, userID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active skill catalog: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var entries []SkillCatalogEntry
+	for rows.Next() {
+		var entry SkillCatalogEntry
+		var triggersJSON string
+		if err := rows.Scan(&entry.ItemID, &entry.VersionID, &entry.Name, &entry.Description, &triggersJSON); err != nil {
+			return nil, fmt.Errorf("failed to scan active skill catalog entry: %w", err)
+		}
+		if strings.TrimSpace(triggersJSON) != "" {
+			if err := json.Unmarshal([]byte(triggersJSON), &entry.Triggers); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal triggers for %s: %w", entry.VersionID, err)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating active skill catalog: %w", err)
+	}
+	return entries, nil
 }
 
 // ListItems retrieves knowledge items matching the chat ID, kind, and optional status filter.
