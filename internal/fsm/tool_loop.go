@@ -342,7 +342,7 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		Tools:    tools,
 	}
 
-	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	resp, err := r.requestAssistantTurn(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -366,6 +366,9 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 	}
 
 	assistantMsg := resp.Choices[0].Message
+	if strings.TrimSpace(assistantMsg.Content) == "" && len(assistantMsg.ToolCalls) == 0 {
+		assistantMsg.Content = assistantMsg.Refusal
+	}
 
 	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "loop", assistantMsg.Content, assistantMsg.ReasoningContent, assistantMsg.ToolCalls); evErr == nil {
 		_ = store.RecordEvent(ctx, ev)
@@ -429,6 +432,53 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 	run.Iteration++
 	run.CurrentState = StatePrepareSteps
 	return store.UpdateRun(ctx, run)
+}
+
+func (r *ToolLoopRunner) requestAssistantTurn(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	if err != nil || len(resp.Choices) == 0 {
+		return resp, err
+	}
+
+	retryHint := assistantTurnRetryHint(resp.Choices[0].Message, req.Tools)
+	if retryHint == "" {
+		return resp, nil
+	}
+
+	retryMessages := append([]openai.ChatCompletionMessage(nil), req.Messages...)
+	req.Messages = append(retryMessages, openai.ChatCompletionMessage{
+		Role: openai.ChatMessageRoleUser, Content: retryHint,
+	})
+	resp, err = r.llmClient.CreateChatCompletion(ctx, req)
+	if err != nil || len(resp.Choices) == 0 {
+		return resp, err
+	}
+	if assistantTurnRetryHint(resp.Choices[0].Message, req.Tools) != "" {
+		return nil, errors.New("llm returned another empty or malformed response after retry")
+	}
+	return resp, nil
+}
+
+func assistantTurnRetryHint(msg openai.ChatCompletionMessage, schemas []openai.Tool) string {
+	if len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.Refusal) == "" {
+		if len(schemas) == 0 {
+			return "The previous response was empty. Provide a concise visible final answer."
+		}
+		return "The previous response was empty. Provide a visible answer or use the structured tool-call interface."
+	}
+	for _, call := range msg.ToolCalls {
+		name := call.Function.Name
+		trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(name), "="))
+		if trimmed == name {
+			continue
+		}
+		for _, schema := range schemas {
+			if schema.Function != nil && schema.Function.Name == trimmed {
+				return "The previous response contained a malformed tool name. Use the exact advertised function name in the structured tool-call interface."
+			}
+		}
+	}
+	return ""
 }
 
 func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, store *Store, toolset agentapi.Toolset) error {
@@ -709,7 +759,7 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 		Tools:    nil,
 	}
 
-	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	resp, err := r.requestAssistantTurn(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -734,6 +784,9 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 	}
 
 	finalMsg := resp.Choices[0].Message
+	if strings.TrimSpace(finalMsg.Content) == "" {
+		finalMsg.Content = finalMsg.Refusal
+	}
 
 	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "synthesis", finalMsg.Content, finalMsg.ReasoningContent, nil); evErr == nil {
 		_ = store.RecordEvent(ctx, ev)

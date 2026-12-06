@@ -118,6 +118,8 @@ func RenderCLI(ctx CLIPromptContext) string {
 		b.WriteString("The 'execute' tool runs shell commands via 'sh -c' inside this sandbox with '/workspace' as the working directory.\n")
 		if ctx.Sandbox.WorkspaceReadOnly {
 			b.WriteString("Note: The workspace is read-only. Commands cannot modify files in /workspace.\n")
+		} else if net != "none" {
+			b.WriteString("If web_fetch omits needed content or reports truncation, use execute to download the page into /workspace when sandbox network policy permits, then extract the relevant text or table locally.\n")
 		}
 	} else {
 		b.WriteString("Local Filesystem:\n")

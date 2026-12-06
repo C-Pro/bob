@@ -17,6 +17,7 @@ import (
 	"bob/internal/models"
 	"bob/internal/sandbox"
 	"bob/internal/tools/tavily"
+	"bob/internal/tools/webfetch"
 	"bob/internal/tools/websearch"
 
 	openai "github.com/sashabaranov/go-openai"
@@ -317,6 +318,25 @@ func TestExecuteWebFetchBinary(t *testing.T) {
 	assert.Equal(t, "auto", resultObj["mode"])
 	assert.Equal(t, "application/pdf", resultObj["content_type"])
 	assert.Contains(t, resultObj["content"], "Binary file of type application/pdf")
+}
+
+func TestExecuteWebFetchRawKeepsTruncatedJSONValid(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, err := w.Write([]byte(strings.Repeat("東京 <&> \n", 2000)))
+		assert.NoError(t, err)
+	}))
+	defer srv.Close()
+
+	res, err := NewRegistry(nil, nil).executeFetchRawMode(context.Background(), srv.URL)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(res), webfetch.MaxContentSize)
+	var payload struct {
+		Content string `json:"content"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(res), &payload))
+	assert.True(t, strings.HasSuffix(payload.Content, webfetch.TruncationNotice))
+	assert.Contains(t, payload.Content, "東京 <&>")
 }
 
 func TestExecuteWebFetchValidation(t *testing.T) {

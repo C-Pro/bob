@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"bob/internal/config"
 
@@ -53,6 +54,40 @@ func TestFetchTruncationAt16KB(t *testing.T) {
 
 	truncatedText := TruncateText(string(res.RawBody), res.Truncated)
 	assert.Contains(t, truncatedText, TruncationNotice)
+}
+
+func TestFetchHTMLAllowsLargeNavShellBeforeReadability(t *testing.T) {
+	navShell := `<nav>` + strings.Repeat(`<a href="/wiki/Item">Navigation Link Item</a> `, 700) + `</nav>`
+	require.Greater(t, len(navShell), MaxContentSize)
+	htmlDoc := `<!DOCTYPE html><html><head><title>Large Nav Article</title></head><body>` +
+		navShell +
+		`<main><article><h1>Main Heading</h1><p>Real Wikipedia article body paragraph with authoritative answer details that exceeded the 16KB raw header boundary. Adding extra explanatory sentences here so readability extraction surpasses the minimum text length threshold reliably and cleanly.</p></article></main></body></html>`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(htmlDoc))
+	}))
+	defer ts.Close()
+
+	res, err := Fetch(context.Background(), ts.URL, ts.Client())
+	require.NoError(t, err)
+	assert.False(t, res.Truncated)
+	assert.Greater(t, len(res.RawBody), MaxContentSize)
+
+	parsed, err := ParseReadability(res.RawBody, res.URL)
+	require.NoError(t, err)
+	assert.Contains(t, parsed.TextContent, "Real Wikipedia article body paragraph with authoritative answer details")
+	assert.LessOrEqual(t, len(TruncateText(parsed.TextContent, false)), MaxContentSize)
+}
+
+func TestTruncateText_Strict16KBAndUTF8Boundary(t *testing.T) {
+	// Place a 4-byte emoji (🚀) across the byte cutoff MaxContentSize-len(TruncationNotice).
+	prefixBytes := MaxContentSize - len(TruncationNotice) - 2
+	text := strings.Repeat("a", prefixBytes) + "🚀" + strings.Repeat("b", 1024)
+	truncated := TruncateText(text, false)
+	assert.LessOrEqual(t, len(truncated), MaxContentSize)
+	assert.True(t, utf8.ValidString(truncated), "TruncateText must not split multi-byte UTF-8 runes")
+	assert.Contains(t, truncated, TruncationNotice)
 }
 
 func TestTypeDetectors(t *testing.T) {

@@ -1144,6 +1144,43 @@ func (r *Registry) executeWebFetch(ctx context.Context, argsJSON string) (string
 	}
 }
 
+// marshalWebFetchPayload fits the complete JSON result inside the tool context budget.
+func marshalWebFetchPayload(payload map[string]any) ([]byte, error) {
+	encoded, err := json.Marshal(payload)
+	if err != nil || len(encoded) <= webfetch.MaxContentSize {
+		return encoded, err
+	}
+	content, ok := payload["content"].(string)
+	if !ok {
+		return nil, errors.New("oversized web fetch result without text content")
+	}
+	content = strings.TrimSuffix(content, webfetch.TruncationNotice)
+	payload["content"] = webfetch.TruncationNotice
+	best, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(best) > webfetch.MaxContentSize {
+		return nil, errors.New("oversized web fetch metadata")
+	}
+	lo, hi := 0, min(len(content), webfetch.MaxContentSize-len(best))
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		payload["content"] = webfetch.TruncateUTF8Bytes(content, mid) + webfetch.TruncationNotice
+		candidate, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidate) <= webfetch.MaxContentSize {
+			best = candidate
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, nil
+}
+
 func (r *Registry) executeFetchExtractMode(ctx context.Context, targetURL string) (string, error) {
 	if r.tavilyClient == nil {
 		return "", ClassifyWebFetchError(errors.New("tavily client is not configured for extract mode"))
@@ -1170,7 +1207,7 @@ func (r *Registry) executeFetchExtractMode(ctx context.Context, targetURL string
 		"content": truncatedContent,
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", ClassifyWebFetchError(fmt.Errorf("failed to format extract response: %w", err))
 	}
@@ -1183,7 +1220,7 @@ func (r *Registry) executeFetchRawMode(ctx context.Context, targetURL string) (s
 		return "", ClassifyWebFetchError(fmt.Errorf("fetch error: %w", err))
 	}
 
-	truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated)
+	truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated || len(fetchRes.RawBody) > webfetch.MaxContentSize)
 
 	payload := map[string]interface{}{
 		"url":          fetchRes.URL,
@@ -1193,7 +1230,7 @@ func (r *Registry) executeFetchRawMode(ctx context.Context, targetURL string) (s
 		"content":      truncatedContent,
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", ClassifyWebFetchError(fmt.Errorf("failed to format raw fetch response: %w", err))
 	}
@@ -1221,7 +1258,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"status_code":  fetchRes.StatusCode,
 			"content":      fmt.Sprintf("[Binary file of type %s (%d bytes). Direct display not supported; file download support will be added in a future update.]", fetchRes.ContentType, len(fetchRes.RawBody)),
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1229,7 +1266,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 	}
 
 	if !webfetch.IsHTML(fetchRes.ContentType) {
-		truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated)
+		truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated || len(fetchRes.RawBody) > webfetch.MaxContentSize)
 		payload := map[string]interface{}{
 			"url":          fetchRes.URL,
 			"mode":         "auto",
@@ -1237,7 +1274,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"status_code":  fetchRes.StatusCode,
 			"content":      truncatedContent,
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1260,7 +1297,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 					"fallback_reason": fallbackReason,
 					"content":         webfetch.TruncateText(res.RawContent, len(res.RawContent) > webfetch.MaxContentSize),
 				}
-				respBytes, err := json.Marshal(payload)
+				respBytes, err := marshalWebFetchPayload(payload)
 				if err != nil {
 					return "", fmt.Errorf("failed to format extract response: %w", err)
 				}
@@ -1281,9 +1318,9 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"mode":            "auto",
 			"source":          "direct_html_fallback",
 			"fallback_reason": fallbackReason,
-			"content":         webfetch.TruncateText(content, fetchRes.Truncated),
+			"content":         webfetch.TruncateText(content, fetchRes.Truncated || len(content) > webfetch.MaxContentSize),
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1294,13 +1331,13 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 	payload := map[string]interface{}{
 		"url":     fetchRes.URL,
 		"mode":    "auto",
-		"title":   rResult.Title,
-		"byline":  rResult.Byline,
-		"excerpt": rResult.Excerpt,
-		"content": webfetch.TruncateText(rResult.TextContent, fetchRes.Truncated),
+		"title":   webfetch.TruncateUTF8Bytes(rResult.Title, 512),
+		"byline":  webfetch.TruncateUTF8Bytes(rResult.Byline, 512),
+		"excerpt": webfetch.TruncateUTF8Bytes(rResult.Excerpt, 1024),
+		"content": webfetch.TruncateText(rResult.TextContent, fetchRes.Truncated || len(rResult.TextContent) > webfetch.MaxContentSize),
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", fmt.Errorf("failed to format readability response: %w", err)
 	}

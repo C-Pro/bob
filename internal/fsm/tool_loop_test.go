@@ -1466,3 +1466,54 @@ func TestToolLoop_DynamicToolDefinitionsRefresh(t *testing.T) {
 	assert.Equal(t, int32(1), atomic.LoadInt32(&requestedSandbox))
 	assert.Equal(t, int32(3), atomic.LoadInt32(&turn))
 }
+
+func TestToolLoop_RetriesReasoningOnlyResponse(t *testing.T) {
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprint(recover), func(t *testing.T) {
+			ctx := context.Background()
+			store := NewStore(setupTestDB(t))
+			contextJSON, err := EncodeMessages([]openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "What time is it?"}})
+			require.NoError(t, err)
+			run := &FSMRun{
+				ID: "run_reasoning_only", ChatID: "chat_1", UserID: "user_1", FSMType: FSMTypeToolLoop,
+				Status: RunStatusPending, CurrentState: StateInit, MaxIterations: 5, ContextJSON: contextJSON,
+			}
+			require.NoError(t, store.CreateRun(ctx, run))
+			client := &mockLLMClient{handler: func(_ context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				msg := openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant, ReasoningContent: "private reasoning"}
+				if len(req.Messages) > 1 {
+					assert.Contains(t, req.Messages[1].Content, "previous response was empty")
+					if recover {
+						msg.Content = "It is noon."
+					}
+				}
+				return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{Message: msg}}}, nil
+			}}
+			runner := NewToolLoopRunner(client, nil, "test-model")
+			err = runner.Execute(ctx, run, store, nil, "test-model")
+			if recover {
+				require.NoError(t, err)
+				assert.Equal(t, RunStatusCompleted, run.Status)
+				assert.Equal(t, "It is noon.", run.ResultJSON)
+			} else {
+				require.ErrorContains(t, err, "another empty or malformed response")
+				assert.Equal(t, RunStatusFailed, run.Status)
+			}
+			assert.Equal(t, int32(2), atomic.LoadInt32(&client.calls))
+			assert.NotContains(t, run.ContextJSON, "previous response was empty")
+		})
+	}
+}
+
+func TestAssistantTurnRetryHint_MalformedNameRequiresAnAdvertisedMatch(t *testing.T) {
+	schemas := []openai.Tool{{Function: &openai.FunctionDefinition{Name: "web_search"}}}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"web_search=\n", true}, {"web_search", false}, {"other=\n", false},
+	} {
+		msg := openai.ChatCompletionMessage{ToolCalls: []openai.ToolCall{{Function: openai.FunctionCall{Name: tc.name}}}}
+		assert.Equal(t, tc.want, assistantTurnRetryHint(msg, schemas) != "", tc.name)
+	}
+}
