@@ -290,3 +290,44 @@ func TestParseAndValidateProposerResponse_RejectsHallucinatedReviseWithoutTarget
 	})
 	require.ErrorContains(t, err, "without an active or historical skill target")
 }
+
+func TestBuildProposerPrompt_GatesReviseSkillByGroupTarget(t *testing.T) {
+	// Without HistoricalSkill or CurrentSkill, system prompt must omit revise_skill/revises_skill_id.
+	sysWithout, _ := BuildProposerPrompt(ProposerInput{
+		ExistingSkillNames: []string{"repo_issue_fix_and_verify"},
+		Trajectories:       []*trajectory.Trajectory{{ID: "t1", UserInput: "fix bug"}},
+	})
+	assert.Contains(t, sysWithout, `"create_skill"`)
+	assert.Contains(t, sysWithout, `"revise_skill" is NOT available`)
+	assert.NotContains(t, sysWithout, `"revises_skill_id"`)
+
+	// With HistoricalSkill or CurrentSkill, system prompt exposes revise_skill and revises_skill_id.
+	sysWithHist, _ := BuildProposerPrompt(ProposerInput{
+		HistoricalSkill: &knowledge.SkillVersion{
+			ItemID: "skill_abc",
+			ID:     "skill_abc@1",
+			Name:   "repo_issue_fix_and_verify",
+		},
+		Trajectories: []*trajectory.Trajectory{{ID: "t2", UserInput: "fix bug"}},
+	})
+	assert.Contains(t, sysWithHist, `"revise_skill"`)
+	assert.Contains(t, sysWithHist, `"revises_skill_id"`)
+
+	// CurrentSkill-only input also exposes revise_skill and rejects revising a different catalog skill.
+	curInput := ProposerInput{
+		CurrentSkill: &knowledge.SkillVersion{
+			ItemID: "skill_cur",
+			ID:     "skill_cur@2",
+			Name:   "repo_issue_fix_and_verify",
+		},
+		ExistingSkillNames: []string{"repo_issue_fix_and_verify", "other_catalog_skill"},
+		Trajectories:       []*trajectory.Trajectory{{ID: "t3", UserInput: "fix bug"}},
+	}
+	sysWithCur, _ := BuildProposerPrompt(curInput)
+	assert.Contains(t, sysWithCur, `"revise_skill"`)
+	assert.Contains(t, sysWithCur, `"revises_skill_id"`)
+
+	wrongTarget := `{"action":"revise_skill","rationale":"revise catalog skill","revises_skill_id":"skill_other","skill":{"name":"other_catalog_skill","description":"d","triggers":["t"],"tags":["g"],"instructions_markdown":"steps"}}`
+	_, err := ParseAndValidateProposerResponse(wrongTarget, curInput)
+	require.ErrorContains(t, err, "does not match group skill")
+}

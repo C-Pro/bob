@@ -179,10 +179,10 @@ func (p *LLMProposer) checkCrossOriginPrivacy(input ProposerInput) error {
 	return nil
 }
 
-const proposerSystemPrompt = `You are a reflective skill evolution analyzer for an autonomous software and research assistant.
-Inspect the redacted execution trajectories (and optional existing skill history) for a single user scope and decide whether to:
-1. "revise_skill": update the existing skill when an active skill caused repeated failures, missing guardrails, or suboptimal workflows.
-2. "create_skill": draft a new reusable procedural skill when high-signal multi-step recovery or explicit negative feedback reveals a missing repeatable procedure.
+const proposerSystemPromptWithSkill = `You are a reflective skill evolution analyzer for an autonomous software and research assistant.
+Inspect the redacted execution trajectories and the attached existing skill history for a single user scope and decide whether to:
+1. "revise_skill": update the attached historical/current skill in this group when it caused repeated failures, missing guardrails, or suboptimal workflows (you may ONLY revise the attached skill in this group).
+2. "create_skill": draft a new reusable procedural skill when high-signal multi-step recovery or explicit negative feedback reveals a distinct missing repeatable procedure.
 3. "none": when no durable procedural skill improvement is warranted (e.g., one-off errors, transient network issues, or already well-handled behavior).
 
 Output ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:
@@ -200,9 +200,35 @@ Output ONLY a single valid JSON object (no markdown fences, no commentary) match
 }
 Omit or set "skill" to null when "action" is "none".`
 
+const proposerSystemPromptWithoutSkill = `You are a reflective skill evolution analyzer for an autonomous software and research assistant.
+Inspect the redacted execution trajectories for a single user scope and decide whether to:
+1. "create_skill": draft a new reusable procedural skill when high-signal multi-step recovery or explicit negative feedback reveals a missing repeatable procedure not already covered by Existing Active Skills.
+2. "none": when no durable procedural skill improvement is warranted (e.g., one-off errors, transient network issues, or when an Existing Active Skill already covers this workflow and simply was not loaded).
+
+No skill was loaded during these trajectories, so "revise_skill" is NOT available in this call. Do NOT attempt to revise or duplicate an Existing Active Skill; return "action": "none" if an existing skill already covers this procedure.
+
+Output ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:
+{
+  "action": "none" | "create_skill",
+  "rationale": "concise explanation referencing observed failure/recovery patterns",
+  "skill": {
+    "name": "lowercase_alphanumeric_underscores_max_64",
+    "description": "concise description <= 500 chars",
+    "triggers": ["1 to 20 short trigger phrases <= 100 chars each"],
+    "tags": ["1 to 10 category tags <= 50 chars each"],
+    "instructions_markdown": "actionable markdown procedure <= 24KB"
+  }
+}
+Omit or set "skill" to null when "action" is "none".`
+
 // BuildProposerPrompt renders the system and budgeted user prompts after redacting secrets
 // BEFORE any head+tail truncation.
 func BuildProposerPrompt(input ProposerInput) (string, string) {
+	systemPrompt := proposerSystemPromptWithoutSkill
+	if input.HistoricalSkill != nil || input.CurrentSkill != nil {
+		systemPrompt = proposerSystemPromptWithSkill
+	}
+
 	var b strings.Builder
 
 	if len(input.ExistingSkillNames) > 0 {
@@ -228,7 +254,7 @@ func BuildProposerPrompt(input ProposerInput) (string, string) {
 	b.WriteString("=== High-Signal Trajectories ===\n")
 	trajCount := len(input.Trajectories)
 	if trajCount == 0 {
-		return proposerSystemPrompt, truncateUTF8(b.String(), maxProposerPromptBytes)
+		return systemPrompt, truncateUTF8(b.String(), maxProposerPromptBytes)
 	}
 
 	remaining := maxProposerPromptBytes - b.Len()
@@ -255,7 +281,7 @@ func BuildProposerPrompt(input ProposerInput) (string, string) {
 		b.WriteString(section)
 	}
 
-	return proposerSystemPrompt, truncateUTF8(b.String(), maxProposerPromptBytes)
+	return systemPrompt, truncateUTF8(b.String(), maxProposerPromptBytes)
 }
 
 func writeRedactedSkillSection(b *strings.Builder, sv *knowledge.SkillVersion, maxInstrBytes int) {
