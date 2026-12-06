@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"bob/internal/config"
@@ -47,8 +49,9 @@ const (
 	SystemOneMaxImagesPerRequest = 16
 	SystemOneMaxDecisions        = 16
 
-	defaultSystemOneMaxAttempts    = 3
-	defaultSystemOneRetryBaseDelay = 50 * time.Millisecond
+	defaultSystemOneMaxAttempts    = 8
+	defaultSystemOneRetryBaseDelay = 250 * time.Millisecond
+	defaultSystemOneRetryMaxDelay  = 3 * time.Second
 	maxSystemOneErrorBodyBytes     = 64 * 1024
 )
 
@@ -293,8 +296,10 @@ type SystemOneClient struct {
 	embeddingDims int
 
 	httpClient     *http.Client
+	retryMu        sync.RWMutex
 	maxAttempts    int
 	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
 }
 
 // NewSystemOneClient builds a dedicated SystemOneClient from config.
@@ -356,7 +361,47 @@ func NewSystemOneClient(cfg *config.Config, httpClient ...*http.Client) (*System
 		httpClient:     hc,
 		maxAttempts:    defaultSystemOneMaxAttempts,
 		retryBaseDelay: defaultSystemOneRetryBaseDelay,
+		retryMaxDelay:  defaultSystemOneRetryMaxDelay,
 	}, nil
+}
+
+// SetRetryPolicy updates the transient retry count and backoff delays on the client.
+func (c *SystemOneClient) SetRetryPolicy(maxAttempts int, baseDelay, maxDelay time.Duration) {
+	if c == nil {
+		return
+	}
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	if maxAttempts > 0 {
+		c.maxAttempts = maxAttempts
+	}
+	if baseDelay > 0 {
+		c.retryBaseDelay = baseDelay
+	}
+	if maxDelay > 0 {
+		c.retryMaxDelay = maxDelay
+	}
+}
+
+func (c *SystemOneClient) retryPolicySnapshot() (maxAttempts int, baseDelay, maxDelay time.Duration) {
+	if c == nil {
+		return 1, defaultSystemOneRetryBaseDelay, defaultSystemOneRetryMaxDelay
+	}
+	c.retryMu.RLock()
+	maxAttempts = c.maxAttempts
+	baseDelay = c.retryBaseDelay
+	maxDelay = c.retryMaxDelay
+	c.retryMu.RUnlock()
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if baseDelay <= 0 {
+		baseDelay = defaultSystemOneRetryBaseDelay
+	}
+	if maxDelay <= 0 {
+		maxDelay = defaultSystemOneRetryMaxDelay
+	}
+	return maxAttempts, baseDelay, maxDelay
 }
 
 // OpenAIBaseURL returns the normalized /v1 base URL.
@@ -649,14 +694,16 @@ func (c *SystemOneClient) decideSingle(ctx context.Context, req DecisionRequest)
 }
 
 func (c *SystemOneClient) doPostJSONWithRetry(ctx context.Context, endpoint string, payload []byte) ([]byte, error) {
-	attempts := c.maxAttempts
-	if attempts < 1 {
-		attempts = 1
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	attempts, _, _ := c.retryPolicySnapshot()
 
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
@@ -711,11 +758,11 @@ func (c *SystemOneClient) doPostJSONOnce(ctx context.Context, endpoint string, p
 }
 
 func (c *SystemOneClient) retryDelay(attempt int) time.Duration {
-	base := c.retryBaseDelay
-	if base <= 0 {
-		base = defaultSystemOneRetryBaseDelay
-	}
+	_, base, maxDelay := c.retryPolicySnapshot()
 	delay := base * time.Duration(1<<min(attempt, 5))
+	if delay > maxDelay {
+		delay = maxDelay
+	}
 	jitterSpan := delay / 4
 	if jitterSpan <= 0 {
 		return delay
@@ -724,7 +771,11 @@ func (c *SystemOneClient) retryDelay(attempt int) time.Duration {
 	if err != nil {
 		return delay
 	}
-	return delay + time.Duration(n.Int64())
+	total := delay + time.Duration(n.Int64())
+	if total > maxDelay {
+		return maxDelay
+	}
+	return total
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -795,6 +846,9 @@ func shouldRetrySystemOneError(ctx context.Context, err error) bool {
 
 	var netErr net.Error
 	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
 		return true
 	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)

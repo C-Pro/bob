@@ -176,6 +176,7 @@ class InferenceWorker:
         self._cache_hits = 0
         self._last_latency_ms = 0.0
         self._last_completed_unix = 0.0
+        self._active_started_at: float | None = None
         self._closing = False
         self._pending_admission = 0  # decoding + queued (not yet running on GPU)
         self._queue: queue.Queue[QueuedJob | None] = queue.Queue()
@@ -261,7 +262,6 @@ class InferenceWorker:
 
     def _run_loop(self) -> None:
         while True:
-            started_at = time.perf_counter()
             result: Any = None
             error: BaseException | None = None
             completed = False
@@ -275,6 +275,7 @@ class InferenceWorker:
                 self._queue.task_done()
                 break
 
+            started_at = time.monotonic()
             with self._state_lock:
                 if self._pending_admission > 0:
                     self._pending_admission -= 1
@@ -293,14 +294,17 @@ class InferenceWorker:
                     continue
                 if not job.mark_started_unless_cancelled():
                     continue
+                with self._state_lock:
+                    self._active_started_at = started_at
                 with torch.inference_mode():
                     result = job.fn()
                 completed = True
             except BaseException as exc:  # noqa: BLE001 - propagate any worker exception to caller future
                 error = exc
             finally:
-                elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+                elapsed_ms = (time.monotonic() - started_at) * 1000.0
                 with self._state_lock:
+                    self._active_started_at = None
                     self._completed_requests += 1
                     self._last_latency_ms = elapsed_ms
                     self._last_completed_unix = time.time()
@@ -316,12 +320,14 @@ class InferenceWorker:
             last_latency_ms = self._last_latency_ms
             last_completed_unix = self._last_completed_unix
             queue_depth = self._pending_admission
+            active_since = self._active_started_at
         with self._cache_lock:
             cache_hits = self._cache_hits
         return {
             "completed_requests": completed_requests,
             "cache_hits": cache_hits,
             "queue_depth": queue_depth,
+            "active_job_seconds": time.monotonic() - active_since if active_since is not None else 0.0,
             "last_latency_ms": last_latency_ms,
             "last_completed_unix": last_completed_unix,
         }

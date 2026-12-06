@@ -527,7 +527,7 @@ func TestEvaluateLoopGuard_SemanticModesAndTelemetry(t *testing.T) {
 		assert.Equal(t, int32(1), s1.lgCalls.Load())
 	})
 
-	t.Run("single executed target revisit invokes sidecar", func(t *testing.T) {
+	t.Run("hybrid without loop notice skips sidecar probe unless forced", func(t *testing.T) {
 		s1 := &mockSystemOneDecisionClient{
 			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
 				return &llm.DecisionResultEntry{Choice: "none"}, &llm.DecisionResponse{}, nil
@@ -535,10 +535,17 @@ func TestEvaluateLoopGuard_SemanticModesAndTelemetry(t *testing.T) {
 		}
 		v, tel, err := EvaluateLoopGuard(ctx, run, "goal", makeSteps(1, "Exit Code: 1"), []openai.ToolCall{callSame}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "hybrid"})
 		require.NoError(t, err)
-		require.NotNil(t, tel)
-		assert.Equal(t, "target_revisit", tel.ProbeTrigger)
-		assert.Equal(t, int32(1), s1.lgCalls.Load())
+		assert.Nil(t, tel)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
 		assert.Equal(t, LoopActionNone, v.Action)
+
+		// Shadow mode still probes target_revisit for offline telemetry.
+		vShadow, telShadow, err := EvaluateLoopGuard(ctx, run, "goal", makeSteps(1, "Exit Code: 1"), []openai.ToolCall{callSame}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "shadow", FallbackOnError: true})
+		require.NoError(t, err)
+		require.NotNil(t, telShadow)
+		assert.Equal(t, "target_revisit", telShadow.ProbeTrigger)
+		assert.Equal(t, int32(1), s1.lgCalls.Load())
+		assert.Equal(t, LoopActionNone, vShadow.Action)
 	})
 
 	t.Run("shadow mode preserves heuristic verdict and records telemetry", func(t *testing.T) {
@@ -621,13 +628,18 @@ func TestEvaluateLoopGuard_SemanticModesAndTelemetry(t *testing.T) {
 		assert.NotEmpty(t, v.NoticeByCall[0])
 		assert.Equal(t, "intercept", tel.AppliedAction)
 
-		// An unrelated blocked call is not evidence for this candidate.
+		// An unrelated blocked call is not evidence for this candidate; hybrid skips the probe cleanly.
 		hist[0].ErrorText = LoopGuardBlockedErrorText
 		hist[0].ArgsJSON = `{"command":"other"}`
 		v2, tel2, err := EvaluateLoopGuard(ctx, run, "goal", hist, []openai.ToolCall{callSame}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "hybrid"})
 		require.NoError(t, err)
 		assert.Equal(t, LoopActionNone, v2.Action)
-		assert.Equal(t, "advisory", tel2.AppliedAction)
+		assert.Nil(t, tel2)
+		v2Forced, tel2Forced, err := EvaluateLoopGuard(ctx, run, "goal", hist, []openai.ToolCall{callSame}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "hybrid", LoopGuardProbeAlways: true})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, v2Forced.Action)
+		require.NotNil(t, tel2Forced)
+		assert.Equal(t, "advisory", tel2Forced.AppliedAction)
 
 		// A blocked repeat after two identical executed observations is a valid strike.
 		hist = makeSteps(2, "out")
@@ -752,8 +764,9 @@ func TestToolLoop_HandlePrepareSteps_SystemOneLoopGuard(t *testing.T) {
 	runner := NewToolLoopRunner(&stubFSMLLMClient{}, nil, "qwen3.6")
 	runner.SetSystemOneClient(s1Err)
 	runner.SetSystemOneConfig(SystemOneControlConfig{
-		LoopGuardMode:   "hybrid",
-		FallbackOnError: false,
+		LoopGuardMode:        "hybrid",
+		LoopGuardProbeAlways: true,
+		FallbackOnError:      false,
 	})
 
 	err = runner.handlePrepareSteps(ctx, run, store, toolset)

@@ -235,6 +235,7 @@ def test_healthz_includes_worker_telemetry():
                 assert after["completed_requests"] == 1
                 assert after["cache_hits"] == 0
                 assert after["queue_depth"] == 0
+                assert before["active_job_seconds"] == after["active_job_seconds"] == 0.0
                 assert after["last_latency_ms"] >= 0
                 assert after["last_completed_unix"] > 0
 

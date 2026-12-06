@@ -414,3 +414,104 @@ func TestToolLoopRunner_LoopGuardRecoversIfModelBreaksLoop(t *testing.T) {
 	// action_cmd should have run!
 	assert.Contains(t, executedTools, "action_cmd")
 }
+
+func TestDetectLoop_IgnoresDurationAndExecuteDescription(t *testing.T) {
+	cfg := DefaultLoopGuardConfig()
+
+	history := []FSMStep{
+		{
+			ID:         "s1",
+			Iteration:  1,
+			ToolName:   "execute",
+			ArgsJSON:   `{"command":"git status","description":"Check git status"}`,
+			ResultJSON: "Exit Code: 0\nDuration: 12ms\nStdout:\nnothing to commit",
+			Status:     StepStatusCompleted,
+		},
+		{
+			ID:         "s2",
+			Iteration:  2,
+			ToolName:   "execute",
+			ArgsJSON:   `{"command":"git status","description":"Re-check git status"}`,
+			ResultJSON: "Exit Code: 0\nDuration: 45ms\nStdout:\nnothing to commit",
+			Status:     StepStatusCompleted,
+		},
+	}
+
+	candidate := openai.ToolCall{
+		ID:   "call_3",
+		Type: openai.ToolTypeFunction,
+		Function: openai.FunctionCall{
+			Name:      "execute",
+			Arguments: `{"command":"git status","description":"Verify clean repo"}`,
+		},
+	}
+
+	verdict := DetectLoop(history, []openai.ToolCall{candidate}, cfg)
+	assert.Equal(t, LoopActionIntercept, verdict.Action)
+	assert.Contains(t, verdict.Reason, "consecutive times")
+	assert.Contains(t, verdict.NoticeByCall[0], LoopGuardNoticePrefix)
+
+	// Changing Duration inside Stdout (benchmark output) must NOT be treated as unchanged.
+	stdoutChangingHistory := []FSMStep{
+		{
+			ID: "b1", Iteration: 1, ToolName: "execute",
+			ArgsJSON:   `{"command":"python3 bench.py","description":"run 1"}`,
+			ResultJSON: "Exit Code: 0\nDuration: 100ms\nStdout:\nDuration: 12ms",
+			Status:     StepStatusCompleted,
+		},
+		{
+			ID: "b2", Iteration: 2, ToolName: "execute",
+			ArgsJSON:   `{"command":"python3 bench.py","description":"run 2"}`,
+			ResultJSON: "Exit Code: 0\nDuration: 105ms\nStdout:\nDuration: 45ms",
+			Status:     StepStatusCompleted,
+		},
+	}
+	benchCand := openai.ToolCall{
+		ID: "call_b3", Type: openai.ToolTypeFunction,
+		Function: openai.FunctionCall{Name: "execute", Arguments: `{"command":"python3 bench.py","description":"run 3"}`},
+	}
+	assert.Equal(t, LoopActionNone, DetectLoop(stdoutChangingHistory, []openai.ToolCall{benchCand}, cfg).Action)
+
+	// Non-execute tools (e.g. read_file) must preserve lines starting with "Duration:".
+	readHistory := []FSMStep{
+		{ID: "r1", Iteration: 1, ToolName: "read_file", ArgsJSON: `{"path":"report.txt"}`, ResultJSON: "Duration: 12ms", Status: StepStatusCompleted},
+		{ID: "r2", Iteration: 2, ToolName: "read_file", ArgsJSON: `{"path":"report.txt"}`, ResultJSON: "Duration: 45ms", Status: StepStatusCompleted},
+	}
+	readCand := openai.ToolCall{ID: "call_r3", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "read_file", Arguments: `{"path":"report.txt"}`}}
+	assert.Equal(t, LoopActionNone, DetectLoop(readHistory, []openai.ToolCall{readCand}, cfg).Action)
+}
+
+func TestLoopTargetKeys_DoesNotCollideGenericCommandStems(t *testing.T) {
+	cdGitKeys := loopTargetKeys("execute", `{"command":"cd /workspace && git diff","description":"a"}`)
+	cdPytestKeys := loopTargetKeys("execute", `{"command":"cd /workspace && pytest tests/a.py","description":"b"}`)
+	for _, k := range cdGitKeys {
+		assert.NotContains(t, cdPytestKeys, k, "unexpected shared target key: %s", k)
+	}
+
+	// Distinct repo dirs with identical commands must NOT share any target key.
+	repoA := loopTargetKeys("execute", `{"command":"cd /repo-a && cat README"}`)
+	repoB := loopTargetKeys("execute", `{"command":"cd /repo-b && cat README"}`)
+	for _, k := range repoA {
+		assert.NotContains(t, repoB, k, "distinct repo cd targets collided: %s", k)
+	}
+
+	// Absolute paths and env wrappers over generic commands must not emit generic stems.
+	for _, cmd := range []string{
+		`{"command":"/usr/bin/grep -n foo a.py"}`,
+		`{"command":"env FOO=1 grep -n foo a.py"}`,
+		`{"command":"cd -- /workspace && grep -n foo a.py"}`,
+	} {
+		for _, k := range loopTargetKeys("execute", cmd) {
+			assert.False(t, strings.Contains(k, "|command_stem:"), "generic command %s emitted stem key %s", cmd, k)
+		}
+	}
+
+	grepFooKeys := loopTargetKeys("execute", `{"command":"grep -n foo a.py"}`)
+	grepBarKeys := loopTargetKeys("execute", `{"command":"grep -n bar b.py"}`)
+	for _, k := range grepFooKeys {
+		assert.NotContains(t, grepBarKeys, k, "unexpected shared grep key: %s", k)
+	}
+
+	custom1 := loopTargetKeys("execute", `{"command":"custom_tool --flag a --x 1"}`)
+	assert.Contains(t, custom1, "execute|command_stem:custom_tool --flag")
+}

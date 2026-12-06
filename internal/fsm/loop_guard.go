@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path"
 	"reflect"
 	"strings"
 	"sync"
@@ -128,10 +129,29 @@ func normalizeToolArgs(args string) string {
 	return trimmed
 }
 
+func normalizeToolArgsForSig(toolName, args string) string {
+	trimmed := strings.TrimSpace(args)
+	if trimmed == "" {
+		return ""
+	}
+	normName := strings.ToLower(strings.TrimSpace(toolName))
+	if normName == "execute" || normName == "sandbox_exec" {
+		if decoded, ok := decodeJSONBounded(trimmed); ok {
+			if obj, isMap := decoded.(map[string]any); isMap {
+				delete(obj, "description")
+				if b, err := json.Marshal(obj); err == nil {
+					return string(b)
+				}
+			}
+		}
+	}
+	return normalizeToolArgs(trimmed)
+}
+
 func makeSig(name, args string) toolCallSig {
 	return toolCallSig{
 		name: strings.TrimSpace(name),
-		args: normalizeToolArgs(args),
+		args: normalizeToolArgsForSig(name, args),
 	}
 }
 
@@ -181,6 +201,27 @@ type loopHistoryEvidence struct {
 	struck  bool
 }
 
+func normalizeLoopObservation(toolName, raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normTool := strings.ToLower(strings.TrimSpace(toolName))
+	if normTool != "execute" && normTool != "sandbox_exec" && normTool != "run_command" {
+		return strings.TrimSpace(normalized)
+	}
+	exitLine, rest, ok := strings.Cut(strings.TrimSpace(normalized), "\n")
+	if !ok || !strings.HasPrefix(strings.ToLower(exitLine), "exit code:") {
+		return strings.TrimSpace(normalized)
+	}
+	timingLine, output, _ := strings.Cut(rest, "\n")
+	timing := strings.TrimSpace(timingLine)
+	if !strings.HasPrefix(strings.ToLower(timing), "duration:") {
+		return strings.TrimSpace(normalized)
+	}
+	if _, err := time.ParseDuration(strings.TrimSpace(timing[len("duration:"):])); err != nil {
+		return strings.TrimSpace(normalized)
+	}
+	return strings.TrimSpace(exitLine + "\n" + output)
+}
+
 func loopObservation(s FSMStep) [32]byte {
 	content := strings.TrimSpace(storedResultForProbe(s.ResultJSON))
 	var plain struct {
@@ -189,6 +230,7 @@ func loopObservation(s FSMStep) [32]byte {
 	if json.Unmarshal([]byte(content), &plain) == nil && plain.Content != "" {
 		content = plain.Content
 	}
+	content = normalizeLoopObservation(s.ToolName, content)
 	return sha256.Sum256([]byte(content + "\x00" + s.ErrorText))
 }
 
@@ -340,9 +382,20 @@ type loopProgressLedger struct {
 	stateMutatingEdits  int
 }
 
+func isGenericCommandStem(cmd string) bool {
+	switch strings.ToLower(strings.TrimSpace(path.Base(cmd))) {
+	case "cd", "grep", "rg", "sed", "awk", "cat", "head", "tail", "ls", "find",
+		"git", "python", "python3", "pytest", "echo", "pwd", "wc", "sort", "uniq",
+		"xargs", "sh", "bash", "env":
+		return true
+	default:
+		return false
+	}
+}
+
 func loopTargetKeys(name, args string) []string {
 	name = strings.ToLower(strings.TrimSpace(name))
-	keys := []string{name + "|args:" + normalizeToolArgs(args)}
+	keys := []string{name + "|args:" + normalizeToolArgsForSig(name, args)}
 	decoded, ok := decodeJSONBounded(args)
 	if !ok {
 		return keys
@@ -363,10 +416,12 @@ func loopTargetKeys(name, args string) []string {
 		keys = append(keys, name+"|"+field+":"+normalized)
 		if field == "command" {
 			words := strings.Fields(normalized)
-			if len(words) > 2 {
-				words = words[:2]
+			if len(words) > 0 && !isGenericCommandStem(words[0]) {
+				if len(words) > 2 {
+					words = words[:2]
+				}
+				keys = append(keys, name+"|command_stem:"+strings.Join(words, " "))
 			}
-			keys = append(keys, name+"|command_stem:"+strings.Join(words, " "))
 		}
 	}
 	return keys
@@ -467,6 +522,10 @@ func EvaluateLoopGuard(
 	heuristicVerdict := DetectLoop(history, candidateCalls, cfg)
 	mode := strings.ToLower(strings.TrimSpace(s1Cfg.LoopGuardMode))
 	if s1Client == nil || mode == "" || mode == "off" {
+		return heuristicVerdict, nil, nil
+	}
+	// Hybrid probes can affect execution only with actionable evidence before the deterministic stop.
+	if mode == "hybrid" && !s1Cfg.LoopGuardProbeAlways && (len(evidence.notices) == 0 || heuristicVerdict.Action == LoopActionForceSynthesis) {
 		return heuristicVerdict, nil, nil
 	}
 	trigger := loopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)

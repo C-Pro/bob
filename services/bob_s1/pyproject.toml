@@ -36,6 +36,7 @@ dev = [
 
 [project.scripts]
 bob-s1-sidecar = "bob_s1.app:main"
+bob-s1-supervisor = "bob_s1.supervisor:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["bob_s1"]

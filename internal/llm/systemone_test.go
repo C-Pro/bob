@@ -6,11 +6,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -474,6 +479,53 @@ func TestSystemOneClient_RetryAndNonRetryErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
 	})
+
+	t.Run("recovers across ECONNREFUSED/ECONNRESET transport errors and concurrent retry policy updates", func(t *testing.T) {
+		var attempts atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := attempts.Add(1)
+			switch n {
+			case 1:
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+			case 2:
+				return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+			case 3:
+				return nil, io.EOF
+			default:
+				body := `{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"protocol\":\"bob-s1.decision.v1\",\"decisions\":[{\"id\":\"loop_guard\",\"scoring_mode\":\"joint\",\"choice\":\"none\",\"choice_basis\":\"uncalibrated_argmax\",\"scores\":[],\"probability_kind\":\"uncalibrated_softmax\",\"calibration\":{\"applied\":false},\"prefix_tokens\":10,\"suffix_tokens\":5,\"truncated\":false}],\"preparation\":{\"prefix_mode\":\"per_question\",\"truncation_policy\":\"head_tail\",\"effective_max_seq_len\":8192,\"truncated\":false}}"}}]}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}
+		})
+
+		client, err := NewSystemOneClient(testSystemOneConfig("http://127.0.0.1:8090"), &http.Client{Transport: rt})
+		require.NoError(t, err)
+		client.SetRetryPolicy(6, time.Millisecond, 5*time.Millisecond)
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				client.SetRetryPolicy(6, time.Millisecond, 5*time.Millisecond)
+			}
+		}()
+
+		entry, _, err := client.DecideLoopGuard(context.Background(), "s", nil)
+		wg.Wait()
+		require.NoError(t, err)
+		assert.Equal(t, "none", entry.Choice)
+		assert.GreaterOrEqual(t, attempts.Load(), int32(4))
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestSystemOneLiveSmoke(t *testing.T) {

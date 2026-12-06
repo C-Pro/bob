@@ -35,7 +35,12 @@ Ensure the pinned HF snapshots (`Qwen/Qwen3.5-0.8B-Base`, `jaredpalmer/kev-0.8b`
 ```bash
 cd services/bob_s1
 .venv/bin/bob-s1-sidecar --host 127.0.0.1 --port 8090
+
+# Run under supervision in production:
+.venv/bin/bob-s1-supervisor --host 127.0.0.1 --port 8090
 ```
+
+The supervisor restarts the sidecar after a crash or a sustained health failure. Set `--startup-timeout` for model warmup and `--max-job-seconds` for your slowest expected inference. The defaults are 180 and 120 seconds.
 
 ### Environment Variables
 
