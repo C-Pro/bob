@@ -14,8 +14,8 @@ const (
 	MaxCLISkillCatalogItems = 20
 	maxCLISkillCatalogBytes = 3072
 	maxCLISkillDescRunes    = 160
-	maxCLISkillTriggerItems = 3
-	maxCLISkillTrigRunes    = 100
+	maxCLISkillTriggerItems = 8
+	maxCLISkillTrigRunes    = 240
 )
 
 // CLISandboxInfo holds sandbox execution environment details for prompt rendering.
@@ -128,10 +128,19 @@ func RenderCLI(ctx CLIPromptContext) string {
 	if ctx.Knowledge != nil {
 		b.WriteString("\nKnowledge Base:\n")
 		if ctx.Knowledge.MemoryCount == 0 && ctx.Knowledge.SkillCount == 0 && len(ctx.Knowledge.Skills) == 0 {
-			b.WriteString("Currently empty (0 memories, 0 skills stored). Do not attempt to query or load memories or skills.\n")
+			b.WriteString("Currently empty (0 memories, 0 skills stored). Use knowledge tools if they become available during the run.\n")
 		} else {
-			fmt.Fprintf(&b, "Available: %d memories, %d skills stored. Use discover_memories or discover_skills to query when relevant.\n",
-				ctx.Knowledge.MemoryCount, ctx.Knowledge.SkillCount)
+			switch {
+			case ctx.Knowledge.MemoryCount > 0 && ctx.Knowledge.SkillCount > 0:
+				fmt.Fprintf(&b, "Available: %d memories, %d skills stored. Use discover_memories or discover_skills to query when relevant.\n",
+					ctx.Knowledge.MemoryCount, ctx.Knowledge.SkillCount)
+			case ctx.Knowledge.MemoryCount == 0:
+				fmt.Fprintf(&b, "Available: %d skills stored (0 memories). Use load_skill or discover_skills to query when relevant.\n",
+					ctx.Knowledge.SkillCount)
+			default:
+				fmt.Fprintf(&b, "Available: %d memories stored (0 skills). Use discover_memories to query when relevant.\n",
+					ctx.Knowledge.MemoryCount)
+			}
 			renderCLISkillCatalog(&b, ctx.Knowledge)
 		}
 	}
@@ -144,7 +153,7 @@ func renderCLISkillCatalog(b *strings.Builder, info *CLIKnowledgeInfo) {
 		return
 	}
 
-	b.WriteString("Active Skills Catalog (check before acting or when hitting errors; call load_skill(skill_id=...) or discover_skills(...) when a skill's description or triggers match):\n")
+	b.WriteString("Active Skills Catalog (check before your first action. Load a matching skill with load_skill even for short tasks. Use discover_skills when the catalog lacks enough detail):\n")
 
 	usedBytes := 0
 	shown := 0

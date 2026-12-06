@@ -736,7 +736,9 @@ func TestRun_PopulatesActiveSkillCatalogInPrompt(t *testing.T) {
 	code := Run(ctx, rt, Options{Prompt: "fix python test runner", Quiet: true}, &stdout, &stderr)
 	require.Equal(t, 0, code, stderr.String())
 
-	assert.Contains(t, capturedSystemPrompt, "Available: 0 memories, 1 skills stored.")
+	assert.Contains(t, capturedSystemPrompt, "Available: 1 skills stored (0 memories). Use load_skill or discover_skills to query when relevant.")
+	assert.NotContains(t, capturedSystemPrompt, "- discover_memories:")
+	assert.NotContains(t, capturedSystemPrompt, "- load_memory:")
 	assert.Contains(t, capturedSystemPrompt, "Active Skills Catalog")
 	assert.Contains(t, capturedSystemPrompt, fmt.Sprintf("- python_environment_discovery [%s]: Locate pre-configured conda/venv environments instead of system python.", activeItem.ID))
 	assert.Contains(t, capturedSystemPrompt, "(triggers: ModuleNotFoundError, pip not found)")

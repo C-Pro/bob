@@ -97,7 +97,8 @@ func containsTool(names []string, target string) bool {
 }
 
 func TestToolDefinitionsForSession_KnowledgeFiltering(t *testing.T) {
-	reg, _ := setupKnowledgeTestRegistry(t)
+	reg, prov := setupKnowledgeTestRegistry(t)
+	ctx := context.Background()
 
 	knowledgeToolList := []string{
 		"propose_memory", "discover_memories", "load_memory",
@@ -119,11 +120,64 @@ func TestToolDefinitionsForSession_KnowledgeFiltering(t *testing.T) {
 		assert.False(t, containsTool(schedTools, kt), "Scheduled run must not have %s", kt)
 	}
 
-	// 3. Interactive DM (IsDM = true, IsScheduled = false) -> All knowledge tools present
+	// 3. Empty Interactive DM (0 memories, 0 skills) -> propose_* present, discover/load read tools gated out
 	dmSession := NewChatSessionContext("dm_chat", "user1", true)
-	dmTools := toolNames(reg.ToolDefinitionsForSession(dmSession))
+	emptyDMTools := toolNames(reg.ToolDefinitionsForSessionContext(ctx, dmSession))
+	assert.True(t, containsTool(emptyDMTools, "propose_memory"))
+	assert.True(t, containsTool(emptyDMTools, "propose_skill"))
+	assert.False(t, containsTool(emptyDMTools, "discover_memories"))
+	assert.False(t, containsTool(emptyDMTools, "load_memory"))
+	assert.False(t, containsTool(emptyDMTools, "discover_skills"))
+	assert.False(t, containsTool(emptyDMTools, "load_skill"))
+
+	// 4. Approve 1 memory -> memory read tools unlock while empty skill read tools stay gated
+	kStore, err := prov.GetKnowledgeStore(ctx, "dm_chat", true)
+	require.NoError(t, err)
+	_, memVer, err := kStore.ProposeMemory(ctx, &knowledge.KnowledgeItem{
+		ChatID: "dm_chat",
+		UserID: "user1",
+	}, &knowledge.MemoryVersion{
+		Type:       knowledge.MemoryTypeFact,
+		Content:    "Approved fact",
+		Confidence: 1.0,
+		Provenance: knowledge.Provenance{ChatID: "dm_chat", UserID: "user1"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, memVer.ID, "user1"))
+
+	memOnlyTools := toolNames(reg.ToolDefinitionsForSessionContext(ctx, dmSession))
+	assert.True(t, containsTool(memOnlyTools, "discover_memories"))
+	assert.True(t, containsTool(memOnlyTools, "load_memory"))
+	assert.False(t, containsTool(memOnlyTools, "discover_skills"))
+	assert.False(t, containsTool(memOnlyTools, "load_skill"))
+
+	// 5. Approve 1 skill -> all 6 knowledge tools present
+	_, skillVer, err := kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "dm_chat",
+		UserID: "user1",
+	}, &knowledge.SkillVersion{
+		Name:                 "deploy_flow",
+		Description:          "Deploy checklist",
+		Triggers:             []string{"deploy"},
+		Tags:                 []string{"ops"},
+		InstructionsMarkdown: "# Steps\n1. Check health.",
+		Provenance:           knowledge.Provenance{ChatID: "dm_chat", UserID: "user1"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, skillVer.ID, "user1"))
+
+	// Cross-user isolation: another user in the SAME chat must not unlock read tools for user_empty.
+	otherEmptyTools := toolNames(reg.ToolDefinitionsForSessionContext(ctx, NewChatSessionContext("dm_chat", "user_empty", true)))
+	assert.True(t, containsTool(otherEmptyTools, "propose_memory"))
+	assert.True(t, containsTool(otherEmptyTools, "propose_skill"))
+	assert.False(t, containsTool(otherEmptyTools, "discover_memories"))
+	assert.False(t, containsTool(otherEmptyTools, "load_memory"))
+	assert.False(t, containsTool(otherEmptyTools, "discover_skills"))
+	assert.False(t, containsTool(otherEmptyTools, "load_skill"))
+
+	dmTools := toolNames(reg.ToolDefinitionsForSessionContext(ctx, dmSession))
 	for _, kt := range knowledgeToolList {
-		assert.True(t, containsTool(dmTools, kt), "Interactive DM must have %s", kt)
+		assert.True(t, containsTool(dmTools, kt), "Interactive DM with active items must have %s", kt)
 	}
 }
 
@@ -1118,6 +1172,79 @@ func TestExecuteLoadSkill_RevalidationAndRevocation(t *testing.T) {
 	_, err = reg.Execute(ctx, "load_skill", `{"skill_id":"skill_nonexistent"}`)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestKnowledgeTools_LoadSkillFlexibleResolution(t *testing.T) {
+	reg, prov := setupKnowledgeTestRegistry(t)
+	aliceCtx := WithChatSession(context.Background(), ChatSessionContext{
+		ChatID:          "dm_alice",
+		UserID:          "alice",
+		IsDM:            true,
+		KnowledgeBudget: NewKnowledgeBudgetTracker(DefaultKnowledgeBudgetLimits()),
+	})
+	store, err := prov.GetKnowledgeStore(aliceCtx, "dm_alice", true)
+	require.NoError(t, err)
+
+	item, ver, err := store.ProposeSkill(aliceCtx, &knowledge.KnowledgeItem{
+		ChatID: "dm_alice",
+		UserID: "alice",
+	}, &knowledge.SkillVersion{
+		Name:                 "repo_issue_fix_and_verify",
+		Description:          "Offline repo fix procedure",
+		Triggers:             []string{"test failure"},
+		Tags:                 []string{"swe"},
+		InstructionsMarkdown: "Run pytest locally without pip.",
+		Provenance:           knowledge.Provenance{ChatID: "dm_alice", UserID: "alice"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(aliceCtx, ver.ID, "alice"))
+
+	bareHex := strings.TrimPrefix(item.ID, knowledge.PrefixSkill)
+	for _, ref := range []string{
+		item.ID,
+		ver.ID,
+		bareHex,
+		strings.ToUpper(bareHex) + "@1",
+		"repo_issue_fix_and_verify",
+		"Repo_Issue_Fix_And_Verify@1",
+	} {
+		res, execErr := reg.Execute(aliceCtx, "load_skill", fmt.Sprintf(`{"skill_id":%q}`, ref))
+		require.NoError(t, execErr, "failed loading skill by ref %q", ref)
+		assert.Contains(t, res, "Run pytest locally without pip.")
+	}
+
+	// Cross-user isolation must reject resolving alice's bare hex ID or name for another user.
+	bobCtx := WithChatSession(context.Background(), ChatSessionContext{
+		ChatID:          "dm_alice",
+		UserID:          "bob",
+		IsDM:            true,
+		KnowledgeBudget: NewKnowledgeBudgetTracker(DefaultKnowledgeBudgetLimits()),
+	})
+	for _, ref := range []string{bareHex, "repo_issue_fix_and_verify"} {
+		_, bobErr := reg.Execute(bobCtx, "load_skill", fmt.Sprintf(`{"skill_id":%q}`, ref))
+		require.Error(t, bobErr, "other user must not resolve alice's skill by %q", ref)
+	}
+
+	// Valid skill names starting with "mem_" or "skill_" must also resolve by exact name!
+	for _, prefixedName := range []string{"mem_cleanup", "skill_review"} {
+		_, prefVer, pErr := store.ProposeSkill(aliceCtx, &knowledge.KnowledgeItem{
+			ChatID: "dm_alice",
+			UserID: "alice",
+		}, &knowledge.SkillVersion{
+			Name:                 prefixedName,
+			Description:          "Prefixed name skill",
+			Triggers:             []string{prefixedName},
+			Tags:                 []string{"test"},
+			InstructionsMarkdown: "Run " + prefixedName,
+			Provenance:           knowledge.Provenance{ChatID: "dm_alice", UserID: "alice"},
+		})
+		require.NoError(t, pErr)
+		require.NoError(t, store.ApproveVersion(aliceCtx, prefVer.ID, "alice"))
+
+		res, execErr := reg.Execute(aliceCtx, "load_skill", fmt.Sprintf(`{"skill_id":%q}`, prefixedName))
+		require.NoError(t, execErr, "failed loading valid skill name %q", prefixedName)
+		assert.Contains(t, res, "Run "+prefixedName)
+	}
 }
 
 func TestKnowledgeTools_RecoveryRevalidation_ForgottenAndExpired(t *testing.T) {

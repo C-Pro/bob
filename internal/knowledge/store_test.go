@@ -1250,6 +1250,30 @@ func TestStore_ListActiveSkillCatalog(t *testing.T) {
 	assert.Equal(t, "python_env_discovery", catalog[0].Name)
 	assert.Equal(t, "Find pre-installed Python env", catalog[0].Description)
 	assert.Equal(t, []string{"ModuleNotFoundError", "pip not found"}, catalog[0].Triggers)
+
+	found, err := store.FindActiveSkillByName(ctx, "cli", "local", "PYTHON_ENV_DISCOVERY")
+	require.NoError(t, err)
+	assert.Equal(t, s1Ver.ItemID, found.ID)
+
+	_, err = store.FindActiveSkillByName(ctx, "cli", "other-user", "python_env_discovery")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	_, err = store.FindActiveSkillByName(ctx, "cli", "local", "foreign_skill")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	localCounts, err := store.ActiveCountsForOwner(ctx, "cli", "local")
+	require.NoError(t, err)
+	assert.Equal(t, 0, localCounts.MemoryCount)
+	assert.Equal(t, 1, localCounts.SkillCount)
+
+	foreignCounts, err := store.ActiveCountsForOwner(ctx, "cli", "other-user")
+	require.NoError(t, err)
+	assert.Equal(t, 1, foreignCounts.SkillCount)
+
+	emptyCounts, err := store.ActiveCountsForOwner(ctx, "cli", "brand-new-user")
+	require.NoError(t, err)
+	assert.Equal(t, 0, emptyCounts.MemoryCount)
+	assert.Equal(t, 0, emptyCounts.SkillCount)
 }
 
 func TestStore_ExpireMemories_ArchivesAndPreservesPending(t *testing.T) {

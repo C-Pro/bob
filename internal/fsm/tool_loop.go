@@ -312,6 +312,16 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		_ = store.UpdateRun(ctx, run)
 		return err
 	}
+	if store != nil {
+		changed, syncErr := syncRunToolAvailability(run, binding)
+		if syncErr != nil {
+			slog.Warn("failed to sync promoted tool availability", "run_id", run.ID, "error", syncErr)
+		} else if changed {
+			if updateErr := store.UpdateRun(ctx, run); updateErr != nil {
+				return updateErr
+			}
+		}
+	}
 
 	messages, err := r.buildChatMessages(ctx, run, store)
 	if err != nil {
@@ -788,14 +798,45 @@ func (r *ToolLoopRunner) buildChatMessages(ctx context.Context, run *FSMRun, sto
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest compaction for run %s: %w", run.ID, err)
 	}
-	return reconstructChatMessages(messages, steps, latestCompaction), nil
+	promoted := collectPromotedContextEntries(run, steps)
+	return reconstructChatMessagesWithPromoted(messages, steps, latestCompaction, promoted), nil
 }
 
 func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FSMStep, latestCompaction *CompactedTaskState) []openai.ChatCompletionMessage {
+	return reconstructChatMessagesWithPromoted(messages, steps, latestCompaction, nil)
+}
+
+func formatPromotedSkillToolStub(payload loadedSkillPayload) string {
+	stub, err := json.Marshal(map[string]string{
+		"status":     "loaded",
+		"item_id":    payload.ItemID,
+		"version_id": payload.VersionID,
+		"name":       payload.Name,
+		"note":       "Skill instructions are pinned verbatim in the [Promoted Active Context] prefix above.",
+	})
+	if err != nil {
+		return fmt.Sprintf(`{"status":"loaded","item_id":%q}`, payload.ItemID)
+	}
+	return string(stub)
+}
+
+func reconstructChatMessagesWithPromoted(
+	messages []openai.ChatCompletionMessage,
+	steps []FSMStep,
+	latestCompaction *CompactedTaskState,
+	promoted []PromotedContextEntry,
+) []openai.ChatCompletionMessage {
 	stepsByCallID := make(map[string]FSMStep, len(steps))
 	for _, s := range steps {
 		if s.ToolCallID != "" {
 			stepsByCallID[s.ToolCallID] = s
+		}
+	}
+
+	promotedSkillVersions := make(map[string]string, len(promoted))
+	for _, entry := range promoted {
+		if entry.Kind == "skill" && strings.HasPrefix(entry.Key, "skill:") {
+			promotedSkillVersions[strings.TrimPrefix(entry.Key, "skill:")] = entry.Version
 		}
 	}
 
@@ -813,10 +854,21 @@ func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FS
 		compactedUpTo = latestCompaction.CompactedUpToIter
 	}
 
-	reconstructed := make([]openai.ChatCompletionMessage, 0, len(messages)+len(steps)+1)
-	compactedInserted := false
+	leadingSystemCount := 0
+	for leadingSystemCount < len(messages) && messages[leadingSystemCount].Role == openai.ChatMessageRoleSystem {
+		leadingSystemCount++
+	}
 
-	for _, m := range messages {
+	reconstructed := make([]openai.ChatCompletionMessage, 0, len(messages)+len(steps)+2)
+	compactedInserted := false
+	promotedInserted := len(promoted) == 0
+
+	for idx, m := range messages {
+		if !promotedInserted && idx == leadingSystemCount {
+			reconstructed = append(reconstructed, RenderPromotedContextMessage(promoted))
+			promotedInserted = true
+		}
+
 		// Tool responses are emitted only with their parent assistant message.
 		if m.Role == openai.ChatMessageRoleTool {
 			continue
@@ -862,11 +914,21 @@ func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FS
 					response.Content = formatToolStepResult(s)
 				}
 			}
+			if s, exists := stepsByCallID[tc.ID]; exists {
+				if payload, isSkill := decodeLoadedSkillStep(s); isSkill {
+					if pinnedVer, ok := promotedSkillVersions[payload.ItemID]; ok && (pinnedVer == "" || pinnedVer == payload.VersionID) {
+						response.Content = formatPromotedSkillToolStub(payload)
+					}
+				}
+			}
 			reconstructed = append(reconstructed, response)
 			delete(toolResponses, tc.ID)
 		}
 	}
 
+	if !promotedInserted {
+		reconstructed = append(reconstructed, RenderPromotedContextMessage(promoted))
+	}
 	if compactedUpTo > 0 && !compactedInserted {
 		reconstructed = append(reconstructed, RenderCompactedStateMessage(latestCompaction))
 	}

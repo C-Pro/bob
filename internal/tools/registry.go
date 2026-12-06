@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"bob/internal/knowledge"
 	"bob/internal/memory"
 	"bob/internal/models"
 	"bob/internal/sandbox"
@@ -461,6 +462,15 @@ func (r *Registry) ToolDefinitions() []openai.Tool {
 // so the agent interacts with the active sandbox rather than requesting a redundant one.
 // In Townhall, only base tools (search, fetch, recall) are provided.
 func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []openai.Tool {
+	return r.ToolDefinitionsForSessionContext(context.Background(), session)
+}
+
+// ToolDefinitionsForSessionContext returns tool definitions tailored to the session using ctx
+// to gate empty memory/skill read tools when the session's knowledge store has 0 active items.
+func (r *Registry) ToolDefinitionsForSessionContext(ctx context.Context, session ChatSessionContext) []openai.Tool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var tools []openai.Tool
 	if session.IsDM {
 		if r.sandboxManager != nil && session.UserID != "" {
@@ -480,7 +490,7 @@ func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []opena
 			tools = append(tools, r.dmToolDefinitions...)
 		}
 		if !session.IsScheduled {
-			tools = append(tools, r.knowledgeToolDefs...)
+			tools = append(tools, r.knowledgeToolDefinitionsForSession(ctx, session)...)
 		}
 	} else {
 		tools = make([]openai.Tool, 0, len(r.toolDefinitions)+2)
@@ -494,6 +504,44 @@ func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []opena
 		tools = append(tools, AskUserToolDefinition())
 	}
 	return tools
+}
+
+func (r *Registry) knowledgeToolDefinitionsForSession(ctx context.Context, session ChatSessionContext) []openai.Tool {
+	if r.knowledgeStoreProvider == nil || strings.TrimSpace(session.ChatID) == "" {
+		return r.knowledgeToolDefs
+	}
+	kStore, err := r.knowledgeStoreProvider.GetKnowledgeStore(ctx, session.ChatID, session.IsDM)
+	if err != nil || kStore == nil {
+		return r.knowledgeToolDefs
+	}
+	var counts knowledge.KnowledgeCounts
+	if strings.TrimSpace(session.UserID) != "" {
+		counts, err = kStore.ActiveCountsForOwner(ctx, session.ChatID, session.UserID)
+	} else {
+		counts, err = kStore.ActiveCounts(ctx, session.ChatID)
+	}
+	if err != nil {
+		return r.knowledgeToolDefs
+	}
+
+	filtered := make([]openai.Tool, 0, len(r.knowledgeToolDefs))
+	for _, toolDef := range r.knowledgeToolDefs {
+		if toolDef.Function == nil {
+			continue
+		}
+		switch toolDef.Function.Name {
+		case "discover_memories", "load_memory":
+			if counts.MemoryCount == 0 {
+				continue
+			}
+		case "discover_skills", "load_skill":
+			if counts.SkillCount == 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, toolDef)
+	}
+	return filtered
 }
 
 // ToolDefinitionsForChat returns tool definitions for a given chat session context.
@@ -510,7 +558,7 @@ func (r *Registry) ToolDefinitionsForChat(ctx context.Context, chatID string, is
 			session.KnowledgeBudget = NewKnowledgeBudgetTracker(r.knowledgeLimits)
 		}
 	}
-	return r.ToolDefinitionsForSession(session)
+	return r.ToolDefinitionsForSessionContext(ctx, session)
 }
 
 // WebSearchArgs defines arguments for the web_search tool.

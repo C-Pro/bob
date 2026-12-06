@@ -617,6 +617,79 @@ func (s *Store) ActiveCounts(ctx context.Context, chatID string) (KnowledgeCount
 	return counts, nil
 }
 
+// ActiveCountsForOwner returns the number of active, non-expired memories and skills
+// owned strictly by (chatID, userID).
+func (s *Store) ActiveCountsForOwner(ctx context.Context, chatID, userID string) (KnowledgeCounts, error) {
+	if s.db == nil {
+		return KnowledgeCounts{}, errors.New("database connection is nil")
+	}
+
+	now := time.Now().Unix()
+	query := `
+		SELECT
+			(SELECT COUNT(*) FROM knowledge_items k
+			 WHERE k.chat_id = ? AND k.user_id = ? AND k.kind = 'memory' AND k.status = 'active'
+			   AND k.active_version_id IS NOT NULL AND k.active_version_id != ''
+			   AND k.active_version_id NOT IN (SELECT id FROM memory_versions WHERE expires_at IS NOT NULL AND expires_at <= ?)),
+			(SELECT COUNT(*) FROM knowledge_items k
+			 WHERE k.chat_id = ? AND k.user_id = ? AND k.kind = 'skill' AND k.status = 'active'
+			   AND k.active_version_id IS NOT NULL AND k.active_version_id != '')
+	`
+	var counts KnowledgeCounts
+	err := s.db.QueryRowContext(ctx, query, chatID, userID, now, chatID, userID).Scan(&counts.MemoryCount, &counts.SkillCount)
+	if err != nil {
+		return KnowledgeCounts{}, fmt.Errorf("failed to query owner knowledge counts: %w", err)
+	}
+	return counts, nil
+}
+
+// FindActiveSkillByName resolves the most recently updated active approved skill owned by (chatID, userID)
+// matching name case-insensitively.
+func (s *Store) FindActiveSkillByName(ctx context.Context, chatID, userID, name string) (*KnowledgeItem, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database connection is nil")
+	}
+	normChat := strings.TrimSpace(chatID)
+	normUser := strings.TrimSpace(userID)
+	normName := strings.TrimSpace(name)
+	if normChat == "" || normUser == "" || normName == "" {
+		return nil, ErrNotFound
+	}
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT i.id, i.chat_id, i.user_id, i.kind, i.status, i.active_version_id, i.created_at, i.updated_at
+		FROM knowledge_items i
+		JOIN skill_versions v ON i.active_version_id = v.id
+		WHERE i.chat_id = ?
+		  AND i.user_id = ?
+		  AND i.kind = 'skill'
+		  AND i.status = 'active'
+		  AND i.active_version_id IS NOT NULL
+		  AND i.active_version_id != ''
+		  AND v.status = 'approved'
+		  AND LOWER(v.name) = LOWER(?)
+		ORDER BY i.updated_at DESC, i.id ASC
+		LIMIT 1
+	`, normChat, normUser, normName)
+
+	var item KnowledgeItem
+	var activeVer sql.NullString
+	err := row.Scan(
+		&item.ID, &item.ChatID, &item.UserID, &item.Kind,
+		&item.Status, &activeVer, &item.CreatedAt, &item.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("failed to find active skill by name: %w", err)
+	}
+	if activeVer.Valid {
+		item.ActiveVersionID = activeVer.String
+	}
+	return &item, nil
+}
+
 // ListActiveSkillCatalog returns lightweight summaries of active approved skills owned by (chatID, userID),
 // ordered most recently updated first.
 func (s *Store) ListActiveSkillCatalog(ctx context.Context, chatID, userID string, limit int) ([]SkillCatalogEntry, error) {
