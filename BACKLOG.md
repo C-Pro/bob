@@ -22,3 +22,10 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Rebuild the Jev training, calibration, and acceptance datasets strictly from certified `train_pool` trajectories via [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py).
   2. Re-train and export updated `bob-s1` weights/LoRA checkpoint under `eval/jev/` and re-fit the `bob-s1-0.8b/compaction/cal_v2_4k` and `loop_guard` calibration profiles exclusively on the `train_calibration` fold.
   3. Verify `skip` precision/recall, semantic-stall loop detection vs. progressing counterexamples, and end-to-end resolution/latency on `train_acceptance` before running a locked held-out re-evaluation.
+
+## Evaluation runtime follow-ups
+
+- **Skill activation on short and research tasks.** Use training tasks to measure whether richer catalog descriptions and workflow triggers improve skill loading. Verify that any revised shell skill describes grading of Bob's final reply. Keep the held-out task and grader contracts fixed during the comparison.
+- **Rootless Docker workspace ownership.** Verify the Docker driver can write a host-mounted checkout on a rootless daemon. It currently passes the host's numeric UID inside the container, where the daemon may map it to a subordinate UID. Add a read/write smoke test before supporting the offline SWE actor on rootless Docker.
+- **ROCm frozen-checkpoint parity.** In the local bf16 eager configuration, the joint shared-prefix loop-guard logit delta is 0.07275 against a 0.05 tolerance. The original worker reproduces the same result. Identify the kernel or dependency mismatch before changing fixtures or tolerances.
+- **Existing scanner findings.** Review the Semgrep SQL warning on the parameterized legacy-message query in [the knowledge indexer](internal/knowledge/indexer.go#L328). Update the sidecar's transitive `filelock` dependency in [the lockfile](services/bob_s1/uv.lock) and validate the CPU and GPU extras before refreshing the lock.
