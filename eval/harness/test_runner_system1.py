@@ -139,6 +139,14 @@ class RunnerSystemOneTest(unittest.TestCase):
         self.assertIn('  compaction_probe_timeout: "12m"\n', local_yaml)
         self.assertIn("  compaction_pressure_only: true\n", local_yaml)
 
+    def test_swe_actor_image_config_is_opt_in_and_allowlisted(self):
+        args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)
+        self.assertIn('default_driver: "bwrap"', runner.build_config_yaml(*args))
+        config = runner.build_config_yaml(*args, swe_sandbox_image="bob-swe-django:local")
+        self.assertIn('default_driver: "docker"', config)
+        self.assertIn('docker_image: "bob-swe-django:local"', config)
+        self.assertIn('allowed_images: ["bob-swe-django:local"]', config)
+
     def test_local_model_cli_flags_reach_task_runner(self):
         cases = [
             ([], (True, "5m", False)),

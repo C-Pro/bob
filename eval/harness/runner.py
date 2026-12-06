@@ -1017,10 +1017,15 @@ def build_config_yaml(
     retry_on_timeout: bool = True,
     compaction_pressure_only: bool = False,
     embedding_model: str = None,
+    swe_sandbox_image: str = None,
 ) -> str:
     emb_line = ""
     if embedding_model is not None and str(embedding_model).strip() != "":
         emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
+    sandbox_runtime = '  default_driver: "bwrap"\n'
+    if swe_sandbox_image:
+        image = _yaml_quote(swe_sandbox_image)
+        sandbox_runtime = f'  default_driver: "docker"\n  docker_image: {image}\n  allowed_images: [{image}]\n'
     cfg = f"""llm:
   api_key: {_yaml_quote(resolved_api_key)}
   base_url: {_yaml_quote(resolved_base_url)}
@@ -1039,8 +1044,7 @@ cli:
   max_iterations: {int(max_iterations)}
 
 sandbox:
-  default_driver: "bwrap"
-  allowed_network_modes: ["none", "restricted", "full"]
+{sandbox_runtime}  allowed_network_modes: ["none", "restricted", "full"]
   default_exec_timeout: "2m"
   max_exec_timeout: "1h"
   max_lifetime: {_yaml_quote(sandbox_max_lifetime)}
@@ -1272,7 +1276,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     compaction_probe_timeout: str = "5m", retry_on_timeout: bool = True,
                     compaction_pressure_only: bool = False, shared_data_dir: Path = None,
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
-                    embedding_model: str = None) -> dict:
+                    embedding_model: str = None, swe_sandbox_image: str = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1322,6 +1326,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         retry_on_timeout=retry_on_timeout,
         compaction_pressure_only=compaction_pressure_only,
         embedding_model=embedding_model,
+        swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1541,7 +1546,7 @@ def main():
             "[--embedding-model NAME] [--system1-url URL] [--system1-model NAME] "
             "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL] "
             "[--compaction-probe-timeout DURATION] [--retry-on-timeout BOOL] "
-            "[--compaction-pressure-only [BOOL]]"
+            "[--compaction-pressure-only [BOOL]] [--swe-sandbox-image IMAGE]"
         )
         sys.exit(1)
         
@@ -1608,6 +1613,7 @@ def main():
     base_url = _extract_cli_value(sys.argv, "--base-url")
     api_key = _extract_cli_value(sys.argv, "--api-key")
     embedding_model = _extract_cli_value(sys.argv, "--embedding-model")
+    swe_sandbox_image = (_extract_cli_value(sys.argv, "--swe-sandbox-image") or "").strip()
     first_byte_timeout = _extract_cli_value(sys.argv, "--first-byte-timeout", "5m")
     request_timeout = _extract_cli_value(sys.argv, "--request-timeout", "10m")
     sandbox_max_lifetime = _extract_cli_value(
@@ -1652,6 +1658,8 @@ def main():
     elif seed_data_dir is not None:
         print(f"[+] Seed data_dir: {seed_data_dir} (isolated copy per task)")
     healthz_info = None
+    if swe_sandbox_image:
+        print(f"[+] Offline SWE actor image: {swe_sandbox_image}")
     if system1_cfg["enabled"]:
         print(
             f"[+] System-1: {system1_cfg['url']} (model={system1_cfg['model']}, "
@@ -1722,6 +1730,8 @@ def main():
                 task_kwargs["inject_grade_feedback_flag"] = True
             if embedding_model is not None:
                 task_kwargs["embedding_model"] = embedding_model
+            if swe_sandbox_image:
+                task_kwargs["swe_sandbox_image"] = swe_sandbox_image
             r = run_single_task(t, **task_kwargs)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")

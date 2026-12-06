@@ -110,6 +110,17 @@ To execute the complete 100-task evaluation manifest:
 python3 eval/harness/runner.py eval/tasks/heldout_100.json --timeout 3600 --max-iterations 500
 ```
 
+### Offline Django actor runtime
+
+Use a clean, prebuilt image to give the SWE actor an era-appropriate Python and the core Django dependencies. The actor receives its checkout through the workspace mount. Use a Docker daemon that maps the CLI user's UID to the mounted workspace user.
+
+```bash
+docker build -f eval/harness/Dockerfile.swe-django -t bob-swe-django:local eval/harness
+python3 eval/harness/runner.py path/to/manifest.json --swe-sandbox-image bob-swe-django:local
+```
+
+The flag applies to SWE-bench Lite tasks and keeps their actor network disabled. Set `SANDBOX_DOCKER_SOCKET` if the daemon uses a socket other than `/var/run/docker.sock`. Record the image ID with batch results when comparing runs.
+
 Batch results, summaries, git diff patches, and turn-by-turn trajectory traces are saved to:
 `eval/results/batch_<manifest_name>_<timestamp>/`.
 
