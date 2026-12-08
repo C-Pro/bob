@@ -324,8 +324,14 @@ func ListIndexedKnowledgeIDs(ctx context.Context, rawDB *sql.DB, afterID string,
 		return nil, "", false, fmt.Errorf("failed to inspect messages table: %w", err)
 	}
 
+	stmt, err := rawDB.PrepareContext(ctx, "SELECT id, session_id FROM messages WHERE session_id IN (?, ?) AND id > ? ORDER BY id ASC LIMIT ?")
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to prepare indexed knowledge query: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
 	fetchLimit := limit + 1
-	rows, err := rawDB.QueryContext(ctx, "SELECT id, session_id FROM messages WHERE session_id IN (?, ?) AND id > ? ORDER BY id ASC LIMIT ?", sessionBucketMemories, sessionBucketSkills, afterID, fetchLimit)
+	rows, err := stmt.QueryContext(ctx, sessionBucketMemories, sessionBucketSkills, afterID, fetchLimit)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("failed to list indexed knowledge records: %w", err)
 	}
