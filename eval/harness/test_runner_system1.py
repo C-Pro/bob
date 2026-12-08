@@ -131,13 +131,16 @@ class RunnerSystemOneTest(unittest.TestCase):
         self.assertIn("  retry_on_timeout: true\n", default_yaml)
         self.assertIn('  compaction_probe_timeout: "5m"\n', default_yaml)
         self.assertIn("  compaction_pressure_only: false\n", default_yaml)
+        self.assertIn("  compaction_min_iterations: 3\n", default_yaml)
 
         local_yaml = runner.build_config_yaml(
             *args, retry_on_timeout=False, compaction_probe_timeout="12m", compaction_pressure_only=True,
+            compaction_min_iterations=10,
         )
         self.assertIn("  retry_on_timeout: false\n", local_yaml)
         self.assertIn('  compaction_probe_timeout: "12m"\n', local_yaml)
         self.assertIn("  compaction_pressure_only: true\n", local_yaml)
+        self.assertIn("  compaction_min_iterations: 10\n", local_yaml)
 
     def test_swe_actor_image_config_is_opt_in_and_allowlisted(self):
         args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)
@@ -149,13 +152,13 @@ class RunnerSystemOneTest(unittest.TestCase):
 
     def test_local_model_cli_flags_reach_task_runner(self):
         cases = [
-            ([], (True, "5m", False)),
-            (["--retry-on-timeout=false", "--compaction-probe-timeout", "12m", "--compaction-pressure-only"],
-             (False, "12m", True)),
+            ([], (True, "5m", False, 3)),
+            (["--retry-on-timeout=false", "--compaction-probe-timeout", "12m", "--compaction-pressure-only", "--compaction-min-iterations", "10"],
+             (False, "12m", True, 10)),
             (["--retry-on-timeout", "true", "--compaction-probe-timeout=90s", "--compaction-pressure-only=false"],
-             (True, "90s", False)),
+             (True, "90s", False, 3)),
         ]
-        for flags, (retry, timeout, pressure_only) in cases:
+        for flags, (retry, timeout, pressure_only, minimum) in cases:
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
                 manifest = Path(tmp) / "manifest.json"
                 manifest.write_text(json.dumps([{"task_id": "test-task"}]))
@@ -174,6 +177,7 @@ class RunnerSystemOneTest(unittest.TestCase):
                 self.assertIs(run_task.call_args.kwargs["retry_on_timeout"], retry)
                 self.assertEqual(run_task.call_args.kwargs["compaction_probe_timeout"], timeout)
                 self.assertIs(run_task.call_args.kwargs["compaction_pressure_only"], pressure_only)
+                self.assertEqual(run_task.call_args.kwargs["compaction_min_iterations"], minimum)
 
     def test_extract_and_summarize_telemetry(self):
         traj = {

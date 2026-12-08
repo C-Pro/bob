@@ -21,8 +21,9 @@ import re
 import unicodedata
 
 try:
-    from eval.harness import train_provenance
+    from eval.harness import jev_loop_teacher, train_provenance
 except ModuleNotFoundError:
+    import jev_loop_teacher
     import train_provenance
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -667,7 +668,7 @@ def observation(step):
     output = stored_result(step.get("result_json", ""))
     match = re.search(r"(?m)^Exit Code:\s*(-?\d+)", output)
     exit_code = int(match.group(1)) if match else None
-    stable = re.sub(r"(?m)^Duration:.*\n?", "", output)
+    stable = re.sub(r"^(Exit Code:[^\n]+\n)Duration:[^\n]+\n?", r"\1", output, count=1)
     return stable, exit_code
 
 
@@ -686,7 +687,35 @@ def loop_features(history, candidates):
     return features
 
 
-def loop_rows(record, counter):
+REMOTE_LOOP_BENCHMARKS = frozenset({"frames", "intercode-bash", "swe-bench-lite"})
+FUNCTION_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+CREDENTIAL = re.compile(
+    r"(?i)(?:\bBearer\s+[^\s\"']+|\b(?:sk-|ghp_|gho_|github_pat_|AIza)[\w-]{12,}|"
+    r"\b(?:[\w-]*(?:api[_-]?key|token|password|secret)[\w-]*)[\"']?\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+))"
+)
+
+
+def loop_teacher_state(record, history, candidates):
+    def safe(text, limit):
+        return clip_utf8(CREDENTIAL.sub("[redacted]", text), limit, 15, "...[truncated]")[0]
+
+    def call_data(call):
+        return {"tool": safe(call["tool_name"], 64),
+                "arguments": safe(canonical_args(call.get("args_json", "")), 768)}
+
+    observations = {}
+    recent = []
+    for step in history:
+        output, exit_code = observation(step)
+        observation_id = observations.setdefault((output, exit_code), len(observations) + 1)
+        recent.append({**call_data(step), "iteration": step["iteration"], "status": step.get("status", ""),
+                       "exit_code": exit_code, "observation_id": observation_id})
+    return {"objective": safe(record["instruction"], 2048), "recent_steps": recent,
+            "proposed_batch": [call_data(call) for call in candidates]}
+
+
+def loop_rows(record, counter, teacher=None, excluded=None):
     steps, events = ordered_steps(record), compaction_events(record)
     batches = []
     seen = set()
@@ -737,12 +766,35 @@ def loop_rows(record, counter):
                    strike_count=strike_count, window_step_count=len(window),
                    productive_progress=progress,
                    constructive_nonzero=action == "none" and any(observation(s)[1] not in (None, 0) for s in history[-2:]))
-        rows.append(row)
-    for row in rows:
+        if teacher is not None:
+            reason = None
+            if record["benchmark"] not in REMOTE_LOOP_BENCHMARKS or record["task_id"].startswith("ic_ctf_"):
+                reason = "remote_loop_benchmark_excluded"
+            elif any(not FUNCTION_NAME.fullmatch(c["tool_name"]) for c in candidates):
+                reason = "malformed_loop_candidate"
+            else:
+                completed = [s for s in window if str(s.get("status", "")).upper()
+                             in {"COMPLETED", "FAILED", "TIMED_OUT", "SKIPPED"}]
+                if len(completed) < 2:
+                    reason = "insufficient_loop_history"
+            if reason is None:
+                verdict = teacher(loop_teacher_state(record, completed, candidates))
+                if verdict is None:
+                    reason = "loop_teacher_refusal"
+                else:
+                    label = "force_synthesis" if verdict == "intercept" and action == "force_synthesis" else verdict
+                    row.update(label=label, heuristic_loop_action=action,
+                               label_source=jev_loop_teacher.LABEL_SOURCE, label_quality="teacher",
+                               label_policy=f"jev-v1:{jev_loop_teacher.LABEL_SOURCE}:{jev_loop_teacher.MODEL}")
+            if reason is not None:
+                if excluded is not None:
+                    excluded.append(exclusion(record, "loop_guard", reason, event_id, counter))
+                continue
         if row["label"] == "none" and row.get("productive_progress"):
             row["contrastive_class"] = "productive_progression"
         elif row["label"] in ("intercept", "force_synthesis"):
             row["contrastive_class"] = "semantic_stall"
+        rows.append(row)
     return rows
 
 
@@ -801,7 +853,7 @@ def implicit_signal(record):
 
 
 def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_iterations=1,
-                  quarantine_heldout: bool = False, *, train_manifest_path=None, certificate_path=None):
+                  quarantine_heldout: bool = False, *, train_manifest_path=None, certificate_path=None, loop_teacher=None):
     certified = train_manifest_path is not None or certificate_path is not None or heldout_path is None
     certificate = (train_provenance.load_certificate(
         certificate_path=certificate_path,
@@ -809,6 +861,10 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
     ) if certified else None)
     if certified and quarantine_heldout:
         raise ValueError("--quarantine-heldout is only supported in the legacy held-out audit mode")
+    if loop_teacher is not None and not certified:
+        raise ValueError("OpenRouter loop labeling requires certified train inputs")
+    canonical_train = (train_provenance.load_certificate(train_manifest_path=ROOT / "eval/tasks/train/train_pool.json")
+                       if loop_teacher is not None else None)
     records = []
     paths = sorted(p for p in Path(rollout_dir).glob("*.json") if p.name != "summary.json")
     if not paths:
@@ -819,6 +875,8 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
         record["source_sha256"] = hashlib.sha256(raw).hexdigest()
         if certified:
             entry = train_provenance.certify_task(record.get("task_id", ""), certificate, record)
+            if canonical_train is not None:
+                train_provenance.certify_task(record.get("task_id", ""), canonical_train, record)
             record["task_group"] = entry["group_id"]
             record["split"] = record["partition"] = entry["partition"]
         records.append(record)
@@ -866,7 +924,11 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
             rows["outcome_prefix"].extend(views)
         else:
             excluded.append(exclusion(record, "outcome_prefix", outcome_class(record), "terminal_outcome", counter))
-        rows["loop_guard"].extend(loop_rows(record, counter))
+        rows["loop_guard"].extend(loop_rows(record, counter, loop_teacher, excluded))
+    if loop_teacher is not None:
+        labels = Counter(row["label"] for row in rows["loop_guard"])
+        if not labels["none"] or not (labels["intercept"] or labels["force_synthesis"]):
+            raise ValueError(f"OpenRouter loop labels need both stall and non-stall examples, got {dict(labels)}")
     rows["emb_pairs"] = embedding_rows(prefixes, records, counter)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -874,6 +936,8 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
         "schema_version": SCHEMA_VERSION, "renderer_version": RENDERER_VERSION, "seed": seed,
         "tokenizer": "character_count_TEST_ONLY" if counter.char_fallback else MODEL,
         "tokenizer_add_special_tokens": False, "tail_iterations_for_skip_reconstruction": tail_iterations,
+        "loop_label_source": "openrouter" if loop_teacher is not None else "heuristic",
+        "loop_teacher_model": jev_loop_teacher.MODEL if loop_teacher is not None else None,
         "input_rollout_count": len(paths), "rollout_count": len(records), "task_group_count": len(assignment),
         "quarantine_heldout": quarantine_heldout, "quarantined_count": len(quarantined),
         "quarantined_task_ids": sorted(set(quarantined)),
@@ -892,7 +956,9 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
         "limitations": [
             "Probe text omits provenance IDs and label fields; it is not byte-identical to the Go prompt.",
             "Skip-event attempted cutoffs are inferred: Go persists the previous cutoff and version=0.",
-            "Loop actions are weak labels filtered by prior output progress, with unfiltered Go actions preserved.",
+            ("OpenRouter loop judgments use pre-decision tool evidence and provide weak teacher supervision."
+             if loop_teacher is not None else
+             "Loop actions are weak labels filtered by prior output progress, with unfiltered Go actions preserved."),
             "Recall linkage is post-decision auxiliary metadata; never include it in decision model inputs.",
             "Embedding negatives are lexical candidates, not verified semantic negatives.",
         ],
@@ -917,7 +983,13 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
                        "compactions_paginated": sum(bool(r.get("recall_paginated", False)) for r in rows["compaction"]),
                        "compactions_empty": sum(bool(r.get("recall_empty", False)) for r in rows["compaction"])}
     stats["loop_raw_actions"] = dict(Counter(r["raw_detect_loop_action"] for r in rows["loop_guard"]))
-    stats["loop_progress_filtered_count"] = sum(r["label"] != r["raw_detect_loop_action"] for r in rows["loop_guard"])
+    stats["loop_progress_filtered_count"] = sum(r.get("heuristic_loop_action", r["label"]) != r["raw_detect_loop_action"] for r in rows["loop_guard"])
+    if loop_teacher is not None:
+        stats["loop_teacher_overrides"] = sum(r["label"] != r["heuristic_loop_action"] for r in rows["loop_guard"])
+        stats["loop_teacher_labels_by_split"] = {
+            split: dict(Counter(r["label"] for r in rows["loop_guard"] if r["split"] == split))
+            for split in splits
+        }
     with (output_dir / "excluded.jsonl").open("w") as handle:
         for row in excluded:
             handle.write(compact_json(row) + "\n")
@@ -936,6 +1008,9 @@ def main():
     parser.add_argument("--tail-iterations", type=int, default=1)
     parser.add_argument("--char-fallback", action="store_true", help="Synthetic tests only: count characters instead of real tokens")
     parser.add_argument("--tokenizer-cache", type=Path)
+    parser.add_argument("--loop-label-source", choices=("heuristic", "openrouter"), default="heuristic",
+                        help="Use Jev 1.14 Decisions on OpenRouter for certified loop labeling")
+    parser.add_argument("--loop-label-cache", type=Path, help="SQLite cache for resuming OpenRouter labeling")
     parser.add_argument("--quarantine-heldout", action="store_true",
                         help="Exclude entire task groups colliding with held-out identities; audit in excluded.jsonl")
     args = parser.parse_args()
@@ -943,10 +1018,19 @@ def main():
         parser.error("--heldout cannot be combined with certified train inputs")
     if args.tail_iterations < 0:
         parser.error("--tail-iterations must be nonnegative")
+    if args.loop_label_source == "openrouter" and args.heldout:
+        parser.error("OpenRouter loop labeling requires certified train inputs")
     counter = TokenCounter(args.char_fallback, args.tokenizer_cache)
-    stats = build_dataset(args.rollout_dir, args.heldout, args.output_dir, counter, args.seed, args.tail_iterations,
-                          quarantine_heldout=args.quarantine_heldout, train_manifest_path=args.train_manifest,
-                          certificate_path=args.train_certificate)
+    kwargs = {"quarantine_heldout": args.quarantine_heldout, "train_manifest_path": args.train_manifest,
+              "certificate_path": args.train_certificate}
+    if args.loop_label_source == "openrouter":
+        cache = args.loop_label_cache or args.output_dir / "loop_labels.sqlite3"
+        with jev_loop_teacher.LoopTeacher.open(cache) as teacher:
+            stats = build_dataset(args.rollout_dir, None, args.output_dir, counter, args.seed, args.tail_iterations,
+                                  loop_teacher=teacher, **kwargs)
+    else:
+        stats = build_dataset(args.rollout_dir, args.heldout, args.output_dir, counter, args.seed, args.tail_iterations,
+                              **kwargs)
     print(json.dumps(stats, indent=2, sort_keys=True))
 
 

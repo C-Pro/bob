@@ -611,3 +611,112 @@ def test_implicit_signal_prefers_payload_and_defaults_missing():
     r["trajectory"]["trajectory"] = {"payload": {"eval_breakdown": {"implicit_signal": .5}},
                                          "payload_json": json.dumps({"eval_breakdown": {"implicit_signal": -.5}})}
     assert b.implicit_signal(r) == .5
+
+
+def test_openrouter_loop_teacher_sees_only_predecision_evidence(counter):
+    r = record(count=5)
+    r["trajectory"]["steps"] = [
+        step(1, command="sed -n '1,10p' report.txt", output="Exit Code: 0\nDuration: 1ms\nPRIVATE_TEXT"),
+        step(2, command="head -10 report.txt", output="Exit Code: 0\nDuration: 2ms\nPRIVATE_TEXT"),
+        step(3, command="cat report.txt # API_KEY=SECRET_EXAMPLE"),
+        step(4, command="cat FUTURE_ARGUMENT"),
+        step(5, command="cat NEXT_ARGUMENT"),
+    ]
+    seen = []
+
+    def classify(state):
+        seen.append(state)
+        return "intercept" if len(seen) == 1 else None
+
+    excluded = []
+    rows = b.loop_rows(r, counter, teacher=classify, excluded=excluded)
+    assert [row["label"] for row in rows] == ["intercept"]
+    assert rows[0]["heuristic_loop_action"] == "none"
+    assert rows[0]["label_quality"] == "teacher"
+    assert rows[0]["contrastive_class"] == "semantic_stall"
+    assert rows[0]["raw_detect_loop_action"] == "none"
+    first = seen[0]
+    assert [s["iteration"] for s in first["recent_steps"]] == [1, 2]
+    assert [s["observation_id"] for s in first["recent_steps"]] == [1, 1]
+    sent = json.dumps(first)
+    for omitted in ("PRIVATE_TEXT", "FUTURE_ARGUMENT", "SECRET_EXAMPLE", "SECRET_EVAL", "SECRET_FINAL"):
+        assert omitted not in sent
+    assert {row["exclusion_reason"] for row in excluded} == {"insufficient_loop_history", "loop_teacher_refusal"}
+
+    r["benchmark"] = "intercode-ctf"
+    assert b.loop_rows(r, counter, teacher=lambda _: pytest.fail("excluded benchmark went to teacher")) == []
+
+
+def test_openrouter_build_requires_canonical_train_inputs_and_both_labels(tmp_path, counter, monkeypatch):
+    monkeypatch.setattr(b, "ROOT", tmp_path)
+    manifest = tmp_path / "eval/tasks/train/train_pool.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"task_id": "task", "instruction": "objective"}]))
+    src = tmp_path / "rollouts"
+    src.mkdir()
+    rollout = src / "task.json"
+    rollout.write_text(json.dumps(record(count=4)))
+    output = tmp_path / "output"
+
+    with pytest.raises(ValueError, match="both stall and non-stall"):
+        b.build_dataset(src, None, output, counter, loop_teacher=lambda _: "none")
+    assert not output.exists()
+
+    with pytest.raises(ValueError, match="certified train"):
+        b.build_dataset(src, manifest, output, counter, loop_teacher=lambda _: pytest.fail("legacy input judged"))
+
+    bogus = tmp_path / "forged_train.json"
+    bogus.write_text(json.dumps([{"task_id": "not-train", "instruction": "objective"}]))
+    rollout.write_text(json.dumps(record(task_id="not-train", count=4)))
+    with pytest.raises(ValueError, match="Uncertified train task_id"):
+        b.build_dataset(src, None, output, counter, train_manifest_path=bogus,
+                        loop_teacher=lambda _: pytest.fail("unverified input judged"))
+
+    rollout.write_text(json.dumps(record(count=4)))
+    verdicts = iter(("none", "intercept"))
+    stats = b.build_dataset(src, None, output, counter, loop_teacher=lambda _: next(verdicts))
+    assert stats["loop_teacher_model"] == "typesafe/jev-1.14"
+    assert stats["families"]["loop_guard"]["labels"] == {"none": 1, "intercept": 1}
+
+
+def test_openrouter_teacher_resumes_and_does_not_coerce_refusal(tmp_path, monkeypatch):
+    import http.client
+    import io
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-private-key")
+    requests = []
+
+    class Response(io.BytesIO):
+        status = 200
+
+    class Connection:
+        def __init__(self, host, timeout, context):
+            assert host == "openrouter.ai"
+            assert timeout > 0
+            assert context.check_hostname
+
+        def request(self, method, path, body, headers):
+            self.body = json.loads(body)
+            requests.append(self.body)
+            assert method == "POST"
+            assert path == "/api/alpha/decisions"
+            assert headers["Authorization"] == "Bearer sk-test-private-key"
+            assert b"sk-test-private-key" not in body
+            assert self.body["model"] == "typesafe/jev-1.14"
+
+        def getresponse(self):
+            verdict = {"type": "refusal"} if self.body["state"].get("refuse") else {"type": "choice", "choice": "intercept"}
+            return Response(json.dumps({"model": "typesafe/jev-1.14-20261014", "answers": {"loop": verdict}}).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    cache = tmp_path / "labels.sqlite3"
+    with b.jev_loop_teacher.LoopTeacher.open(cache) as teacher:
+        assert teacher({"sample": "sk-test-private-key"}) == "intercept"
+        assert teacher({"refuse": True}) is None
+    with b.jev_loop_teacher.LoopTeacher.open(cache) as teacher:
+        assert teacher({"sample": "sk-test-private-key"}) == "intercept"
+        assert teacher({"refuse": True}) is None
+    assert len(requests) == 2

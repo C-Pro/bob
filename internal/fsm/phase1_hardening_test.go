@@ -318,6 +318,25 @@ func TestCompactionPressureOnlyThresholds(t *testing.T) {
 	assert.Equal(t, compactionTriggerProbeRubric, mode)
 }
 
+func TestCompactionPressureMinimumPreservesHardBackstop(t *testing.T) {
+	cfg := CompactionConfig{Enabled: true, PressureOnly: true, MinIterations: 10, IntervalIterations: 10,
+		TailIterations: 1, SoftThresholdBytes: 100, HardThresholdBytes: 200}
+	steps := []FSMStep{{Iteration: 1, Status: StepStatusCompleted}}
+	for _, tc := range []struct {
+		iteration, activeBytes int
+		want                   compactionTriggerMode
+	}{
+		{9, 100, compactionTriggerNone},
+		{9, 200, compactionTriggerForceBackstop},
+		{10, 99, compactionTriggerNone},
+		{10, 100, compactionTriggerProbeRubric},
+		{20, 99, compactionTriggerNone},
+	} {
+		mode, _ := evaluateCompactionTrigger(cfg, tc.iteration, 0, tc.activeBytes, steps)
+		assert.Equal(t, tc.want, mode, "iteration %d, context bytes %d", tc.iteration, tc.activeBytes)
+	}
+}
+
 func TestCompactionProbeCooldownAndHardBytePrecedence(t *testing.T) {
 	_, store, run := newCompactionTestStoreAndRun(t, "cooldown", 3, 3)
 	ctx := context.Background()

@@ -110,6 +110,16 @@ To execute the complete 100-task evaluation manifest:
 python3 eval/harness/runner.py eval/tasks/heldout_100.json --timeout 3600 --max-iterations 500
 ```
 
+### Compaction pressure experiment
+
+Run the same manifest, seed, actor model, and sidecar configuration in a separate output directory with these additional flags.
+
+```text
+--compaction-pressure-only --compaction-min-iterations 10
+```
+
+The soft context size threshold triggers a probe starting at iteration 10. The hard-limit backstop can compact earlier. Compare summarizer calls and latency, actor timeouts, and graded outcomes against the control run.
+
 ### Offline Django actor runtime
 
 Use a clean, prebuilt image to give the SWE actor an era-appropriate Python and the core Django dependencies. The actor receives its checkout through the workspace mount. Use a Docker daemon that maps the CLI user's UID to the mounted workspace user.

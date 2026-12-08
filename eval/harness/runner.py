@@ -1018,7 +1018,10 @@ def build_config_yaml(
     compaction_pressure_only: bool = False,
     embedding_model: str = None,
     swe_sandbox_image: str = None,
+    compaction_min_iterations: int = 3,
 ) -> str:
+    if compaction_min_iterations < 1:
+        raise ValueError("compaction_min_iterations must be positive")
     emb_line = ""
     if embedding_model is not None and str(embedding_model).strip() != "":
         emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
@@ -1050,6 +1053,7 @@ sandbox:
   max_lifetime: {_yaml_quote(sandbox_max_lifetime)}
 
 fsm:
+  compaction_min_iterations: {compaction_min_iterations}
   compaction_interval_iterations: 10
   compaction_probe_timeout: {_yaml_quote(compaction_probe_timeout)}
   compaction_pressure_only: {json.dumps(compaction_pressure_only)}
@@ -1276,7 +1280,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     compaction_probe_timeout: str = "5m", retry_on_timeout: bool = True,
                     compaction_pressure_only: bool = False, shared_data_dir: Path = None,
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
-                    embedding_model: str = None, swe_sandbox_image: str = None) -> dict:
+                    embedding_model: str = None, swe_sandbox_image: str = None,
+                    compaction_min_iterations: int = 3) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1325,6 +1330,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         compaction_probe_timeout=compaction_probe_timeout,
         retry_on_timeout=retry_on_timeout,
         compaction_pressure_only=compaction_pressure_only,
+        compaction_min_iterations=compaction_min_iterations,
         embedding_model=embedding_model,
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
     )
@@ -1546,7 +1552,7 @@ def main():
             "[--embedding-model NAME] [--system1-url URL] [--system1-model NAME] "
             "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL] "
             "[--compaction-probe-timeout DURATION] [--retry-on-timeout BOOL] "
-            "[--compaction-pressure-only [BOOL]] [--swe-sandbox-image IMAGE]"
+            "[--compaction-pressure-only [BOOL]] [--compaction-min-iterations N] [--swe-sandbox-image IMAGE]"
         )
         sys.exit(1)
         
@@ -1626,6 +1632,14 @@ def main():
     compaction_pressure_only = parse_bool_flag(
         _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=False,
     )
+
+    try:
+        compaction_min_iterations = int(_extract_cli_value(sys.argv, "--compaction-min-iterations", 3))
+        if compaction_min_iterations < 1:
+            raise ValueError
+    except ValueError:
+        print("Error: --compaction-min-iterations must be a positive integer")
+        sys.exit(2)
 
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
@@ -1721,6 +1735,7 @@ def main():
                 compaction_probe_timeout=compaction_probe_timeout,
                 retry_on_timeout=retry_on_timeout,
                 compaction_pressure_only=compaction_pressure_only,
+                compaction_min_iterations=compaction_min_iterations,
             )
             if shared_data_dir is not None:
                 task_kwargs["shared_data_dir"] = shared_data_dir
@@ -1810,6 +1825,8 @@ def main():
             "seed_data_dir": str(seed_data_dir) if seed_data_dir is not None else None,
             "inject_grade_feedback": inject_grade_feedback_flag,
             "exclude_quarantined": exclude_quarantined,
+            "compaction_pressure_only": compaction_pressure_only,
+            "compaction_min_iterations": compaction_min_iterations,
             "system1": {
                 **system1_cfg,
                 "healthz": healthz_info,

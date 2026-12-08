@@ -436,8 +436,14 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 
 func (r *ToolLoopRunner) requestAssistantTurn(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
-	if err != nil || len(resp.Choices) == 0 {
-		return resp, err
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("llm returned no response")
+	}
+	if len(resp.Choices) == 0 {
+		return resp, nil
 	}
 
 	retryHint := assistantTurnRetryHint(resp.Choices[0].Message, req.Tools)
@@ -450,8 +456,14 @@ func (r *ToolLoopRunner) requestAssistantTurn(ctx context.Context, req openai.Ch
 		Role: openai.ChatMessageRoleUser, Content: retryHint,
 	})
 	resp, err = r.llmClient.CreateChatCompletion(ctx, req)
-	if err != nil || len(resp.Choices) == 0 {
-		return resp, err
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("llm returned no response")
+	}
+	if len(resp.Choices) == 0 {
+		return resp, nil
 	}
 	if assistantTurnRetryHint(resp.Choices[0].Message, req.Tools) != "" {
 		return nil, errors.New("llm returned another empty or malformed response after retry")
@@ -466,19 +478,41 @@ func assistantTurnRetryHint(msg openai.ChatCompletionMessage, schemas []openai.T
 		}
 		return "The previous response was empty. Provide a visible answer or use the structured tool-call interface."
 	}
-	for _, call := range msg.ToolCalls {
-		name := call.Function.Name
-		trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(name), "="))
-		if trimmed == name {
-			continue
-		}
-		for _, schema := range schemas {
-			if schema.Function != nil && schema.Function.Name == trimmed {
-				return "The previous response contained a malformed tool name. Use the exact advertised function name in the structured tool-call interface."
-			}
+	if len(msg.ToolCalls) == 0 {
+		return ""
+	}
+
+	advertised := make(map[string]bool, len(schemas))
+	for _, schema := range schemas {
+		if schema.Function != nil {
+			advertised[schema.Function.Name] = true
 		}
 	}
-	return ""
+	instruction := ""
+	for _, call := range msg.ToolCalls {
+		name := call.Function.Name
+		if !advertised[name] {
+			prefix := strings.TrimSpace(name)
+			if index := strings.IndexAny(prefix, "=<> \t\r\n"); index >= 0 {
+				prefix = prefix[:index]
+			}
+			if prefix == name || !advertised[prefix] {
+				return "" // Leave authorization failures to the tool binding.
+			}
+			instruction = "a malformed function name"
+			continue
+		}
+
+		args := strings.TrimSpace(call.Function.Arguments)
+		if args != "" && (args[0] != '{' || !json.Valid([]byte(args))) {
+			instruction = "malformed function arguments"
+		}
+	}
+	if instruction == "" {
+		return ""
+	}
+	return "Tool-call error: the previous response contained " + instruction +
+		". None of its calls ran. If tools are needed, send a fresh structured tool call with the exact advertised function name and a valid JSON object for arguments. Otherwise, provide a visible answer."
 }
 
 func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, store *Store, toolset agentapi.Toolset) error {

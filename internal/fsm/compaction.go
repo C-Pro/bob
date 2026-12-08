@@ -266,10 +266,6 @@ func evaluateCompactionTrigger(
 	}
 	cfg = cfg.normalized()
 
-	if currentIter < cfg.MinIterations {
-		return compactionTriggerNone, 0
-	}
-
 	for _, s := range allSteps {
 		if s.Iteration <= currentIter && !s.Status.IsTerminal() {
 			return compactionTriggerNone, 0
@@ -296,7 +292,7 @@ func evaluateCompactionTrigger(
 		return compactionTriggerForceBackstop, targetIter
 	}
 
-	if isStuckRepeatingFailure(allSteps, currentIter) {
+	if currentIter < cfg.MinIterations || isStuckRepeatingFailure(allSteps, currentIter) {
 		return compactionTriggerNone, 0
 	}
 

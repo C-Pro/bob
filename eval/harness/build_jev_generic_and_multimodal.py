@@ -1711,7 +1711,7 @@ def build_multimodal_datasets(
     return mm_decisions, mm_emb_pairs
 
 
-def mine_train_control_rows(rollout_dir: Path, certificate: dict, counter: TokenCounter) -> list[dict]:
+def mine_train_control_rows(rollout_dir: Path, certificate: dict, counter: TokenCounter, teacher_rows=None) -> list[dict]:
     """Adapt certified train rollout decisions into extension rows with preserved lineage."""
     from eval.harness import build_jev_dataset as source_builder
 
@@ -1726,8 +1726,11 @@ def mine_train_control_rows(rollout_dir: Path, certificate: dict, counter: Token
                       source_sha256=sha256_bytes(raw))
         excluded: list[dict] = []
         compact_rows = source_builder.compaction_rows(record, counter, excluded)
-        loop_rows = source_builder.loop_rows(record, counter)
-        for source_row in compact_rows + loop_rows:
+        if teacher_rows is None:
+            loop_rows = source_builder.loop_rows(record, counter)
+        else:
+            loop_rows = teacher_rows.get((record["task_id"], record["source_sha256"]), ())
+        for source_row in (*compact_rows, *loop_rows):
             label = source_row["label"]
             if source_row["row_type"] == "compaction":
                 subfamily = "interval10_compaction" if source_row.get("interval") == 10 else "recorded_compaction"
@@ -1799,7 +1802,18 @@ def build_extension_dataset(
     mm_dec_rows, mm_emb_rows = build_multimodal_datasets(assets_dir, counter, seed=seed + 3)
 
     all_new_rows = gen_rows + loop_syn_rows + bi_rows + mm_dec_rows + mm_emb_rows
-    train_control_rows = mine_train_control_rows(train_rollout_dir, certificate, counter) if certified and train_rollout_dir is not None else []
+    teacher_rows = None
+    stats_path = output_dir / "stats.json"
+    if certified and train_rollout_dir is not None and stats_path.exists():
+        if json.loads(stats_path.read_text()).get("loop_label_source") == "openrouter":
+            teacher_rows = defaultdict(list)
+            for source_rows in original_loop_rows.values():
+                for source_row in source_rows:
+                    teacher_rows[(source_row["source_task_id"], source_row["rollout_sha256"])].append(source_row)
+    train_control_rows = (
+        mine_train_control_rows(train_rollout_dir, certificate, counter, teacher_rows=teacher_rows)
+        if certified and train_rollout_dir is not None else []
+    )
     all_new_rows.extend(train_control_rows)
     for row in train_control_rows:
         prior = existing_group_splits.get(row["task_group"])
