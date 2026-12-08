@@ -1,6 +1,7 @@
 """Label loop windows with the typed OpenRouter Decisions API."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 import hashlib
 import http.client
@@ -8,6 +9,7 @@ import json
 import os
 import sqlite3
 import ssl
+import threading
 import time
 
 MODEL = "typesafe/jev-1.14"
@@ -34,11 +36,15 @@ QUESTION = {
 }
 
 
+_DECODE_VERDICT = {"refusal": None, "none": "none", "intercept": "intercept"}
+
+
 class LoopTeacher:
     def __init__(self, api_key, cache):
         self.api_key = api_key
         self.cache = cache
         self.tls_context = ssl.create_default_context()
+        self._cache_lock = threading.Lock()
 
     @classmethod
     @contextmanager
@@ -47,26 +53,97 @@ class LoopTeacher:
         if not key:
             raise ValueError("OPENROUTER_API_KEY must be set to label loop rows with OpenRouter")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(cache_path, isolation_level=None)) as cache:
+        with closing(sqlite3.connect(cache_path, isolation_level=None, check_same_thread=False)) as cache:
+            cache.execute("PRAGMA journal_mode=WAL")
+            cache.execute("PRAGMA busy_timeout=10000")
             cache.execute("CREATE TABLE IF NOT EXISTS loop_labels (digest TEXT PRIMARY KEY, verdict TEXT NOT NULL)")
             yield cls(key, cache)
 
-    def __call__(self, state):
+    def _encode_request(self, state):
         body = json.dumps(
             {"model": MODEL, "state": state, "questions": {"loop": QUESTION}},
             sort_keys=True, ensure_ascii=False, separators=(",", ":"),
         ).replace(self.api_key, "[redacted]").encode()
-        digest = hashlib.sha256(body).hexdigest()
-        row = self.cache.execute("SELECT verdict FROM loop_labels WHERE digest = ?", (digest,)).fetchone()
+        return body, hashlib.sha256(body).hexdigest()
+
+    def __call__(self, state):
+        body, digest = self._encode_request(state)
+        with self._cache_lock:
+            row = self.cache.execute("SELECT verdict FROM loop_labels WHERE digest = ?", (digest,)).fetchone()
         if row is not None:
-            return {"refusal": None, "none": "none", "intercept": "intercept"}[row[0]]
+            return _DECODE_VERDICT[row[0]]
         verdict = self.fetch(body)
-        self.cache.execute("INSERT OR REPLACE INTO loop_labels VALUES (?, ?)", (digest, verdict or "refusal"))
+        with self._cache_lock:
+            self.cache.execute("INSERT OR REPLACE INTO loop_labels VALUES (?, ?)", (digest, verdict or "refusal"))
         return verdict
+
+    def label_many(self, states, *, max_workers: int = 8, progress_callback=None):
+        if not states:
+            return []
+        workers = max(1, int(max_workers))
+        encoded = [self._encode_request(state) for state in states]
+        unique_bodies = {}
+        for body, digest in encoded:
+            unique_bodies.setdefault(digest, body)
+
+        verdicts = {}
+        unique_digests = list(unique_bodies.keys())
+        with self._cache_lock:
+            for idx in range(0, len(unique_digests), 500):
+                batch = unique_digests[idx:idx + 500]
+                placeholders = ",".join("?" for _ in batch)
+                # Static SQL with fixed placeholder tokens matching batch length.
+                rows = self.cache.execute(
+                    f"SELECT digest, verdict FROM loop_labels WHERE digest IN ({placeholders})",  # nosemgrep
+                    batch,
+                ).fetchall()
+                for digest, verdict_str in rows:
+                    verdicts[digest] = _DECODE_VERDICT[verdict_str]
+
+        cached_item_hits = sum(1 for _, digest in encoded if digest in verdicts)
+        uncached = [(digest, unique_bodies[digest]) for digest in unique_digests if digest not in verdicts]
+        total_uncached = len(uncached)
+        if not uncached:
+            if progress_callback is not None:
+                progress_callback(0, 0, cached_item_hits)
+            return [verdicts[digest] for _, digest in encoded]
+
+        if workers <= 1 or total_uncached == 1:
+            for done, (digest, body) in enumerate(uncached, 1):
+                verdict = self.fetch(body)
+                with self._cache_lock:
+                    self.cache.execute("INSERT OR REPLACE INTO loop_labels VALUES (?, ?)", (digest, verdict or "refusal"))
+                verdicts[digest] = verdict
+                if progress_callback is not None and (done % 100 == 0 or done == total_uncached):
+                    progress_callback(done, total_uncached, cached_item_hits)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                future_to_digest = {executor.submit(self.fetch, body): digest for digest, body in uncached}
+                done = 0
+                try:
+                    for future in as_completed(future_to_digest):
+                        digest = future_to_digest[future]
+                        verdict = future.result()
+                        with self._cache_lock:
+                            self.cache.execute(
+                                "INSERT OR REPLACE INTO loop_labels VALUES (?, ?)",
+                                (digest, verdict or "refusal"),
+                            )
+                        verdicts[digest] = verdict
+                        done += 1
+                        if progress_callback is not None and (done % 100 == 0 or done == total_uncached):
+                            progress_callback(done, total_uncached, cached_item_hits)
+                except Exception:
+                    for pending in future_to_digest:
+                        pending.cancel()
+                    raise
+
+        return [verdicts[digest] for _, digest in encoded]
 
     def fetch(self, body):
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        for attempt in range(4):
+        for attempt in range(6):
+            delay = min(30, 2 ** attempt)
             try:
                 # The standard TLS context verifies the certificate and hostname.
                 # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
@@ -78,14 +155,17 @@ class LoopTeacher:
                         if 200 <= status < 300:
                             payload = json.loads(response.read(65536))
                             break
-                if status not in {408, 429, 500, 502, 503, 504} or attempt == 3:
+                        retry_after = getattr(response, "getheader", lambda _h: None)("Retry-After")
+                        if retry_after and retry_after.strip().isdigit():
+                            delay = min(30, max(1, int(retry_after.strip())))
+                if status not in {408, 429, 500, 502, 503, 504} or attempt == 5:
                     raise RuntimeError(f"OpenRouter loop labeling failed (HTTP {status})")
             except (OSError, http.client.HTTPException):
-                if attempt == 3:
+                if attempt == 5:
                     raise RuntimeError("OpenRouter loop labeling failed after network retries") from None
             except (UnicodeError, ValueError):
                 raise RuntimeError("OpenRouter returned an invalid decision response") from None
-            time.sleep(2 ** attempt)
+            time.sleep(delay)
         if not isinstance(payload, dict) or payload.get("model") not in SERVED_MODELS:
             raise RuntimeError("OpenRouter returned a decision from an unexpected model")
         answers = payload.get("answers")

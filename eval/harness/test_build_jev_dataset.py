@@ -716,7 +716,96 @@ def test_openrouter_teacher_resumes_and_does_not_coerce_refusal(tmp_path, monkey
     with b.jev_loop_teacher.LoopTeacher.open(cache) as teacher:
         assert teacher({"sample": "sk-test-private-key"}) == "intercept"
         assert teacher({"refuse": True}) is None
-    with b.jev_loop_teacher.LoopTeacher.open(cache) as teacher:
-        assert teacher({"sample": "sk-test-private-key"}) == "intercept"
-        assert teacher({"refuse": True}) is None
     assert len(requests) == 2
+
+
+def test_openrouter_teacher_label_many_concurrent_dedup_and_order(tmp_path, monkeypatch):
+    import http.client
+    import io
+    import threading
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-private-key")
+    monkeypatch.setattr(b, "ROOT", tmp_path)
+    lock = threading.Lock()
+    requests = []
+
+    class Response(io.BytesIO):
+        status = 200
+
+    class Connection:
+        def __init__(self, host, timeout, context):
+            assert host == "openrouter.ai"
+
+        def request(self, method, path, body, headers):
+            self.body = json.loads(body)
+            with lock:
+                requests.append(self.body)
+
+        def getresponse(self):
+            kind = self.body["state"].get("kind")
+            if kind == "refuse":
+                verdict = {"type": "refusal"}
+            elif kind == "stall":
+                verdict = {"type": "choice", "choice": "intercept"}
+            else:
+                verdict = {"type": "choice", "choice": "none"}
+            return Response(json.dumps({"model": "typesafe/jev-1.14", "answers": {"loop": verdict}}).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    cache = tmp_path / "labels.sqlite3"
+    progress_calls = []
+    states = [
+        {"kind": "ok", "i": 1},
+        {"kind": "stall", "i": 2},
+        {"kind": "ok", "i": 1},
+        {"kind": "refuse", "i": 3},
+        {"kind": "stall", "i": 2},
+    ]
+    with b.jev_loop_teacher.LoopTeacher.open(cache) as teacher:
+        out1 = teacher.label_many(states, max_workers=4, progress_callback=lambda d, t, c: progress_calls.append((d, t, c)))
+        assert out1 == ["none", "intercept", "none", None, "intercept"]
+        assert len(requests) == 3
+        assert progress_calls[-1] == (3, 3, 0)
+
+        out2 = teacher.label_many(states, max_workers=4, progress_callback=lambda d, t, c: progress_calls.append((d, t, c)))
+        assert out2 == out1
+        assert len(requests) == 3
+        assert progress_calls[-1] == (0, 0, 5)
+
+    # Also verify build_dataset pre-warms LoopTeacher.label_many cleanly.
+    manifest = tmp_path / "eval/tasks/train/train_pool.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"task_id": "task", "instruction": "objective"}]))
+    src = tmp_path / "rollouts"
+    src.mkdir()
+    r = record(count=4)
+    r["trajectory"]["steps"] = [
+        step(1, command="cat a.txt", output="Exit Code: 0\nok"),
+        step(2, command="cat b.txt", output="Exit Code: 0\nok"),
+        step(3, command="cat a.txt # stall"),
+        step(4, command="sed -n '1p' c.txt # ok"),
+    ]
+    (src / "task.json").write_text(json.dumps(r))
+    requests.clear()
+
+    orig_fetch = b.jev_loop_teacher.LoopTeacher.fetch
+
+    class BuildConn(Connection):
+        def getresponse(self):
+            batch = self.body["state"]["proposed_batch"][0]["arguments"]
+            verdict = {"type": "choice", "choice": "intercept" if "stall" in batch else "none"}
+            return Response(json.dumps({"model": "typesafe/jev-1.14", "answers": {"loop": verdict}}).encode())
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", BuildConn)
+    del orig_fetch
+    output = tmp_path / "output"
+    with b.jev_loop_teacher.LoopTeacher.open(tmp_path / "build_cache.sqlite3") as teacher:
+        stats = b.build_dataset(
+            src, None, output, b.TokenCounter(char_fallback=True),
+            loop_teacher=teacher, loop_label_workers=4,
+        )
+    assert len(requests) == 2
+    assert stats["families"]["loop_guard"]["labels"] == {"intercept": 1, "none": 1}

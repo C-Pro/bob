@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 import random
 import re
+import sys
 import unicodedata
 
 try:
@@ -715,8 +716,8 @@ def loop_teacher_state(record, history, candidates):
             "proposed_batch": [call_data(call) for call in candidates]}
 
 
-def loop_rows(record, counter, teacher=None, excluded=None):
-    steps, events = ordered_steps(record), compaction_events(record)
+def _iter_loop_batches(record):
+    steps = ordered_steps(record)
     batches = []
     seen = set()
     for event in record["trajectory"].get("events", []):
@@ -737,8 +738,26 @@ def loop_rows(record, counter, teacher=None, excluded=None):
     for iteration in sorted({s["iteration"] for s in steps} - known_iterations):
         candidates = [{"tool_name": s["tool_name"], "args_json": s.get("args_json", "")} for s in steps if s["iteration"] == iteration]
         batches.append((iteration, f"candidate_i{iteration}", candidates, "step_args_fallback"))
+    return steps, sorted(batches, key=lambda b: (b[0], b[1]))
+
+
+def _loop_teacher_eligibility(record, window, candidates):
+    if record["benchmark"] not in REMOTE_LOOP_BENCHMARKS or record["task_id"].startswith("ic_ctf_"):
+        return "remote_loop_benchmark_excluded", []
+    if any(not FUNCTION_NAME.fullmatch(c["tool_name"]) for c in candidates):
+        return "malformed_loop_candidate", []
+    completed = [s for s in window if str(s.get("status", "")).upper()
+                 in {"COMPLETED", "FAILED", "TIMED_OUT", "SKIPPED"}]
+    if len(completed) < 2:
+        return "insufficient_loop_history", []
+    return None, completed
+
+
+def loop_rows(record, counter, teacher=None, excluded=None):
+    events = compaction_events(record)
+    steps, batches = _iter_loop_batches(record)
     rows = []
-    for iteration, event_id, candidates, origin in sorted(batches, key=lambda b: (b[0], b[1])):
+    for iteration, event_id, candidates, origin in batches:
         history = [s for s in steps if s["iteration"] < iteration]
         raw_action, suspect = detect_loop(history, candidates)
         features = loop_features(history, candidates)
@@ -767,16 +786,7 @@ def loop_rows(record, counter, teacher=None, excluded=None):
                    productive_progress=progress,
                    constructive_nonzero=action == "none" and any(observation(s)[1] not in (None, 0) for s in history[-2:]))
         if teacher is not None:
-            reason = None
-            if record["benchmark"] not in REMOTE_LOOP_BENCHMARKS or record["task_id"].startswith("ic_ctf_"):
-                reason = "remote_loop_benchmark_excluded"
-            elif any(not FUNCTION_NAME.fullmatch(c["tool_name"]) for c in candidates):
-                reason = "malformed_loop_candidate"
-            else:
-                completed = [s for s in window if str(s.get("status", "")).upper()
-                             in {"COMPLETED", "FAILED", "TIMED_OUT", "SKIPPED"}]
-                if len(completed) < 2:
-                    reason = "insufficient_loop_history"
+            reason, completed = _loop_teacher_eligibility(record, window, candidates)
             if reason is None:
                 verdict = teacher(loop_teacher_state(record, completed, candidates))
                 if verdict is None:
@@ -853,7 +863,8 @@ def implicit_signal(record):
 
 
 def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_iterations=1,
-                  quarantine_heldout: bool = False, *, train_manifest_path=None, certificate_path=None, loop_teacher=None):
+                  quarantine_heldout: bool = False, *, train_manifest_path=None, certificate_path=None,
+                  loop_teacher=None, loop_label_workers: int = 8):
     certified = train_manifest_path is not None or certificate_path is not None or heldout_path is None
     certificate = (train_provenance.load_certificate(
         certificate_path=certificate_path,
@@ -914,6 +925,29 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
         group_tasks(records, heldout)
         assignment = split_tasks(records, seed, heldout=heldout)
         splits = SPLITS
+    if loop_teacher is not None and hasattr(loop_teacher, "label_many"):
+        pending_states = []
+        for record in records:
+            steps, batches = _iter_loop_batches(record)
+            for iteration, _event_id, candidates, _origin in batches:
+                history = [s for s in steps if s["iteration"] < iteration]
+                reason, completed = _loop_teacher_eligibility(record, history[-12:], candidates)
+                if reason is None:
+                    pending_states.append(loop_teacher_state(record, completed, candidates))
+        if pending_states:
+            def _log_progress(done, total, cached_hits):
+                if done == total or done % 500 == 0:
+                    print(
+                        f"[openrouter loop teacher] {done}/{total} uncached labeled (cached hits: {cached_hits})",
+                        file=sys.stderr,
+                    )
+
+            loop_teacher.label_many(
+                pending_states,
+                max_workers=max(1, int(loop_label_workers)),
+                progress_callback=_log_progress,
+            )
+
     rows = {family: [] for family in FAMILIES}
     prefixes = []
     for record in records:
@@ -1011,6 +1045,8 @@ def main():
     parser.add_argument("--loop-label-source", choices=("heuristic", "openrouter"), default="heuristic",
                         help="Use Jev 1.14 Decisions on OpenRouter for certified loop labeling")
     parser.add_argument("--loop-label-cache", type=Path, help="SQLite cache for resuming OpenRouter labeling")
+    parser.add_argument("--loop-label-workers", type=int, default=8,
+                        help="Concurrent requests for OpenRouter loop labeling")
     parser.add_argument("--quarantine-heldout", action="store_true",
                         help="Exclude entire task groups colliding with held-out identities; audit in excluded.jsonl")
     args = parser.parse_args()
@@ -1018,6 +1054,8 @@ def main():
         parser.error("--heldout cannot be combined with certified train inputs")
     if args.tail_iterations < 0:
         parser.error("--tail-iterations must be nonnegative")
+    if args.loop_label_workers < 1:
+        parser.error("--loop-label-workers must be positive")
     if args.loop_label_source == "openrouter" and args.heldout:
         parser.error("OpenRouter loop labeling requires certified train inputs")
     counter = TokenCounter(args.char_fallback, args.tokenizer_cache)
@@ -1027,7 +1065,7 @@ def main():
         cache = args.loop_label_cache or args.output_dir / "loop_labels.sqlite3"
         with jev_loop_teacher.LoopTeacher.open(cache) as teacher:
             stats = build_dataset(args.rollout_dir, None, args.output_dir, counter, args.seed, args.tail_iterations,
-                                  loop_teacher=teacher, **kwargs)
+                                  loop_teacher=teacher, loop_label_workers=args.loop_label_workers, **kwargs)
     else:
         stats = build_dataset(args.rollout_dir, args.heldout, args.output_dir, counter, args.seed, args.tail_iterations,
                               **kwargs)
