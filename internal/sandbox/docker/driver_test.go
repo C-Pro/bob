@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1862,4 +1863,160 @@ func TestDockerDriver_ExternalWorkspaceMount(t *testing.T) {
 	assert.Equal(t, sandbox.DefaultWorkspaceMountPath, mountMap["Target"])
 	assert.Equal(t, "bind", mountMap["Type"])
 	assert.Equal(t, true, mountMap["ReadOnly"])
+}
+
+func runDaemonUserTest(t *testing.T, securityOptionsJSON string) map[string]interface{} {
+	t.Helper()
+	tempDir := t.TempDir()
+	sockPath := filepath.Join(tempDir, "docker.sock")
+
+	listener, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+
+	var capturedCreate map[string]interface{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"SecurityOptions":%s}`, securityOptionsJSON)
+	})
+	mux.HandleFunc("/containers/create", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedCreate)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"user-check-cid"}`))
+	})
+	mux.HandleFunc("/containers/user-check-cid/start", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/containers/user-check-cid/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"State":{"Running":true,"ExitCode":0}}`))
+	})
+	mux.HandleFunc("/containers/user-check-cid", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	driver := NewDriver(Config{
+		SocketPath:    sockPath,
+		AllowedImages: []string{"alpine:latest"},
+	})
+
+	ws := filepath.Join(tempDir, "ws")
+	require.NoError(t, os.MkdirAll(ws, 0o755))
+
+	sbx := &sandbox.UserSandbox{
+		UserID:            "user-check",
+		DockerImage:       "alpine:latest",
+		Network:           sandbox.NetworkPolicy{Mode: sandbox.NetworkNone},
+		WorkspaceDir:      ws,
+		WorkspaceExternal: true,
+		Mounts: []sandbox.UserMount{{
+			RelativePath: ".",
+			SandboxPath:  sandbox.DefaultWorkspaceMountPath,
+		}},
+	}
+	err = driver.Create(context.Background(), sbx, ws)
+	require.NoError(t, err)
+	defer func() { _ = driver.Destroy(context.Background(), sbx) }()
+	return capturedCreate
+}
+
+func TestDockerDriver_RootlessDaemonUsesMappedHostUser(t *testing.T) {
+	payload := runDaemonUserTest(t, `["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]`)
+	require.NotNil(t, payload)
+	assert.Equal(t, "0:0", payload["User"])
+
+	hostCfg, ok := payload["HostConfig"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, []interface{}{"ALL"}, hostCfg["CapDrop"])
+	assert.Equal(t, []interface{}{"no-new-privileges"}, hostCfg["SecurityOpt"])
+}
+
+func TestDockerDriver_RootfulDaemonUsesHostUID(t *testing.T) {
+	payload := runDaemonUserTest(t, `["name=seccomp,profile=builtin"]`)
+	require.NotNil(t, payload)
+	assert.Equal(t, fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), payload["User"])
+}
+
+func TestDockerDriver_RealDocker_RootlessWritableWorkspace(t *testing.T) {
+	ctx := context.Background()
+	sockPath := strings.TrimSpace(os.Getenv("SANDBOX_DOCKER_SOCKET"))
+	if sockPath == "" {
+		if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+			sockPath = strings.TrimPrefix(dh, "unix://")
+		} else {
+			sockPath = "/var/run/docker.sock"
+		}
+	}
+
+	driver := NewDriver(Config{
+		SocketPath:    sockPath,
+		AllowedImages: []string{"bob-swe-django:local"},
+		CPULimit:      1.0,
+		MemoryLimitMB: 512,
+		DataDir:       t.TempDir(),
+	})
+
+	if !driver.Available(ctx) {
+		t.Skipf("Docker daemon is not available at %s, skipping test", sockPath)
+	}
+
+	imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/images/bob-swe-django:local/json", nil)
+	require.NoError(t, err)
+	imgResp, err := driver.client.Do(imgReq)
+	if err != nil {
+		t.Skipf("Failed to inspect image bob-swe-django:local: %v", err)
+	}
+	_ = imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusOK {
+		t.Skipf("Image bob-swe-django:local not present (status %d), skipping test", imgResp.StatusCode)
+	}
+
+	workspace := filepath.Join(t.TempDir(), "swe_ws")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+
+	sbx := &sandbox.UserSandbox{
+		UserID:            "real_rootless_swe_probe",
+		DockerImage:       "bob-swe-django:local",
+		Network:           sandbox.NetworkPolicy{Mode: sandbox.NetworkNone},
+		WorkspaceDir:      workspace,
+		WorkspaceExternal: true,
+		Mounts: []sandbox.UserMount{{
+			RelativePath: ".",
+			SandboxPath:  sandbox.DefaultWorkspaceMountPath,
+			ReadOnly:     false,
+		}},
+		Status: sandbox.StatusRunning,
+	}
+
+	err = driver.Create(ctx, sbx, workspace)
+	require.NoError(t, err)
+	defer func() { _ = driver.Destroy(context.Background(), sbx) }()
+
+	cmd := []string{
+		"sh", "-c",
+		"printf 'ok-rootless\\n' > /workspace/probe.txt && python -c 'import asgiref, sqlparse, pytz; print(\"deps-ok\")'",
+	}
+	res, err := driver.Exec(ctx, sbx, cmd, 30*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.ExitCode, "stdout=%s stderr=%s", res.Stdout, res.Stderr)
+	assert.Contains(t, res.Stdout, "deps-ok")
+
+	probePath := filepath.Join(workspace, "probe.txt")
+	data, err := os.ReadFile(probePath)
+	require.NoError(t, err)
+	assert.Equal(t, "ok-rootless\n", string(data))
+
+	info, err := os.Stat(probePath)
+	require.NoError(t, err)
+	st, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	assert.Equal(t, uint32(os.Getuid()), st.Uid) //nolint:gosec // os.Getuid returns non-negative UID on Unix
 }
