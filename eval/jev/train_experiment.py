@@ -304,28 +304,41 @@ def balanced_loop_indices(rows, rng, total_steps):
         cyc = _GroupCycle(_group_buckets(rows, by_class[active[0]], group_key="split_group"), rng)
         return [cyc.next() for _ in range(total_steps)]
 
-    # Split "none" evenly between synthetic hard negatives and original v1 rows when both exist.
     none_v1 = [i for i in by_class["none"] if rows[i].get("schema_version") != "jev-extension-v2"]
     none_v2 = [i for i in by_class["none"] if rows[i].get("schema_version") == "jev-extension-v2"]
+    int_v1 = [i for i in by_class["intercept"] if rows[i].get("schema_version") != "jev-extension-v2"]
+    int_v2 = [i for i in by_class["intercept"] if rows[i].get("schema_version") == "jev-extension-v2"]
     c_none_v1 = _GroupCycle(_group_buckets(rows, none_v1, group_key="split_group"), rng) if none_v1 else None
     c_none_v2 = _GroupCycle(_group_buckets(rows, none_v2, group_key="split_group"), rng) if none_v2 else None
-    c_int = _GroupCycle(_group_buckets(rows, by_class["intercept"], group_key="split_group"), rng) if by_class["intercept"] else None
+    c_int_v1 = _GroupCycle(_group_buckets(rows, int_v1, group_key="split_group"), rng) if int_v1 else None
+    c_int_v2 = _GroupCycle(_group_buckets(rows, int_v2, group_key="split_group"), rng) if int_v2 else None
     c_fs = _GroupCycle(_group_buckets(rows, by_class["force_synthesis"], group_key="split_group"), rng) if by_class["force_synthesis"] else None
 
+    both_int = c_int_v1 is not None and c_int_v2 is not None
     result = []
     none_toggle = 0
+    int_toggle = 0
     for i in range(total_steps):
         cls = active[i % len(active)]
         if cls == "none":
             if c_none_v1 is not None and c_none_v2 is not None:
-                result.append(c_none_v2.next() if none_toggle % 3 != 0 else c_none_v1.next())
+                if both_int:
+                    result.append(c_none_v1.next() if none_toggle % 2 == 0 else c_none_v2.next())
+                else:
+                    result.append(c_none_v2.next() if none_toggle % 3 != 0 else c_none_v1.next())
                 none_toggle += 1
             elif c_none_v2 is not None:
                 result.append(c_none_v2.next())
             else:
                 result.append(c_none_v1.next())
         elif cls == "intercept":
-            result.append(c_int.next())
+            if c_int_v1 is not None and c_int_v2 is not None:
+                result.append(c_int_v1.next() if int_toggle % 2 == 0 else c_int_v2.next())
+                int_toggle += 1
+            elif c_int_v1 is not None:
+                result.append(c_int_v1.next())
+            else:
+                result.append(c_int_v2.next())
         else:
             result.append(c_fs.next())
     return result

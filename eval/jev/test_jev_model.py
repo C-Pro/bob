@@ -977,3 +977,68 @@ def test_numbered_snapshots_and_resume_equivalence(tmp_path, monkeypatch):
     assert pytest.approx(resumed_log[-1]["loss"], rel=1e-5, abs=1e-6) == full_log[-1]["loss"]
 
 
+def test_balanced_loop_indices_matches_v1_v2_ratio_for_teacher_labels():
+    import random
+    import train_experiment
+
+    rows = [
+        {"label": "none", "schema_version": "jev-dataset-v1", "task_group": f"nv1_{i}", "split_group": f"nv1_{i}"}
+        for i in range(6)
+    ] + [
+        {"label": "none", "schema_version": "jev-extension-v2", "task_group": f"nv2_{i}", "split_group": f"nv2_{i}"}
+        for i in range(6)
+    ] + [
+        {"label": "intercept", "schema_version": "jev-extension-v2", "task_group": f"iv2_{i}", "split_group": f"iv2_{i}"}
+        for i in range(6)
+    ] + [
+        {"label": "force_synthesis", "schema_version": "jev-extension-v2", "task_group": f"fsv2_{i}", "split_group": f"fsv2_{i}"}
+        for i in range(6)
+    ]
+
+    # Legacy all-none v1 retains 2:1 synthetic preference inside none.
+    legacy = train_experiment.balanced_loop_indices(rows, random.Random(7), 36)
+    legacy_none_v2 = sum(1 for i in legacy if rows[i]["label"] == "none" and rows[i]["schema_version"] == "jev-extension-v2")
+    assert legacy_none_v2 == 8  # 12 none picks -> 8 synthetic, 4 v1
+
+    # With v1 teacher positives present, both none and intercept balance v1/v2 50/50.
+    teacher_rows = rows + [
+        {"label": "intercept", "schema_version": "jev-dataset-v1", "task_group": f"iv1_{i}", "split_group": f"iv1_{i}"}
+        for i in range(6)
+    ]
+    picked = train_experiment.balanced_loop_indices(teacher_rows, random.Random(7), 36)
+    none_v1_cnt = sum(1 for i in picked if teacher_rows[i]["label"] == "none" and teacher_rows[i]["schema_version"] != "jev-extension-v2")
+    none_v2_cnt = sum(1 for i in picked if teacher_rows[i]["label"] == "none" and teacher_rows[i]["schema_version"] == "jev-extension-v2")
+    int_v1_cnt = sum(1 for i in picked if teacher_rows[i]["label"] == "intercept" and teacher_rows[i]["schema_version"] != "jev-extension-v2")
+    int_v2_cnt = sum(1 for i in picked if teacher_rows[i]["label"] == "intercept" and teacher_rows[i]["schema_version"] == "jev-extension-v2")
+    assert none_v1_cnt == none_v2_cnt == 6
+    assert int_v1_cnt == int_v2_cnt == 6
+
+
+def test_evaluate_loop_guard_reports_real_teacher_metrics():
+    import numpy as np
+    import eval_experiment
+
+    model = synthetic_model(seed=11)
+    v1_rows = [
+        {"label": "none", "schema_version": "jev-dataset-v1", "task_group": f"tg_n_{i}", "state_text": f"normal step {i}", "token_count": 20}
+        for i in range(4)
+    ] + [
+        {"label": "intercept", "schema_version": "jev-dataset-v1", "task_group": f"tg_s_{i}", "state_text": f"stalled step {i}", "token_count": 20}
+        for i in range(4)
+    ]
+    res = eval_experiment.evaluate_loop_guard(model, v1_rows, max_seq_len=512, loop_limit=16, include_v2=False)
+    assert res["negative_count"] == 4
+    assert res["positive_count"] == 4
+    assert "limitation" not in res
+    rtb = res["real_teacher_binary"]
+    assert 0.0 <= rtb["roc_auc"] <= 1.0
+    assert 0.0 <= rtb["raw_argmax_fpr"] <= 1.0
+    assert 0.0 <= rtb["raw_argmax_recall"] <= 1.0
+    assert set(rtb["operating_points"].keys()) == {"fpr_le_05", "fpr_le_10"}
+    for key in ("fpr_le_05", "fpr_le_10"):
+        op = rtb["operating_points"][key]
+        assert 0.0 <= op["fpr"] <= (0.05 if key == "fpr_le_05" else 0.10) + 1e-9
+        assert isinstance(op["threshold"], float) and not np.isnan(op["recall"])
+
+
+
