@@ -1,26 +1,26 @@
 {
   "schema_version": "bob-s1-calibration-v1",
   "checkpoint_id": "bob-s1-0.8b",
-  "source_report": "eval/results/jev_dataset_hardened/dev_hardened_v2/experiment_report.json",
-  "source_experiment_key": "exp_b_v2_hardened_emb_onlymm",
+  "source_report": "eval/results/jev_dataset_jev114/acceptance_jev114_candidate_4k/experiment_report.json",
+  "source_experiment_key": "exp_b_v2_jev114_emb_onlymm",
   "calibration_split": "train_calibration",
   "provenance": {
     "base_model": "Qwen/Qwen3.5-0.8B-Base",
     "base_model_revision": "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68",
     "adapter_donor": "jaredpalmer/kev-0.8b",
     "adapter_donor_revision": "bf75a6a8848ea6960ff2ed108d9ed44c2941174f",
-    "checkpoint_model_pt_sha256": "9cd8215ff07085f84bba0e5f35538612c801ed2c81417a9b6e009ab1296fcae6"
+    "checkpoint_model_pt_sha256": "9f0fb08f41fbd54c836f80d7baf9e861143a176387e22907a25c1eda5e957626"
   },
   "binding_requirements": {
     "checkpoint_id": "bob-s1-0.8b",
-    "checkpoint_model_pt_sha256": "9cd8215ff07085f84bba0e5f35538612c801ed2c81417a9b6e009ab1296fcae6",
+    "checkpoint_model_pt_sha256": "9f0fb08f41fbd54c836f80d7baf9e861143a176387e22907a25c1eda5e957626",
     "scoring_mode": "joint",
     "prefix_mode": "per_question",
     "effective_max_seq_len": 4096
   },
   "profiles": {
     "compaction": {
-      "profile_id": "bob-s1-0.8b/compaction/cal_v2_4k",
+      "profile_id": "bob-s1-0.8b/compaction/cal_v3_jev114_4k",
       "method": "binary_affine_sigmoid",
       "positive_option_id": "compact",
       "negative_option_id": "skip",
@@ -35,22 +35,22 @@
           "description": "Summarize a coherent verified checkpoint into task state."
         }
       ],
-      "temperature": 0.4213156827458128,
-      "bias": 0.26249999999999984,
-      "balanced_threshold": 0.6116822133774023,
+      "temperature": 0.39091458604352425,
+      "bias": 0.7500000000000007,
+      "balanced_threshold": 0.6084998129538588,
       "balanced_threshold_target": "positive_class_probability",
       "selective_policy": true,
       "risk_policy": {
-        "threshold": 0.7413466009463437,
+        "threshold": 0.6750152742224178,
         "threshold_target": "max_class_probability",
-        "cal_coverage": 0.7808219178082192,
-        "cal_error": 0.04678362573099415,
+        "cal_coverage": 0.9041095890410958,
+        "cal_error": 0.045454545454545414,
         "target_error": 0.05,
         "guarantee": "empirical_calibration_only_not_a_population_risk_bound"
       }
     },
     "outcome_prefix": {
-      "profile_id": "bob-s1-0.8b/outcome_prefix/cal_v2_4k",
+      "profile_id": "bob-s1-0.8b/outcome_prefix/cal_v3_jev114_4k",
       "method": "binary_affine_sigmoid",
       "positive_option_id": "passed",
       "negative_option_id": "failed",
@@ -65,15 +65,15 @@
           "description": "The task will pass its clean terminal evaluation."
         }
       ],
-      "temperature": 1.3492828476735632,
-      "bias": -1.2249999999999996,
-      "balanced_threshold": 0.15392343015059673,
+      "temperature": 1.0777691541520114,
+      "bias": -1.2624999999999997,
+      "balanced_threshold": 0.17783837810990466,
       "balanced_threshold_target": "positive_class_probability",
       "risk_policy": {
-        "threshold": 0.8543037668249224,
+        "threshold": 0.8465589192619039,
         "threshold_target": "max_class_probability",
-        "cal_coverage": 0.7313432835820896,
-        "cal_error": 0.04081632653061229,
+        "cal_coverage": 0.746268656716418,
+        "cal_error": 0.040000000000000036,
         "target_error": 0.05,
         "guarantee": "empirical_calibration_only_not_a_population_risk_bound"
       }
