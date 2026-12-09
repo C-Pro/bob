@@ -906,6 +906,27 @@ def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = N
     return model, base_url, api_key
 
 
+def resolve_docker_socket() -> str | None:
+    """Resolve explicit or rootless Docker Unix socket path when not using default /var/run/docker.sock."""
+    explicit = os.environ.get("SANDBOX_DOCKER_SOCKET", "").strip()
+    if explicit:
+        return explicit
+    docker_host = os.environ.get("DOCKER_HOST", "").strip()
+    if docker_host.startswith("unix://"):
+        return docker_host[len("unix://"):]
+    if Path("/var/run/docker.sock").exists():
+        return None
+    candidates = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidates.append(Path(xdg) / "docker.sock")
+    candidates.append(Path(f"/run/user/{os.getuid()}/docker.sock"))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
 def parse_bool_flag(value, default: bool = True) -> bool:
     if value is None:
         return default
@@ -1015,10 +1036,11 @@ def build_config_yaml(
     sandbox_max_lifetime: str = "2h",
     compaction_probe_timeout: str = "5m",
     retry_on_timeout: bool = True,
-    compaction_pressure_only: bool = False,
+    compaction_pressure_only: bool = True,
     embedding_model: str = None,
     swe_sandbox_image: str = None,
-    compaction_min_iterations: int = 3,
+    compaction_min_iterations: int = 10,
+    docker_socket: str = None,
 ) -> str:
     if compaction_min_iterations < 1:
         raise ValueError("compaction_min_iterations must be positive")
@@ -1028,7 +1050,11 @@ def build_config_yaml(
     sandbox_runtime = '  default_driver: "bwrap"\n'
     if swe_sandbox_image:
         image = _yaml_quote(swe_sandbox_image)
-        sandbox_runtime = f'  default_driver: "docker"\n  docker_image: {image}\n  allowed_images: [{image}]\n'
+        socket_line = f"  docker_socket: {_yaml_quote(docker_socket)}\n" if docker_socket else ""
+        sandbox_runtime = (
+            f'  default_driver: "docker"\n{socket_line}  docker_image: {image}\n'
+            f'  allowed_images: [{image}]\n'
+        )
     cfg = f"""llm:
   api_key: {_yaml_quote(resolved_api_key)}
   base_url: {_yaml_quote(resolved_base_url)}
@@ -1278,10 +1304,10 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     system1_cfg: dict = None, first_byte_timeout: str = "5m",
                     request_timeout: str = "10m", sandbox_max_lifetime: str = "2h",
                     compaction_probe_timeout: str = "5m", retry_on_timeout: bool = True,
-                    compaction_pressure_only: bool = False, shared_data_dir: Path = None,
+                    compaction_pressure_only: bool = True, shared_data_dir: Path = None,
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
                     embedding_model: str = None, swe_sandbox_image: str = None,
-                    compaction_min_iterations: int = 3) -> dict:
+                    compaction_min_iterations: int = 10) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1333,6 +1359,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         compaction_min_iterations=compaction_min_iterations,
         embedding_model=embedding_model,
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
+        docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1630,11 +1657,11 @@ def main():
     compaction_probe_timeout = _extract_cli_value(sys.argv, "--compaction-probe-timeout", "5m")
     retry_on_timeout = parse_bool_flag(_extract_cli_bool(sys.argv, "--retry-on-timeout"), default=True)
     compaction_pressure_only = parse_bool_flag(
-        _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=False,
+        _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=True,
     )
 
     try:
-        compaction_min_iterations = int(_extract_cli_value(sys.argv, "--compaction-min-iterations", 3))
+        compaction_min_iterations = int(_extract_cli_value(sys.argv, "--compaction-min-iterations", 10))
         if compaction_min_iterations < 1:
             raise ValueError
     except ValueError:

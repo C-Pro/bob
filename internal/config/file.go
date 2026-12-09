@@ -666,8 +666,9 @@ llm:
   # embedding_precision: "bf16"
 
 # fsm:
+#   compaction_min_iterations: 10
 #   compaction_probe_timeout: "5m"
-#   compaction_pressure_only: false # Require the soft context threshold for rubric probes
+#   compaction_pressure_only: true # Require the soft context threshold for rubric probes
 
 # system1:
 #   base_url: "http://127.0.0.1:8090/v1" # External bob-s1 OpenAI-compatible System-1 server

@@ -151,13 +151,13 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 15*time.Minute, cfg.TrajectoryFlushDelay)
 	assert.False(t, cfg.TrajectoryAllowPrivate)
 	assert.True(t, cfg.FSMCompactionEnabled)
-	assert.Equal(t, 3, cfg.FSMCompactionMinIterations)
+	assert.Equal(t, 10, cfg.FSMCompactionMinIterations)
 	assert.Equal(t, 10, cfg.FSMCompactionIntervalIterations)
 	assert.Equal(t, 1, cfg.FSMCompactionTailIterations)
 	assert.Equal(t, 65536, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 262144, cfg.FSMCompactionHardThresholdBytes)
 	assert.Equal(t, 5*time.Minute, cfg.FSMCompactionProbeTimeout)
-	assert.False(t, cfg.FSMCompactionPressureOnly)
+	assert.True(t, cfg.FSMCompactionPressureOnly)
 	assert.False(t, cfg.SystemOneEnabled())
 	assert.Equal(t, "", cfg.SystemOneBaseURL)
 	assert.Equal(t, "", cfg.SystemOneAPIKey)
@@ -940,7 +940,7 @@ func TestFSMCompactionConfig(t *testing.T) {
 		t.Setenv("FSM_COMPACTION_SOFT_THRESHOLD_BYTES", "32768")
 		t.Setenv("FSM_COMPACTION_HARD_THRESHOLD_BYTES", "131072")
 		t.Setenv("FSM_COMPACTION_PROBE_TIMEOUT", "12m30s")
-		t.Setenv("FSM_COMPACTION_PRESSURE_ONLY", "true")
+		t.Setenv("FSM_COMPACTION_PRESSURE_ONLY", "false")
 
 		cfg, err := LoadFromEnv()
 		require.NoError(t, err)
@@ -951,7 +951,7 @@ func TestFSMCompactionConfig(t *testing.T) {
 		assert.Equal(t, 32768, cfg.FSMCompactionSoftThresholdBytes)
 		assert.Equal(t, 131072, cfg.FSMCompactionHardThresholdBytes)
 		assert.Equal(t, 12*time.Minute+30*time.Second, cfg.FSMCompactionProbeTimeout)
-		assert.True(t, cfg.FSMCompactionPressureOnly)
+		assert.False(t, cfg.FSMCompactionPressureOnly)
 		require.NoError(t, cfg.Validate(false))
 	})
 
@@ -986,7 +986,7 @@ func TestFSMCompactionConfig(t *testing.T) {
 		cfg.FSMCompactionSoftThresholdBytes = 0
 		cfg.FSMCompactionHardThresholdBytes = 0
 		require.NoError(t, cfg.Validate(false))
-		assert.Equal(t, 3, cfg.FSMCompactionMinIterations)
+		assert.Equal(t, 10, cfg.FSMCompactionMinIterations)
 		assert.Equal(t, 10, cfg.FSMCompactionIntervalIterations)
 		assert.Equal(t, 1, cfg.FSMCompactionTailIterations)
 		assert.Equal(t, 65536, cfg.FSMCompactionSoftThresholdBytes)

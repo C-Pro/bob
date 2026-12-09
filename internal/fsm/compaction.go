@@ -54,19 +54,20 @@ type CompactionConfig struct {
 func DefaultCompactionConfig() CompactionConfig {
 	return CompactionConfig{
 		Enabled:            true,
-		MinIterations:      3,
+		MinIterations:      10,
 		IntervalIterations: 3,
 		TailIterations:     1,
 		SoftThresholdBytes: 65536,
 		HardThresholdBytes: 262144,
 		ProbeTimeout:       config.DefaultCompactionProbeTimeout,
+		PressureOnly:       true,
 	}
 }
 
 func (c CompactionConfig) normalized() CompactionConfig {
 	out := c
 	if out.MinIterations <= 0 {
-		out.MinIterations = 3
+		out.MinIterations = 10
 	}
 	if out.IntervalIterations <= 0 {
 		out.IntervalIterations = 3

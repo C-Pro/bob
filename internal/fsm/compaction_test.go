@@ -298,7 +298,10 @@ func TestToolLoop_RubricProbeSkipRecordsEventWithoutCompacting(t *testing.T) {
 		},
 	}, NewStepExecutor(invoker), "test-model")
 
-	runner.SetCompactionConfig(DefaultCompactionConfig())
+	probeCfg := DefaultCompactionConfig()
+	probeCfg.MinIterations = 3
+	probeCfg.PressureOnly = false
+	runner.SetCompactionConfig(probeCfg)
 	runner.SetCompactionDecider(CompactionDeciderFunc(func(ctx context.Context, input CompactionProbeInput) (*CompactionProbeResult, error) {
 		atomic.AddInt32(&probeCalls, 1)
 		return &CompactionProbeResult{
@@ -832,6 +835,8 @@ func TestCompaction_ProbeBoundsAndOversizedStateRejection(t *testing.T) {
 
 	runner := NewToolLoopRunner(llm, nil, "test-model")
 	fastProbeCfg := DefaultCompactionConfig()
+	fastProbeCfg.MinIterations = 3
+	fastProbeCfg.PressureOnly = false
 	fastProbeCfg.IntervalIterations = 1
 	runner.SetCompactionConfig(fastProbeCfg)
 
@@ -1068,6 +1073,8 @@ func TestCompaction_ProbeErrorEventAndReplayIdempotency(t *testing.T) {
 	var deciderCalls int32
 	runner := NewToolLoopRunner(nil, nil, "test-model")
 	fastProbeCfg := DefaultCompactionConfig()
+	fastProbeCfg.MinIterations = 3
+	fastProbeCfg.PressureOnly = false
 	fastProbeCfg.IntervalIterations = 1
 	runner.SetCompactionConfig(fastProbeCfg)
 	runner.SetCompactionDecider(CompactionDeciderFunc(func(ctx context.Context, input CompactionProbeInput) (*CompactionProbeResult, error) {
@@ -1200,6 +1207,10 @@ func TestToolLoop_HardBackstopBeforeFinalSynthesis(t *testing.T) {
 
 func TestEvaluateCompactionTrigger_NonTerminalAndPairwiseStuckGuard(t *testing.T) {
 	cfg := DefaultCompactionConfig()
+	assert.Equal(t, 10, cfg.MinIterations)
+	assert.True(t, cfg.PressureOnly)
+	cfg.MinIterations = 3
+	cfg.PressureOnly = false
 
 	// Non-terminal PENDING or RUNNING step suppresses compaction even when HardThresholdBytes is exceeded
 	stepsWithPending := []FSMStep{

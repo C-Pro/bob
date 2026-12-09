@@ -277,6 +277,8 @@ func TestCompactionProbeTimeoutReachesLLM(t *testing.T) {
 			}}
 			runner := NewToolLoopRunner(client, nil, "model")
 			cfg := DefaultCompactionConfig()
+			cfg.MinIterations = 3
+			cfg.PressureOnly = false
 			cfg.ProbeTimeout = tc.configured
 			runner.SetCompactionConfig(cfg)
 			if tc.gateChoice != "" {

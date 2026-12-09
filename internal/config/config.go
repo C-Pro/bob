@@ -343,12 +343,13 @@ func Defaults() *Config {
 		TrajectoryFlushDelay:              15 * time.Minute,
 		TrajectoryAllowPrivate:            false,
 		FSMCompactionEnabled:              true,
-		FSMCompactionMinIterations:        3,
+		FSMCompactionMinIterations:        10,
 		FSMCompactionIntervalIterations:   10,
 		FSMCompactionTailIterations:       1,
 		FSMCompactionSoftThresholdBytes:   65536,
 		FSMCompactionHardThresholdBytes:   262144,
 		FSMCompactionProbeTimeout:         DefaultCompactionProbeTimeout,
+		FSMCompactionPressureOnly:         true,
 		SystemOneBaseURL:                  "",
 		SystemOneAPIKey:                   "",
 		SystemOneModel:                    DefaultSystemOneModel,
@@ -936,7 +937,7 @@ func (c *Config) Validate(requireAPIKey bool) error {
 		c.KnowledgeReconcileInterval = 1 * time.Minute
 	}
 	if c.FSMCompactionMinIterations <= 0 {
-		c.FSMCompactionMinIterations = 3
+		c.FSMCompactionMinIterations = 10
 	}
 	if c.FSMCompactionIntervalIterations <= 0 {
 		c.FSMCompactionIntervalIterations = 10

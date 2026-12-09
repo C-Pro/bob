@@ -173,7 +173,7 @@ fsm:
   compaction_soft_threshold_bytes: 32768
   compaction_hard_threshold_bytes: 131072
   compaction_probe_timeout: "9m"
-  compaction_pressure_only: true
+  compaction_pressure_only: false
 `
 
 	require.NoError(t, os.WriteFile(cfgFile, []byte(content), 0600))
@@ -234,7 +234,7 @@ fsm:
 	assert.Equal(t, 32768, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 131072, cfg.FSMCompactionHardThresholdBytes)
 	assert.Equal(t, 9*time.Minute, cfg.FSMCompactionProbeTimeout)
-	assert.True(t, cfg.FSMCompactionPressureOnly)
+	assert.False(t, cfg.FSMCompactionPressureOnly)
 
 	// Passes ValidateCLI
 	assert.NoError(t, cfg.ValidateCLI())
