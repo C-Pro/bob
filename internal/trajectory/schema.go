@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"time"
 )
 
 // SchemaSQL contains DDL statements for trajectory tables and indexes.
@@ -77,6 +79,34 @@ CREATE TABLE IF NOT EXISTS agent_trajectory_pruned (
 );
 `
 
+type trajectoryColumnMigration struct {
+	name string
+	ddl  string
+}
+
+var trajectoryConsolidationMigrations = []trajectoryColumnMigration{
+	{
+		name: "consolidated_revision",
+		ddl:  "ALTER TABLE agent_trajectories ADD COLUMN consolidated_revision INTEGER NOT NULL DEFAULT 0",
+	},
+	{
+		name: "consolidation_status",
+		ddl:  "ALTER TABLE agent_trajectories ADD COLUMN consolidation_status TEXT NOT NULL DEFAULT 'pending'",
+	},
+	{
+		name: "consolidated_at",
+		ddl:  "ALTER TABLE agent_trajectories ADD COLUMN consolidated_at DATETIME",
+	},
+	{
+		name: "consolidation_attempts",
+		ddl:  "ALTER TABLE agent_trajectories ADD COLUMN consolidation_attempts INTEGER NOT NULL DEFAULT 0",
+	},
+	{
+		name: "consolidation_last_error",
+		ddl:  "ALTER TABLE agent_trajectories ADD COLUMN consolidation_last_error TEXT NOT NULL DEFAULT ''",
+	},
+}
+
 // EnsureSchema creates the trajectory tables and indexes if they do not already exist.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
@@ -91,5 +121,76 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("failed to apply trajectory schema: %w", err)
 	}
 
+	existingCols, err := inspectTableColumns(ctx, db, "agent_trajectories")
+	if err != nil {
+		return fmt.Errorf("failed to inspect agent_trajectories columns: %w", err)
+	}
+
+	for _, mig := range trajectoryConsolidationMigrations {
+		if existingCols[mig.name] {
+			continue
+		}
+		if err := execDDLWithRetry(ctx, db, mig.ddl, true); err != nil {
+			return fmt.Errorf("failed to migrate agent_trajectories.%s: %w", mig.name, err)
+		}
+	}
+
+	const idxSQL = `CREATE INDEX IF NOT EXISTS idx_trajectories_consolidation
+		ON agent_trajectories (consolidation_status, completed_at DESC);`
+	if err := execDDLWithRetry(ctx, db, idxSQL, false); err != nil {
+		return fmt.Errorf("failed to create consolidation index: %w", err)
+	}
+
 	return nil
+}
+
+func inspectTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", tableName)
+	if err != nil {
+		return nil, err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
+
+func execDDLWithRetry(ctx context.Context, db *sql.DB, ddl string, ignoreDupColumn bool) error {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(time.Duration(15*attempt*attempt) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		_, err := db.ExecContext(ctx, ddl)
+		if err == nil {
+			return nil
+		}
+		if ignoreDupColumn && strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return nil
+		}
+		lastErr = err
+		if !isBusy(err) {
+			return err
+		}
+	}
+	return lastErr
 }

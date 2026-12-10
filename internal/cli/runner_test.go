@@ -20,6 +20,7 @@ import (
 	"bob/internal/bootstrap"
 	"bob/internal/config"
 	"bob/internal/fsm"
+	"bob/internal/knowledge"
 	"bob/internal/sandbox"
 )
 
@@ -664,4 +665,82 @@ func TestRun_OutputWriteError(t *testing.T) {
 	code := Run(ctx, rt, Options{Prompt: "hello"}, &failWriter{}, &stderr)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "Error writing output")
+}
+
+func TestRun_PopulatesActiveSkillCatalogInPrompt(t *testing.T) {
+	ctx := context.Background()
+	var capturedSystemPrompt string
+
+	rt, srv := setupTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+		var req openai.ChatCompletionRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		for _, m := range req.Messages {
+			if m.Role == openai.ChatMessageRoleSystem {
+				capturedSystemPrompt = m.Content
+				break
+			}
+		}
+
+		resp := openai.ChatCompletionResponse{
+			ID:    "chatcmpl-skill-catalog",
+			Model: "test-model",
+			Choices: []openai.ChatCompletionChoice{
+				{
+					Index: 0,
+					Message: openai.ChatCompletionMessage{
+						Role:    openai.ChatMessageRoleAssistant,
+						Content: "ok",
+					},
+					FinishReason: "stop",
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	defer srv.Close()
+	defer func() { _ = rt.Close() }()
+
+	kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true)
+	require.NoError(t, err)
+
+	activeItem, activeVer, err := kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   knowledge.KindSkill,
+	}, &knowledge.SkillVersion{
+		Name:                 "python_environment_discovery",
+		Description:          "Locate pre-configured conda/venv environments instead of system python.",
+		Triggers:             []string{"ModuleNotFoundError", "pip not found"},
+		Tags:                 []string{"python"},
+		InstructionsMarkdown: "Run which conda.",
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, activeVer.ID, "local"))
+
+	// Unapproved proposal must not appear in prompt catalog.
+	_, _, err = kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   knowledge.KindSkill,
+	}, &knowledge.SkillVersion{
+		Name:                 "unapproved_draft_skill",
+		Description:          "Should stay hidden",
+		Triggers:             []string{"secret_draft"},
+		Tags:                 []string{"draft"},
+		InstructionsMarkdown: "hidden",
+	})
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	code := Run(ctx, rt, Options{Prompt: "fix python test runner", Quiet: true}, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+
+	assert.Contains(t, capturedSystemPrompt, "Available: 1 skills stored (0 memories). Use load_skill or discover_skills to query when relevant.")
+	assert.NotContains(t, capturedSystemPrompt, "- discover_memories:")
+	assert.NotContains(t, capturedSystemPrompt, "- load_memory:")
+	assert.Contains(t, capturedSystemPrompt, "Active Skills Catalog")
+	assert.Contains(t, capturedSystemPrompt, fmt.Sprintf("- python_environment_discovery [%s]: Locate pre-configured conda/venv environments instead of system python.", activeItem.ID))
+	assert.Contains(t, capturedSystemPrompt, "(triggers: ModuleNotFoundError, pip not found)")
+	assert.NotContains(t, capturedSystemPrompt, "unapproved_draft_skill")
 }

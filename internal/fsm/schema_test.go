@@ -95,6 +95,7 @@ func TestEnsureDBSchema(t *testing.T) {
 
 		hasIsDM, hasWaitCycles, hasVersion, hasSourceMessageSeq := false, false, false, false
 		hasFrontendID, hasScopeID, hasModel, hasExecutionKind := false, false, false, false
+		hasPromotedContextJSON := false
 		for rows.Next() {
 			var cid int
 			var name, colType string
@@ -125,6 +126,9 @@ func TestEnsureDBSchema(t *testing.T) {
 			if name == "execution_kind" {
 				hasExecutionKind = true
 			}
+			if name == "promoted_context_json" {
+				hasPromotedContextJSON = true
+			}
 		}
 		assert.True(t, hasIsDM)
 		assert.True(t, hasWaitCycles)
@@ -134,6 +138,7 @@ func TestEnsureDBSchema(t *testing.T) {
 		assert.True(t, hasScopeID)
 		assert.True(t, hasModel)
 		assert.True(t, hasExecutionKind)
+		assert.True(t, hasPromotedContextJSON)
 	})
 
 	t.Run("migrates populated version-3 database to version 4 preserving runs and steps", func(t *testing.T) {
@@ -223,5 +228,41 @@ func TestEnsureDBSchema(t *testing.T) {
 		err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fsm_compactions'").Scan(&fsmCompactionsCount)
 		require.NoError(t, err)
 		assert.Equal(t, 1, fsmCompactionsCount)
+	})
+
+	t.Run("migrates version-4 database missing promoted_context_json column", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v4_pre_promoted.db")
+		db, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		_, err = db.ExecContext(ctx, `
+			CREATE TABLE fsm_schema_version (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at INTEGER NOT NULL);
+			INSERT INTO fsm_schema_version (version, description, applied_at) VALUES (4, 'pre-promoted v4', 1700000000);
+			CREATE TABLE fsm_runs (
+				id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, user_id TEXT NOT NULL, is_dm INTEGER NOT NULL DEFAULT 0,
+				frontend_id TEXT NOT NULL DEFAULT '', scope_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+				execution_kind TEXT NOT NULL DEFAULT '', fsm_type TEXT NOT NULL, status TEXT NOT NULL,
+				current_state TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, max_iterations INTEGER NOT NULL DEFAULT 20,
+				wait_cycles INTEGER NOT NULL DEFAULT 0, context_json TEXT NOT NULL, result_json TEXT,
+				error_text TEXT, resume_at INTEGER, version INTEGER NOT NULL DEFAULT 0,
+				source_message_seq INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+			);
+			INSERT INTO fsm_runs (id, chat_id, user_id, fsm_type, status, current_state, context_json, created_at, updated_at)
+			VALUES ('run_v4_old', 'chat_1', 'user_1', 'tool_loop', 'RUNNING', 'LLM_REQUEST', '[]', 1700000000, 1700000000);
+		`)
+		require.NoError(t, err)
+		require.NoError(t, EnsureDBSchema(ctx, db))
+
+		store := NewStore(db)
+		run, err := store.GetRun(ctx, "run_v4_old")
+		require.NoError(t, err)
+		assert.Empty(t, run.PromotedContextJSON)
+
+		run.PromotedContextJSON = `{"known_tools":["execute"]}`
+		require.NoError(t, store.UpdateRun(ctx, run))
+		reloaded, err := store.GetRun(ctx, "run_v4_old")
+		require.NoError(t, err)
+		assert.Equal(t, `{"known_tools":["execute"]}`, reloaded.PromotedContextJSON)
 	})
 }

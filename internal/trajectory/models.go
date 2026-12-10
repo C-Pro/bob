@@ -2,8 +2,61 @@ package trajectory
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
+
+// ConsolidationStatus represents the sleep consolidation lifecycle state of a trajectory.
+type ConsolidationStatus string
+
+const (
+	ConsolidationStatusPending      ConsolidationStatus = "pending"
+	ConsolidationStatusConsolidated ConsolidationStatus = "consolidated"
+	ConsolidationStatusSkipped      ConsolidationStatus = "skipped"
+	ConsolidationStatusFailed       ConsolidationStatus = "failed"
+)
+
+// ListUnconsolidatedOptions configures owner-scoped consolidation priority queries.
+type ListUnconsolidatedOptions struct {
+	FrontendID     string
+	ScopeID        string
+	ActorID        string
+	Limit          int
+	MaxAttempts    int
+	OnlyHighSignal bool
+	OnlyLowSignal  bool
+	ExcludeIDs     []string
+}
+
+// CountUnconsolidatedOptions configures owner-scoped unconsolidated trajectory counts.
+type CountUnconsolidatedOptions struct {
+	FrontendID  string
+	ScopeID     string
+	ActorID     string
+	MaxAttempts int
+}
+
+// ConsolidationTier returns the disjoint priority tier (1 = highest surprise, 5 = trivial)
+// for a trajectory according to the Phase 2.1 sleep consolidation ranking rules.
+func ConsolidationTier(t *Trajectory) int {
+	if t == nil {
+		return 5
+	}
+	b := t.Breakdown
+	if (b.HasUserFeedback && b.UserFeedback < 0) || (strings.TrimSpace(b.FeedbackNote) != "" && b.UserFeedback <= 0) {
+		return 1
+	}
+	if t.Reward < 0 || b.FSMFailed || b.BudgetExhausted || (b.FailedToolCalls > 0 && t.Reward <= 0) {
+		return 2
+	}
+	if (t.Reward > 0 && b.FailedToolCalls > 0) || b.TotalToolCalls >= 4 {
+		return 3
+	}
+	if b.TotalToolCalls >= 1 && b.TotalToolCalls <= 3 {
+		return 4
+	}
+	return 5
+}
 
 // Event represents an immutable lifecycle event in the execution outbox.
 type Event struct {

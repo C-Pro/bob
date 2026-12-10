@@ -40,6 +40,19 @@ def test_certified_train_control_mining_preserves_partitions(tmp_path):
     assert compaction["group_id"] == entry["group_id"]
     assert compaction["rollout_sha256"]
 
+    from eval.harness import build_jev_dataset as builder
+
+    raw = (rollout_dir / "train_task.json").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    rollout.update(task_group=entry["group_id"], split=entry["partition"],
+                   partition=entry["partition"], source_sha256=digest)
+    judged = builder.loop_rows(rollout, ext.TokenCounter(char_fallback=True))[-1]
+    judged.update(label="intercept", label_source="openrouter_jev_loop_v1", label_quality="teacher")
+    mined = ext.mine_train_control_rows(rollout_dir, certificate, ext.TokenCounter(char_fallback=True),
+                                        teacher_rows={("train_task", digest): [judged]})
+    loops = [row for row in mined if row["row_type"] == "loop_guard"]
+    assert [(row["label"], row["label_quality"]) for row in loops] == [("intercept", "teacher")]
+
 
 def test_certified_train_group_assignment_is_inherited_by_extension_rows():
     partition = train_provenance.PARTITIONS[2]

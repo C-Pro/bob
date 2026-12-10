@@ -1177,3 +1177,273 @@ func TestStore_ActiveCounts(t *testing.T) {
 	assert.Equal(t, 1, counts.MemoryCount, "expired memory must be excluded")
 	assert.Equal(t, 1, counts.SkillCount)
 }
+
+func TestStore_ListActiveSkillCatalog(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	_, s1Ver, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "python_env_discovery",
+		Description:          "Find pre-installed Python env",
+		Triggers:             []string{"ModuleNotFoundError", "pip not found"},
+		Tags:                 []string{"python"},
+		InstructionsMarkdown: "Use conda env",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, s1Ver.ID, "local"))
+
+	// Proposed-only skill must be excluded.
+	_, _, err = store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "pending_skill",
+		Description:          "Not approved yet",
+		Triggers:             []string{"pending"},
+		Tags:                 []string{"draft"},
+		InstructionsMarkdown: "Wait for review",
+	})
+	require.NoError(t, err)
+
+	// Disabled skill must be excluded.
+	disItem, disVer, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "local",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "disabled_skill",
+		Description:          "Disabled",
+		Triggers:             []string{"disabled"},
+		Tags:                 []string{"disabled"},
+		InstructionsMarkdown: "Disabled steps",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, disVer.ID, "local"))
+	require.NoError(t, store.DisableSkill(ctx, disItem.ID, "local"))
+
+	// Foreign user skill in same chat must be excluded.
+	_, foreignVer, err := store.ProposeSkill(ctx, &KnowledgeItem{
+		ChatID: "cli",
+		UserID: "other-user",
+		Kind:   KindSkill,
+	}, &SkillVersion{
+		Name:                 "foreign_skill",
+		Description:          "Other user",
+		Triggers:             []string{"other"},
+		Tags:                 []string{"other"},
+		InstructionsMarkdown: "Other steps",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, foreignVer.ID, "other-user"))
+
+	catalog, err := store.ListActiveSkillCatalog(ctx, "cli", "local", 10)
+	require.NoError(t, err)
+	require.Len(t, catalog, 1)
+	assert.Equal(t, s1Ver.ItemID, catalog[0].ItemID)
+	assert.Equal(t, s1Ver.ID, catalog[0].VersionID)
+	assert.Equal(t, "python_env_discovery", catalog[0].Name)
+	assert.Equal(t, "Find pre-installed Python env", catalog[0].Description)
+	assert.Equal(t, []string{"ModuleNotFoundError", "pip not found"}, catalog[0].Triggers)
+
+	found, err := store.FindActiveSkillByName(ctx, "cli", "local", "PYTHON_ENV_DISCOVERY")
+	require.NoError(t, err)
+	assert.Equal(t, s1Ver.ItemID, found.ID)
+
+	_, err = store.FindActiveSkillByName(ctx, "cli", "other-user", "python_env_discovery")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	_, err = store.FindActiveSkillByName(ctx, "cli", "local", "foreign_skill")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	localCounts, err := store.ActiveCountsForOwner(ctx, "cli", "local")
+	require.NoError(t, err)
+	assert.Equal(t, 0, localCounts.MemoryCount)
+	assert.Equal(t, 1, localCounts.SkillCount)
+
+	foreignCounts, err := store.ActiveCountsForOwner(ctx, "cli", "other-user")
+	require.NoError(t, err)
+	assert.Equal(t, 1, foreignCounts.SkillCount)
+
+	emptyCounts, err := store.ActiveCountsForOwner(ctx, "cli", "brand-new-user")
+	require.NoError(t, err)
+	assert.Equal(t, 0, emptyCounts.MemoryCount)
+	assert.Equal(t, 0, emptyCounts.SkillCount)
+}
+
+func TestStore_ExpireMemories_ArchivesAndPreservesPending(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	now := time.Now().Unix()
+
+	// 1. Expired memory with NO pending revisions -> transitions to archived + enqueues deletion.
+	itemArch, verArch, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Temporary note",
+		Confidence: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verArch.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now-10, verArch.ID)
+	require.NoError(t, err)
+
+	// 2. Expired memory WITH a pending proposed revision -> transitions to pending (reviewable).
+	itemPend, verPend1, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Old temporary goal",
+		Confidence: 0.9,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verPend1.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now-5, verPend1.ID)
+	require.NoError(t, err)
+
+	_, verPend2, err := store.ProposeMemory(ctx, nil, &MemoryVersion{
+		ItemID:     itemPend.ID,
+		Type:       MemoryTypeFact,
+		Content:    "Updated goal",
+		Confidence: 1.0,
+		Provenance: Provenance{ChatID: "chat_exp", UserID: "user_exp"},
+	})
+	require.NoError(t, err)
+
+	// 3. Unexpired memory must remain untouched.
+	itemKeep, verKeep, err := store.ProposeMemory(ctx, &KnowledgeItem{
+		ChatID: "chat_exp",
+		UserID: "user_exp",
+	}, &MemoryVersion{
+		Type:       MemoryTypeFact,
+		Content:    "Future note",
+		Confidence: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.ApproveVersion(ctx, verKeep.ID, "user_exp"))
+	_, err = db.ExecContext(ctx, "UPDATE memory_versions SET expires_at = ? WHERE id = ?", now+3600, verKeep.ID)
+	require.NoError(t, err)
+
+	expired, err := store.ExpireMemories(ctx, now, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 2)
+
+	// Verify itemArch -> archived, active_version_id == "", and remains discoverable in ListItems(..., "expired")
+	gotArch, err := store.GetItem(ctx, itemArch.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusArchived, gotArch.Status)
+	assert.Empty(t, gotArch.ActiveVersionID)
+	gotVerArch, err := store.GetMemoryVersion(ctx, verArch.ID)
+	require.NoError(t, err)
+	assert.Equal(t, VersionStatusExpired, gotVerArch.Status)
+	expiredList, err := store.ListItems(ctx, "chat_exp", KindMemory, "expired")
+	require.NoError(t, err)
+	var expiredItemIDs []string
+	for _, it := range expiredList {
+		expiredItemIDs = append(expiredItemIDs, it.ID)
+	}
+	assert.Contains(t, expiredItemIDs, itemArch.ID)
+
+	// Verify itemPend -> pending, active_version_id == "", and /memory approve still succeeds on verPend2
+	gotPend, err := store.GetItem(ctx, itemPend.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusPending, gotPend.Status)
+	assert.Empty(t, gotPend.ActiveVersionID)
+	require.NoError(t, store.ApproveVersion(ctx, verPend2.ID, "user_exp"))
+	gotPendAfter, err := store.GetItem(ctx, itemPend.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusActive, gotPendAfter.Status)
+	assert.Equal(t, verPend2.ID, gotPendAfter.ActiveVersionID)
+
+	// Verify itemKeep remains active
+	gotKeep, err := store.GetItem(ctx, itemKeep.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ItemStatusActive, gotKeep.Status)
+	assert.Equal(t, verKeep.ID, gotKeep.ActiveVersionID)
+
+	// Verify pending_index_deletions contains both expired versions
+	dels, err := store.GetPendingIndexDeletions(ctx, 10)
+	require.NoError(t, err)
+	var delIDs []string
+	for _, d := range dels {
+		delIDs = append(delIDs, d.VersionID)
+	}
+	assert.Contains(t, delIDs, verArch.ID)
+	assert.Contains(t, delIDs, verPend1.ID)
+}
+
+func TestStore_TransactionalSkillStagingHelpers(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupTestStore(t)
+	defer func() { _ = db.Close() }()
+
+	// Rollback atomicity
+	tx1, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, _, err = store.ProposeSkillTx(ctx, tx1, &KnowledgeItem{
+		ChatID: "chat_tx",
+		UserID: "user_tx",
+	}, &SkillVersion{
+		Name:                 "rolled_back_skill",
+		Description:          "desc",
+		Triggers:             []string{"t1"},
+		Tags:                 []string{"tag1"},
+		InstructionsMarkdown: "# steps",
+	})
+	require.NoError(t, err)
+	cnt, err := store.CountPendingVersionsTx(ctx, tx1, "chat_tx", "user_tx", KindSkill)
+	require.NoError(t, err)
+	assert.Equal(t, 1, cnt)
+	require.NoError(t, tx1.Rollback())
+
+	// After rollback, count is 0
+	tx2, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	cnt, err = store.CountPendingVersionsTx(ctx, tx2, "chat_tx", "user_tx", KindSkill)
+	require.NoError(t, err)
+	assert.Equal(t, 0, cnt)
+
+	// Commit and verify composite hash deduplication (ignores trigger/tag order & whitespace)
+	_, ver, err := store.ProposeSkillTx(ctx, tx2, &KnowledgeItem{
+		ChatID: "chat_tx",
+		UserID: "user_tx",
+	}, &SkillVersion{
+		Name:                 "deploy_helper",
+		Description:          "Deploy guide",
+		Triggers:             []string{"deploy", "release"},
+		Tags:                 []string{"ops", "ci"},
+		InstructionsMarkdown: "Run make deploy",
+	})
+	require.NoError(t, err)
+	require.NoError(t, tx2.Commit())
+
+	tx3, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx3.Rollback() }()
+
+	hashSame := ComputeSkillCompositeHash(" deploy_helper ", "Deploy guide", []string{"release", "deploy", "deploy"}, []string{"ci", "ops"}, "  Run make deploy\n")
+	dup, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "user_tx", hashSame)
+	require.NoError(t, err)
+	assert.True(t, dup)
+
+	// Scoped per user: another user does not match
+	dupOther, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "other_user", hashSame)
+	require.NoError(t, err)
+	assert.False(t, dupOther)
+
+	hashDiff := ComputeSkillCompositeHash("deploy_helper", "Deploy guide", []string{"deploy"}, []string{"ops"}, "Different instructions")
+	dupDiff, err := store.HasMatchingCompositeSkillTx(ctx, tx3, "chat_tx", "user_tx", hashDiff)
+	require.NoError(t, err)
+	assert.False(t, dupDiff)
+	_ = ver
+}

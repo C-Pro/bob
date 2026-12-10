@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"bob/internal/config"
 )
@@ -45,11 +46,14 @@ func (e *FetchError) IsRetryable() bool {
 	return false
 }
 
-// MaxContentSize is the maximum size (16KB) for fetched and returned text.
+// MaxContentSize is the maximum size (16 KiB) for returned text.
 const MaxContentSize = 16 * 1024
 
+// MaxHTMLFetchSize caps raw HTML reads (2 MiB) so navigation headers do not truncate body content before Readability extraction.
+const MaxHTMLFetchSize = 2 * 1024 * 1024
+
 // TruncationNotice is appended when content exceeds MaxContentSize.
-const TruncationNotice = "\n\n[Content truncated to 16KB. Full download support will be added in a future update.]"
+const TruncationNotice = "\n\n[Content truncated to 16KB.]"
 
 // FetchResult holds the result of a direct HTTP fetch.
 type FetchResult struct {
@@ -61,7 +65,7 @@ type FetchResult struct {
 }
 
 // Fetch executes a direct HTTP GET request to the target URL.
-// It limits reading to MaxContentSize + 1 bytes to detect truncation without unbounded reading.
+// It bounds reads by media type and reads one extra byte to detect truncation.
 func Fetch(ctx context.Context, targetURL string, client *http.Client) (*FetchResult, error) {
 	targetURL = strings.TrimSpace(targetURL)
 	if targetURL == "" {
@@ -103,15 +107,20 @@ func Fetch(ctx context.Context, targetURL string, client *http.Client) (*FetchRe
 		mediaType = "text/plain"
 	}
 
-	limitReader := io.LimitReader(resp.Body, MaxContentSize+1)
+	readLimit := int64(MaxContentSize)
+	if IsHTML(mediaType) {
+		readLimit = MaxHTMLFetchSize
+	}
+
+	limitReader := io.LimitReader(resp.Body, readLimit+1)
 	buf, err := io.ReadAll(limitReader)
 	if err != nil {
 		return nil, &FetchError{StatusCode: resp.StatusCode, Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 
 	truncated := false
-	if len(buf) > MaxContentSize {
-		buf = buf[:MaxContentSize]
+	if int64(len(buf)) > readLimit {
+		buf = buf[:readLimit]
 		truncated = true
 	}
 
@@ -150,13 +159,30 @@ func IsBinary(mediaType string) bool {
 	return false
 }
 
-// TruncateText truncates a string to MaxContentSize bytes and appends TruncationNotice if truncated.
+// TruncateUTF8Bytes truncates text to at most maxBytes bytes without splitting a UTF-8 rune.
+func TruncateUTF8Bytes(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+// TruncateText truncates text so the returned string (including TruncationNotice when truncated)
+// fits within MaxContentSize bytes cleanly at a UTF-8 rune boundary.
 func TruncateText(text string, wasTruncated bool) string {
-	if len(text) > MaxContentSize {
-		return text[:MaxContentSize] + TruncationNotice
+	if !wasTruncated && len(text) <= MaxContentSize {
+		return text
 	}
-	if wasTruncated {
-		return text + TruncationNotice
+	budget := MaxContentSize - len(TruncationNotice)
+	if budget < 0 {
+		budget = 0
 	}
-	return text
+	return TruncateUTF8Bytes(text, budget) + TruncationNotice
 }

@@ -1,0 +1,18 @@
+# Ignore everything by default
+*
+
+# Allow only Go build inputs
+!go.mod
+!go.sum
+!cmd
+!internal
+!vendor
+
+# Re-exclude ignored/generated artifacts that may live under internal/
+internal/sandbox/embedded/*.gz
+internal/gateway/models/
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.test

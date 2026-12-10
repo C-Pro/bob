@@ -25,6 +25,32 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+def _softmax(logits: list[float]) -> list[float]:
+    max_logit = max(logits)
+    exps = [math.exp(x - max_logit) for x in logits]
+    total = sum(exps)
+    return [val / total for val in exps]
+
+
+def _assert_decision_parity(
+    got_logits: list[float],
+    ref_logits: list[float],
+    *,
+    logit_tol: float,
+    prob_tol: float,
+    label: str,
+) -> None:
+    max_diff = max(abs(a - b) for a, b in zip(got_logits, ref_logits))
+    assert max_diff <= logit_tol, f"{label} logit max_diff={max_diff} > {logit_tol}"
+    got_argmax = max(range(len(got_logits)), key=got_logits.__getitem__)
+    ref_argmax = max(range(len(ref_logits)), key=ref_logits.__getitem__)
+    assert got_argmax == ref_argmax, f"{label} argmax={got_argmax} != {ref_argmax}"
+    got_probs = _softmax(got_logits)
+    ref_probs = _softmax(ref_logits)
+    max_prob_diff = max(abs(a - b) for a, b in zip(got_probs, ref_probs))
+    assert max_prob_diff <= prob_tol, f"{label} prob max_diff={max_prob_diff} > {prob_tol}"
+
+
 def _check_prerequisites_or_skip(cfg: SidecarConfig) -> None:
     require_parity = os.environ.get("BOB_S1_REQUIRE_PARITY", "").strip().lower() in ("1", "true", "yes")
     missing_reason: str | None = None
@@ -70,7 +96,12 @@ def test_real_bob_s1_http_parity_against_frozen_reference():
 
     emb_tol = float(tol["embedding_cosine_min_bf16"])
     mm_tol = float(tol["multimodal_embedding_cosine_min_bf16"])
-    logit_tol = float(tol["decision_logit_max_abs_diff_bf16"])
+    logit_tol = float(
+        tol["decision_logit_max_abs_diff_fp32"]
+        if bundle.dtype == "fp32"
+        else tol["decision_logit_max_abs_diff_bf16"]
+    )
+    prob_tol = float(tol["decision_prob_max_abs_diff_bf16"])
     runtime_tag = f"device={bundle.device} dtype={bundle.dtype} attn={bundle.attn_implementation}"
 
     with TestClient(create_app(cfg, bundle=bundle, registry=reg)) as client:
@@ -146,8 +177,13 @@ def test_real_bob_s1_http_parity_against_frozen_reference():
             d0 = inner["decisions"][0]
             got_logits = [s["logit"] for s in d0["scores"]]
             ref_logits = parity["decision_logits"][task_name]
-            max_diff = max(abs(a - b) for a, b in zip(got_logits, ref_logits))
-            assert max_diff <= logit_tol, f"[{runtime_tag}] {task_name} max_diff={max_diff} > {logit_tol}"
+            _assert_decision_parity(
+                got_logits,
+                ref_logits,
+                logit_tol=logit_tol,
+                prob_tol=prob_tol,
+                label=f"[{runtime_tag}] {task_name}",
+            )
             if task_name in ("compaction", "outcome_prefix"):
                 assert d0["probability_kind"] == "calibrated_affine"
                 assert d0["calibration"]["applied"] is True
@@ -191,5 +227,17 @@ def test_real_bob_s1_http_parity_against_frozen_reference():
         assert _cosine(joint_inner["embedding"]["vector"], parity["joint_shared_prefix"]["embedding_128"]) >= mm_tol, runtime_tag
         c1_logits = [s["logit"] for s in joint_inner["decisions"][0]["scores"]]
         c2_logits = [s["logit"] for s in joint_inner["decisions"][1]["scores"]]
-        assert max(abs(a - b) for a, b in zip(c1_logits, parity["joint_shared_prefix"]["compaction_logits"])) <= logit_tol, runtime_tag
-        assert max(abs(a - b) for a, b in zip(c2_logits, parity["joint_shared_prefix"]["loop_guard_logits"])) <= logit_tol, runtime_tag
+        _assert_decision_parity(
+            c1_logits,
+            parity["joint_shared_prefix"]["compaction_logits"],
+            logit_tol=logit_tol,
+            prob_tol=prob_tol,
+            label=f"[{runtime_tag}] joint_shared_prefix.compaction",
+        )
+        _assert_decision_parity(
+            c2_logits,
+            parity["joint_shared_prefix"]["loop_guard_logits"],
+            logit_tol=logit_tol,
+            prob_tol=prob_tol,
+            label=f"[{runtime_tag}] joint_shared_prefix.loop_guard",
+        )

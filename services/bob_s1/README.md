@@ -1,15 +1,30 @@
-# `bob-s1` Python Inference Sidecar (`services/bob_s1`)
+# `bob-s1` Python Client & Inference Sidecar (`services/bob_s1`)
 
-Temporary OpenAI-compatible Python inference sidecar for [`bob-s1-0.8b`](../../eval/BOB_S1.md) (`DualHeadDecisionEmbedder` in [`eval/jev/model.py`](../../eval/jev/model.py)), providing:
+Self-contained Python library (`bob-s1`) and OpenAI-compatible HTTP inference sidecar for [`SergeyMelekhin/bob-s1-0.8b`](https://huggingface.co/SergeyMelekhin/bob-s1-0.8b) (`DualHeadDecisionEmbedder` in `bob_s1.model`), providing:
+- **`BobS1` Python Client (`bob_s1.BobS1`)**: Load directly from Hugging Face (`BobS1.from_pretrained("SergeyMelekhin/bob-s1-0.8b")`) or a local checkpoint for `.embed(...)`, `.classify(...)`, and `.classify_and_embed(...)`.
 - **`POST /v1/embeddings`**: Text and multimodal (`image_url` + `text`) Matryoshka state embeddings (`128d`, `256d`, `384d` independently L2-normalized) in `float` or little-endian `base64` formats.
 - **`POST /v1/chat/completions`**: System-1 `PointerHead` decision inference (`bob-s1.decision.v1`) over variable-cardinality options (`compaction`, `outcome_prefix`, `loop_guard`, or custom questions) with optional single-pass joint `W_emb` embedding output.
 - **`GET /healthz` & `GET /v1/models`**: Readiness gating (post checkpoint validation and warmup) and OpenAI model discovery.
 
-> **Long-Term Note:** This sidecar freezes the wire contract and portable conformance fixtures under [`contracts/`](contracts/README.md) so future native server patches (`lemond`, `vllm`, `llama.cpp`) can implement the exact same OpenAI-compatible protocol.
+> **Long-Term Note:** [`contracts/`](contracts/README.md) freezes the wire contract and portable conformance fixtures so future native server patches (`lemond`, `vllm`, `llama.cpp`) satisfy the exact same schemas and calibration semantics.
 
 ---
 
-## Installation (`uv`)
+## Installation
+
+### From PyPI (`pip`)
+
+```bash
+# Install PyTorch for your platform first (CPU, CUDA, or ROCm), e.g.:
+pip install "torch>=2.9.1"
+
+# Install bob-s1 from PyPI:
+pip install bob-s1
+```
+
+Or from GitHub source: `pip install "bob-s1 @ git+https://github.com/C-Pro/bob.git#subdirectory=services/bob_s1"`.
+
+### Local Monorepo Development (`uv`)
 
 `pyproject.toml` defines mutually exclusive `cpu`, `cuda`, and `rocm` PyTorch installation profiles:
 
@@ -28,14 +43,54 @@ uv sync --extra cpu
 
 ---
 
-## Running the Sidecar
+## Quick Start (Python API)
 
-Ensure the pinned HF snapshots (`Qwen/Qwen3.5-0.8B-Base`, `jaredpalmer/kev-0.8b`) and `eval/jev/checkpoints/bob-s1-0.8b/model.pt` are present locally:
+```python
+from bob_s1 import BobS1
+
+# Pull weights automatically from Hugging Face and verify checkpoint SHA-256
+model = BobS1.from_pretrained("SergeyMelekhin/bob-s1-0.8b")
+
+# 1. Text & Multimodal Matryoshka Embeddings (128d, 256d, or 384d)
+emb = model.embed("Iter 1..5: ran pytest -> PASS", dimensions=384)
+mm_emb = model.embed("Terminal build screenshot", images=["screenshot.png"], dimensions=256)
+
+# 2. Calibrated Built-In Decisions (compaction, outcome_prefix, loop_guard)
+dec = model.classify(
+    "Iter 1..10: edited auth.py, pytest 14 passed, git diff clean",
+    task="compaction",
+)
+print(dec["choice"], dec["scores"][1]["probability"])
+
+# 3. Custom Zero-Shot Decisions
+custom = model.classify(
+    "Agent ran the same grep command 4 times with identical output.",
+    question="Should execution continue?",
+    options={"continue": "Productive progress.", "stop": "Stuck in a loop."},
+)
+```
+
+---
+
+## Running the OpenAI-Compatible Sidecar
+
+Pull directly from Hugging Face without cloning the `bob` repo:
+
+```bash
+bob-s1-sidecar --hf-repo SergeyMelekhin/bob-s1-0.8b --host 127.0.0.1 --port 8090
+```
+
+Or inside a `bob` repo checkout with cached local snapshots (`Qwen/Qwen3.5-0.8B-Base`, `jaredpalmer/kev-0.8b`) and `eval/jev/checkpoints/bob-s1-0.8b/model.pt`:
 
 ```bash
 cd services/bob_s1
 .venv/bin/bob-s1-sidecar --host 127.0.0.1 --port 8090
+
+# Run under supervision in production:
+.venv/bin/bob-s1-supervisor --host 127.0.0.1 --port 8090
 ```
+
+The supervisor restarts the sidecar after a crash or a sustained health failure. Set `--startup-timeout` for model warmup and `--max-job-seconds` for your slowest expected inference. The defaults are 180 and 120 seconds.
 
 ### Environment Variables
 
@@ -44,8 +99,11 @@ cd services/bob_s1
 | `BOB_S1_HOST` | `127.0.0.1` | Bind address (loopback by default). |
 | `BOB_S1_PORT` | `8090` | Listen port. |
 | `BOB_S1_API_KEY` | *(unset)* | Optional Bearer auth token for `/v1/*` endpoints. |
-| `BOB_S1_CHECKPOINT` | `eval/jev/checkpoints/bob-s1-0.8b/model.pt` | Path to `bob-s1` checkpoint `.pt`. |
-| `BOB_S1_EXPECTED_SHA256` | `a0cfc5bb5fd214f76...` | Expected SHA-256 digest (`""` disables pinning). |
+| `BOB_S1_HF_REPO` | *(unset)* | Optional Hugging Face repo ID (`SergeyMelekhin/bob-s1-0.8b`) to download `model.pt`. |
+| `BOB_S1_HF_REVISION` | *(unset)* | Optional Hugging Face branch/tag/commit revision. |
+| `BOB_S1_LOCAL_FILES_ONLY` | `1` (local) / `0` (with HF repo) | Restrict Hugging Face Hub lookups to the local cache. |
+| `BOB_S1_CHECKPOINT` | `eval/jev/checkpoints/bob-s1-0.8b/model.pt` | Path to local `bob-s1` checkpoint `.pt`. |
+| `BOB_S1_EXPECTED_SHA256` | `9f0fb08f41fbd54c...` | Expected SHA-256 digest (`""` disables pinning). |
 | `BOB_S1_HF_CACHE_DIR` | *(default HF cache)* | Optional local Hugging Face cache directory. |
 | `BOB_S1_DEVICE` | `auto` | `auto`, `cpu`, `cuda`, or `cuda:N`. |
 | `BOB_S1_DTYPE` | `auto` | `auto` (`bf16` on GPU, `fp32` on CPU), `bf16`, `fp32`, `fp16`. Heads stay `fp32`. |
@@ -140,7 +198,7 @@ resp, err := client.CreateEmbeddings(ctx, openai.EmbeddingRequest{
 ```bash
 cd services/bob_s1
 # Fast unit, security, concurrency, and schema conformance suite
-.venv/bin/python -m pytest -v tests/test_phase2_loader_and_images.py tests/test_phase3_runtime.py tests/test_phase4_conformance_and_invariants.py
+.venv/bin/python -m pytest -v tests/test_phase2_loader_and_images.py tests/test_phase3_runtime.py tests/test_phase4_conformance_and_invariants.py tests/test_client_packaging.py
 
 # Real-checkpoint parity test (requires cached HF snapshots + bob-s1-0.8b/model.pt)
 .venv/bin/python -m pytest -v tests/test_real_checkpoint_parity.py

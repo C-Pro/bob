@@ -24,7 +24,9 @@ sandbox:
   max_lifetime: "2h"
 
 fsm:
+  compaction_min_iterations: 10
   compaction_interval_iterations: 10
+  compaction_pressure_only: true
 
 system1:
   # Optional external bob-s1 inference sidecar URL (e.g. "http://127.0.0.1:8090/v1").

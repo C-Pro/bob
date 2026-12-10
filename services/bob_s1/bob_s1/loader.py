@@ -6,7 +6,6 @@ import hashlib
 import importlib
 import math
 from pathlib import Path
-import sys
 from typing import Any, Protocol
 
 from PIL import Image
@@ -59,12 +58,10 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def import_jev_model_module(repo_root: Path):
-    """Import eval.jev.model deterministically relative to repo_root without training imports."""
-    root_str = str(repo_root.resolve())
-    if root_str not in sys.path:
-        sys.path.insert(0, root_str)
-    return importlib.import_module("eval.jev.model")
+def import_jev_model_module(repo_root: Path | None = None):
+    """Import bob_s1.model directly without requiring an external bob repository checkout."""
+    del repo_root
+    return importlib.import_module("bob_s1.model")
 
 
 def resolve_device_and_dtype(cfg: SidecarConfig) -> tuple[str, torch.dtype, str]:
@@ -225,7 +222,20 @@ class CheckpointOverlayLoader:
         self.expected_lora_count = expected_lora_count
 
     def load(self) -> LoadedModelBundle:
+        cache_dir = str(self.cfg.hf_cache_dir) if self.cfg.hf_cache_dir is not None else None
         ckpt_path = self.cfg.checkpoint_path
+        if self.cfg.hf_repo_id and (not ckpt_path.is_file() or not self.cfg.checkpoint_explicit):
+            from huggingface_hub import hf_hub_download
+
+            ckpt_path = Path(
+                hf_hub_download(
+                    repo_id=self.cfg.hf_repo_id,
+                    filename="model.pt",
+                    revision=self.cfg.hf_revision,
+                    cache_dir=cache_dir,
+                    local_files_only=self.cfg.local_files_only,
+                )
+            )
         if not ckpt_path.is_file():
             raise ModelLoadError(f"Checkpoint file does not exist: {ckpt_path}")
 
@@ -241,7 +251,6 @@ class CheckpointOverlayLoader:
         device, torch_dtype, dtype_name = resolve_device_and_dtype(self.cfg)
         jev_model = import_jev_model_module(self.cfg.repo_root)
 
-        cache_dir = str(self.cfg.hf_cache_dir) if self.cfg.hf_cache_dir is not None else None
         model = jev_model.DualHeadDecisionEmbedder.from_pretrained(
             device="cpu",
             dtype=torch_dtype,
@@ -249,6 +258,7 @@ class CheckpointOverlayLoader:
             include_vision=True,
             cache_dir=cache_dir,
             attn_implementation=self.cfg.attn_implementation,
+            local_files_only=self.cfg.local_files_only,
         )
 
         # Checkpoint SHA-256 was verified above and weights_only=True blocks arbitrary pickle code execution.

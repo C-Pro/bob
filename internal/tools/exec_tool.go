@@ -22,15 +22,22 @@ func FormatExecResult(res *sandbox.ExecResult) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Exit Code: %d\nDuration: %s\n", res.ExitCode, res.Duration.Round(time.Millisecond))
 	if res.Stdout != "" {
-		b.WriteString("\n[stdout]\n" + res.Stdout)
+		b.WriteString("\n[stdout]\n" + inlineExecOutput(res.Stdout))
 	}
 	if res.Stderr != "" {
-		b.WriteString("\n[stderr]\n" + res.Stderr)
+		b.WriteString("\n[stderr]\n" + inlineExecOutput(res.Stderr))
 	}
 	if res.Stdout == "" && res.Stderr == "" {
 		b.WriteString("\n(No output)")
 	}
 	return b.String()
+}
+
+func inlineExecOutput(output string) string {
+	if strings.ContainsRune(output, 0) {
+		return fmt.Sprintf("[Binary stream omitted from inline output (%d bytes)]", len(output))
+	}
+	return output
 }
 
 // ExecToolInfo describes the pre-provisioned sandbox execution environment.

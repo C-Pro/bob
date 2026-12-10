@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,12 +16,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 	"github.com/mattn/go-isatty"
 
+	"bob/internal/agentapi"
+	"bob/internal/agentstore"
 	"bob/internal/bootstrap"
 	"bob/internal/cli"
+	"bob/internal/commands"
 	"bob/internal/config"
+	"bob/internal/memory"
 	"bob/internal/sandbox"
+	"bob/internal/sleep"
 )
 
 type stringSliceFlag []string
@@ -71,6 +78,11 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		allowDomains      stringSliceFlag
 		extraPaths        stringSliceFlag
 		autoToolchainsVal bool
+		sleepVal          bool
+		dryRunVal         bool
+		retryFailedVal    bool
+		skillVal          bool
+		memoryVal         bool
 	)
 
 	fs := flag.NewFlagSet("bob", flag.ContinueOnError)
@@ -97,16 +109,16 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	fs.Var(&extraPaths, "extra-path", "Extra host directory to mount read-only and add to sandbox $PATH (repeatable)")
 	fs.BoolVar(&autoToolchainsVal, "auto-toolchains", false, "Automatically discover host toolchains (e.g. mise, pyenv, cargo) and mount read-only")
 	fs.BoolVar(&autoToolchainsVal, "discover-toolchains", false, "Alias for --auto-toolchains")
+	fs.BoolVar(&sleepVal, "sleep", false, "Run Phase 2 non-parametric sleep consolidation and maintenance on local dm_cli.db and exit")
+	fs.BoolVar(&dryRunVal, "dry-run", false, "With --sleep, inspect local dm_cli.db read-only without writing or calling an LLM")
+	fs.BoolVar(&retryFailedVal, "retry-failed", false, "With --sleep, reset failed consolidation trajectories for retry")
+	fs.BoolVar(&skillVal, "skill", false, "Manage local CLI skills in dm_cli.db (list|show|approve|reject|disable|enable|archive|delete)")
+	fs.BoolVar(&memoryVal, "memory", false, "Manage local CLI memories in dm_cli.db (list|show|approve|reject|forget)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
-	}
-
-	if len(fs.Args()) > 0 {
-		_, _ = fmt.Fprintf(stderr, "Error: unexpected argument %q\n", fs.Args()[0])
 		return 2
 	}
 
@@ -145,6 +157,16 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			visited["extra-path"] = true
 		case "auto-toolchains", "discover-toolchains":
 			visited["auto-toolchains"] = true
+		case "sleep":
+			visited["sleep"] = true
+		case "dry-run":
+			visited["dry-run"] = true
+		case "retry-failed":
+			visited["retry-failed"] = true
+		case "skill":
+			visited["skill"] = true
+		case "memory":
+			visited["memory"] = true
 		}
 	})
 
@@ -172,6 +194,53 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		}
 		_, _ = fmt.Fprintf(stdout, "Initialized configuration template at %s\n", targetPath)
 		return 0
+	}
+
+	sleepMode := visited["sleep"] && sleepVal
+	skillMode := visited["skill"] && skillVal
+	memoryMode := visited["memory"] && memoryVal
+
+	if visited["dry-run"] && dryRunVal && !sleepMode {
+		_, _ = fmt.Fprintln(stderr, "Error: --dry-run can only be used with --sleep")
+		return 2
+	}
+	if visited["retry-failed"] && retryFailedVal && !sleepMode {
+		_, _ = fmt.Fprintln(stderr, "Error: --retry-failed can only be used with --sleep")
+		return 2
+	}
+
+	modeCount := 0
+	for _, active := range []bool{sleepMode, skillMode, memoryMode, visited["prompt"]} {
+		if active {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		_, _ = fmt.Fprintln(stderr, "Error: --sleep, --skill, --memory, and -p are mutually exclusive")
+		return 2
+	}
+
+	if sleepMode || skillMode || memoryMode {
+		if visited["mount"] || visited["sandbox"] || visited["net"] || visited["image"] ||
+			visited["allow-domain"] || visited["extra-path"] || visited["auto-toolchains"] ||
+			visited["max-iterations"] || visited["model"] {
+			_, _ = fmt.Fprintln(stderr, "Error: --sleep, --skill, and --memory cannot be combined with -p or sandbox/model execution flags")
+			return 2
+		}
+		if sleepMode && len(fs.Args()) > 0 {
+			_, _ = fmt.Fprintf(stderr, "Error: unexpected argument %q\n", fs.Args()[0])
+			return 2
+		}
+		if visited["timeout"] && timeoutVal <= 0 {
+			_, _ = fmt.Fprintln(stderr, "Error: --timeout must be greater than 0")
+			return 2
+		}
+		return runLocalManagementMode(configVal, visited["config"], verboseVal, timeoutVal, sleepMode, dryRunVal, retryFailedVal, skillMode, fs.Args(), stdout, stderr)
+	}
+
+	if len(fs.Args()) > 0 {
+		_, _ = fmt.Fprintf(stderr, "Error: unexpected argument %q\n", fs.Args()[0])
+		return 2
 	}
 
 	// 3. Validate prompt presence
@@ -519,4 +588,216 @@ func readAllWithContext(ctx context.Context, r io.Reader, limit int64) ([]byte, 
 	case res := <-ch:
 		return res.data, res.err
 	}
+}
+
+func runLocalManagementMode(
+	configPath string,
+	hasConfigFlag bool,
+	verbose bool,
+	timeout time.Duration,
+	sleepMode bool,
+	dryRun bool,
+	retryFailed bool,
+	skillMode bool,
+	posArgs []string,
+	stdout io.Writer,
+	stderr io.Writer,
+) int {
+	cfgPath := configPath
+	if !hasConfigFlag || cfgPath == "" {
+		defaultCfg, _, _ := config.DefaultPaths()
+		cfgPath = defaultCfg
+	}
+
+	cfg, err := config.LoadFromFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "Error: configuration file not found at %s. Run 'bob --init-config' to create one.\n", cfgPath)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "Error loading configuration: %v\n", err)
+		}
+		return 2
+	}
+
+	logLevel := slog.LevelWarn
+	if verbose {
+		logLevel = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: logLevel}))
+	slog.SetDefault(logger)
+
+	sigCtx, stopSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignal()
+
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancelTimeout := context.WithTimeout(sigCtx, timeout)
+	defer cancelTimeout()
+
+	subcmd := ""
+	var subArgs []string
+	if len(posArgs) > 0 {
+		subcmd = posArgs[0]
+		subArgs = posArgs[1:]
+	}
+
+	var embedder cortexdb.Embedder
+	needsLiveEmbedder := sleepMode && !dryRun
+	if !sleepMode {
+		switch strings.ToLower(strings.TrimSpace(subcmd)) {
+		case "approve", "enable":
+			needsLiveEmbedder = true
+		}
+	}
+	if needsLiveEmbedder {
+		var embErr error
+		embedder, embErr = bootstrap.ResolveManagementEmbedder(cfg, nil)
+		if embErr != nil {
+			_, _ = fmt.Fprintf(stderr, "Error initializing embedder: %v\n", embErr)
+			return 2
+		}
+	}
+
+	memMgr := memory.NewManager(cfg, embedder)
+	defer func() {
+		if closeErr := memMgr.Close(); closeErr != nil {
+			slog.Warn("failed to close memory manager", "error", closeErr)
+		}
+	}()
+
+	sp := agentstore.NewMemoryStoreProvider(memMgr, cfg.DataDir)
+
+	if sleepMode {
+		if err := cfg.ValidateSleep(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error: invalid sleep configuration: %v\n", err)
+			return 2
+		}
+
+		var proposer sleep.Proposer
+		if !dryRun {
+			llmProposer, propErr := sleep.NewLLMProposer(cfg, nil)
+			if propErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error initializing sleep proposer: %v\n", propErr)
+				return 2
+			}
+			proposer = llmProposer
+			if cfg.SleepCrossOriginPrivateBlocked() {
+				slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+					"proposer_origin", cfg.SleepProposerOrigin(),
+				)
+			}
+		}
+
+		adapter := bootstrap.NewSleepTargetAdapter(sp)
+		engine := sleep.NewEngine(cfg, adapter, proposer)
+		target := sleep.ChatTarget{
+			FrontendID:  "cli",
+			ChatID:      "cli",
+			IsDM:        true,
+			DBPath:      sp.DBPath("cli", true),
+			KnownActors: []string{"local"},
+		}
+		runCtx := ctx
+		if cfg.SleepChatTimeout > 0 {
+			var cancelRun context.CancelFunc
+			runCtx, cancelRun = context.WithTimeout(ctx, cfg.SleepChatTimeout)
+			defer cancelRun()
+		}
+		rep, runErr := engine.RunChat(runCtx, target, sleep.RunOptions{
+			Trigger:     sleep.TriggerCLI,
+			ActorID:     "local",
+			DryRun:      dryRun,
+			RetryFailed: retryFailed,
+		})
+		if runErr != nil {
+			_, _ = fmt.Fprintf(stderr, "Error running sleep: %v\n", runErr)
+			return 1
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error encoding sleep report: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	kStore, err := sp.GetKnowledgeStore(ctx, "cli", true)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "Error opening CLI knowledge store: %v\n", err)
+		return 1
+	}
+	indexer, idxErr := sp.GetKnowledgeIndexer(ctx, "cli", true)
+	if idxErr != nil {
+		slog.Warn("knowledge indexer unavailable for CLI command", "error", idxErr)
+	}
+
+	cmdName := "memory"
+	if skillMode {
+		cmdName = "skill"
+	}
+
+	req := commands.Request{
+		Session: agentapi.SessionRef{
+			FrontendID: "cli",
+			SessionID:  "cli",
+			ScopeID:    "cli",
+			IsDM:       true,
+		},
+		Actor:      agentapi.Actor{ID: "local"},
+		ActorName:  "local",
+		IsDirect:   true,
+		Command:    cmdName,
+		Subcommand: subcmd,
+		Args:       subArgs,
+		RawText:    strings.TrimSpace(cmdName + " " + strings.Join(posArgs, " ")),
+	}
+
+	allowLocal := commands.AuthorizerFunc(func(context.Context, agentapi.SessionRef, agentapi.Actor, string, string) error {
+		return nil
+	})
+
+	var res commands.Result
+	if skillMode {
+		h := commands.NewSkillHandler(kStore, indexer, allowLocal, "")
+		h.SetSleepProvenanceLookup(commands.SleepProvenanceLookupFunc(func(lookupCtx context.Context, versionID string) (*commands.SleepProposalProvenance, bool, error) {
+			rawDB, dbErr := sp.GetRawDB(lookupCtx, "cli", true)
+			if dbErr != nil {
+				return nil, false, dbErr
+			}
+			prov, ok, lookupErr := sleep.LookupProposalProvenance(lookupCtx, rawDB, versionID)
+			if lookupErr != nil || !ok || prov == nil {
+				return nil, ok, lookupErr
+			}
+			out := &commands.SleepProposalProvenance{
+				ProposalID: prov.ProposalID,
+				SleepRunID: prov.SleepRunID,
+				Action:     prov.Action,
+				Rationale:  prov.Rationale,
+				CreatedAt:  prov.CreatedAt,
+			}
+			for _, src := range prov.SourceTrajectories {
+				out.SourceTrajectories = append(out.SourceTrajectories, commands.SleepSourceRef{
+					ID:       src.ID,
+					Revision: src.Revision,
+				})
+			}
+			return out, true, nil
+		}))
+		res, err = h.Handle(ctx, req)
+	} else {
+		h := commands.NewMemoryHandler(kStore, indexer, allowLocal, "")
+		res, err = h.Handle(ctx, req)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	if strings.HasPrefix(res.Reply, "⚠️") {
+		_, _ = fmt.Fprintln(stderr, res.Reply)
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, res.Reply)
+	return 0
 }

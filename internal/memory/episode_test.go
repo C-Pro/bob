@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -585,4 +586,348 @@ func TestUTF8SafeEpisodeSummaryTruncation(t *testing.T) {
 
 	assert.True(t, utf8.ValidString(ep.Summary), "episode summary must remain valid UTF-8 after truncation")
 	assert.True(t, utf8.ValidString(ep.FormatNavigationEntry()), "formatted navigation entry must remain valid UTF-8")
+}
+
+func TestPruneStaleEpisodes_DeduplicationRetentionAndImmutability(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.Config{DataDir: tempDir, EmbeddingModel: "none"}
+	mgr := NewManager(cfg, nil)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldTime := now.AddDate(0, 0, -100).Unix()
+	recentTime := now.AddDate(0, 0, -5).Unix()
+
+	// 1. Index a real raw chunk + episode (seq 1..2, recent) to guarantee chunk_* and watermark exist.
+	require.NoError(t, mgr.IndexMessages(ctx, "dm_prune", true, []MessageToStore{
+		{Seq: 1, Timestamp: recentTime, ChatID: "dm_prune", UserID: "u1", SenderName: "Alice", Role: "user", Content: "Raw immutable conversation line one."},
+		{Seq: 2, Timestamp: recentTime + 1, ChatID: "dm_prune", UserID: "u1", SenderName: "Alice", Role: "user", Content: "Raw immutable conversation line two."},
+	}))
+
+	db, err := mgr.GetDB(ctx, "dm_prune", true)
+	require.NoError(t, err)
+	rawDB := db.SQL()
+
+	// Helper to save an episode directly via saveEpisode.
+	insertEp := func(ep Episode) {
+		require.NoError(t, mgr.saveEpisode(ctx, db, ep))
+	}
+
+	// Duplicate pair sharing (chat_id="dm_prune", chat_type="dm", thread_id="th1", 10..20).
+	insertEp(Episode{
+		ID: "ep_dup_old", ChatID: "dm_prune", ChatType: "dm", ThreadID: "th1",
+		StartSeq: 10, EndSeq: 20, StartTime: recentTime - 20, EndTime: recentTime - 10,
+		Participants: []string{"Alice"}, TopicTags: []string{"dup"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "old duplicate", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: true, CreatedAt: 100,
+	})
+	insertEp(Episode{
+		ID: "ep_dup_new", ChatID: "dm_prune", ChatType: "dm", ThreadID: "th1",
+		StartSeq: 10, EndSeq: 20, StartTime: recentTime - 20, EndTime: recentTime - 10,
+		Participants: []string{"Alice"}, TopicTags: []string{"dup"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "new duplicate", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: true, CreatedAt: 200,
+	})
+	// Distinct thread_id -> NOT a duplicate.
+	insertEp(Episode{
+		ID: "ep_distinct_thread", ChatID: "dm_prune", ChatType: "dm", ThreadID: "th2",
+		StartSeq: 10, EndSeq: 20, StartTime: recentTime - 20, EndTime: recentTime - 10,
+		Participants: []string{"Alice"}, TopicTags: []string{"thread2"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "distinct thread", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: true, CreatedAt: 150,
+	})
+	// Expired completed model-derived episode -> MUST be pruned.
+	insertEp(Episode{
+		ID: "ep_expired_done", ChatID: "dm_prune", ChatType: "dm", ThreadID: "",
+		StartSeq: 30, EndSeq: 40, StartTime: oldTime - 10, EndTime: oldTime,
+		Participants: []string{"Alice"}, TopicTags: []string{"expiredtoken"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "very old completed episode expiredtoken", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: true, CreatedAt: oldTime,
+	})
+	// Expired ongoing episode -> MUST NOT be pruned.
+	insertEp(Episode{
+		ID: "ep_expired_ongoing", ChatID: "dm_prune", ChatType: "dm", ThreadID: "",
+		StartSeq: 41, EndSeq: 50, StartTime: oldTime - 10, EndTime: oldTime,
+		Participants: []string{"Alice"}, TopicTags: []string{"ongoing"}, TaskStatus: EpisodeStatusOngoing,
+		Summary: "old ongoing episode", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: true, CreatedAt: oldTime,
+	})
+	// Expired human/non-model-derived episode (model_derived = 0) -> MUST NOT be pruned.
+	insertEp(Episode{
+		ID: "ep_expired_manual", ChatID: "dm_prune", ChatType: "dm", ThreadID: "",
+		StartSeq: 51, EndSeq: 60, StartTime: oldTime - 10, EndTime: oldTime,
+		Participants: []string{"Alice"}, TopicTags: []string{"manual"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "old manual episode", SourceChunkIDs: []string{"chunk_dm_prune_1_2"}, ModelDerived: false, CreatedAt: oldTime,
+	})
+
+	report, err := mgr.PruneStaleEpisodes(ctx, "dm_prune", true, EpisodePruneOptions{
+		RetentionDays: 90,
+		Now:           now,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.DuplicatesPruned)
+	assert.Equal(t, 1, report.ExpiredPruned)
+
+	// Verify kept episodes.
+	eps, err := mgr.ListEpisodes(ctx, "dm_prune", true)
+	require.NoError(t, err)
+	gotIDs := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		gotIDs = append(gotIDs, ep.ID)
+	}
+	assert.NotContains(t, gotIDs, "ep_dup_old")
+	assert.NotContains(t, gotIDs, "ep_expired_done")
+	assert.Contains(t, gotIDs, "ep_dup_new")
+	assert.Contains(t, gotIDs, "ep_distinct_thread")
+	assert.Contains(t, gotIDs, "ep_expired_ongoing")
+	assert.Contains(t, gotIDs, "ep_expired_manual")
+
+	// Verify CortexDB messages and FTS5 triggers deleted episode:ep_dup_old and episode:ep_expired_done.
+	var msgCnt int
+	err = rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE id IN ('episode:ep_dup_old', 'episode:ep_expired_done')").Scan(&msgCnt)
+	require.NoError(t, err)
+	assert.Equal(t, 0, msgCnt)
+
+	var ftsCnt int
+	err = rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'expiredtoken'").Scan(&ftsCnt)
+	require.NoError(t, err)
+	assert.Equal(t, 0, ftsCnt)
+
+	// Verify raw chunk_* and watermark remain 100% intact.
+	var chunkCnt int
+	err = rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE session_id = 'memory:global:default' AND id LIKE 'chunk_%'").Scan(&chunkCnt)
+	require.NoError(t, err)
+	assert.Equal(t, 1, chunkCnt)
+
+	wm, err := mgr.GetWatermark(ctx, "dm_prune", true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), wm)
+}
+
+func TestPruneStaleEpisodes_EmptySessionCleanup(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.Config{DataDir: tempDir, EmbeddingModel: "none"}
+	mgr := NewManager(cfg, nil)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldTime := now.AddDate(0, 0, -120).Unix()
+
+	db, err := mgr.GetDB(ctx, "dm_cleanup", true)
+	require.NoError(t, err)
+
+	require.NoError(t, mgr.saveEpisode(ctx, db, Episode{
+		ID: "ep_only_old", ChatID: "dm_cleanup", ChatType: "dm",
+		StartSeq: 1, EndSeq: 2, StartTime: oldTime - 5, EndTime: oldTime,
+		Participants: []string{"Bob"}, TopicTags: []string{"old"}, TaskStatus: EpisodeStatusCompleted,
+		Summary: "only episode", SourceChunkIDs: []string{}, ModelDerived: true, CreatedAt: oldTime,
+	}))
+
+	report, err := mgr.PruneStaleEpisodes(ctx, "dm_cleanup", true, EpisodePruneOptions{
+		RetentionDays: 30,
+		Now:           now,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.ExpiredPruned)
+
+	var sessCnt int
+	err = db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id = 'memory:global:episode'").Scan(&sessCnt)
+	require.NoError(t, err)
+	assert.Equal(t, 0, sessCnt, "empty episode session should be cleaned up")
+}
+
+func TestPruneStaleEpisodes_CrossManagerRaceSafety(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.Config{DataDir: tempDir, EmbeddingModel: "none"}
+
+	mgr1 := NewManager(cfg, nil)
+	defer func() { _ = mgr1.Close() }()
+	mgr2 := NewManager(cfg, nil)
+	defer func() { _ = mgr2.Close() }()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldTime := now.AddDate(0, 0, -120).Unix()
+
+	// Seed raw chunk via mgr1.
+	require.NoError(t, mgr1.IndexMessages(ctx, "dm_race", true, []MessageToStore{
+		{Seq: 1, Timestamp: now.Unix(), ChatID: "dm_race", UserID: "u1", SenderName: "Alice", Role: "user", Content: "Keep this chunk forever"},
+	}))
+
+	db1, err := mgr1.GetDB(ctx, "dm_race", true)
+	require.NoError(t, err)
+	db2, err := mgr2.GetDB(ctx, "dm_race", true)
+	require.NoError(t, err)
+
+	// Seed 15 old episodes so pruning and concurrent saveEpisode overlap across two separate DB connections.
+	for i := 0; i < 15; i++ {
+		require.NoError(t, mgr1.saveEpisode(ctx, db1, Episode{
+			ID: fmt.Sprintf("ep_old_%d", i), ChatID: "dm_race", ChatType: "dm",
+			StartSeq: int64(10 + i*2), EndSeq: int64(11 + i*2),
+			StartTime: oldTime - 10, EndTime: oldTime,
+			Participants: []string{"Alice"}, TopicTags: []string{"race"}, TaskStatus: EpisodeStatusCompleted,
+			Summary: fmt.Sprintf("old %d", i), SourceChunkIDs: []string{"chunk_dm_race_1_1"}, ModelDerived: true, CreatedAt: oldTime,
+		}))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, pErr := mgr1.PruneStaleEpisodes(ctx, "dm_race", true, EpisodePruneOptions{RetentionDays: 30, Now: now})
+		errs <- pErr
+	}()
+	go func() {
+		defer wg.Done()
+		// Concurrently refresh ep_old_0 to ongoing & recent end_time via second connection.
+		sErr := mgr2.saveEpisode(ctx, db2, Episode{
+			ID: "ep_old_0", ChatID: "dm_race", ChatType: "dm",
+			StartSeq: 10, EndSeq: 11,
+			StartTime: now.Unix() - 10, EndTime: now.Unix(),
+			Participants: []string{"Alice"}, TopicTags: []string{"race"}, TaskStatus: EpisodeStatusOngoing,
+			Summary: "refreshed ongoing", SourceChunkIDs: []string{"chunk_dm_race_1_1"}, ModelDerived: true, CreatedAt: now.Unix(),
+		})
+		errs <- sErr
+	}()
+
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+
+	// Verify raw chunk and watermark are untouched.
+	var chunkCnt int
+	err = db1.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE session_id = 'memory:global:default' AND id LIKE 'chunk_%'").Scan(&chunkCnt)
+	require.NoError(t, err)
+	assert.Equal(t, 1, chunkCnt)
+
+	wm, err := mgr1.GetWatermark(ctx, "dm_race", true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), wm)
+}
+
+type pausingTestEmbedder struct {
+	onEmbed func(ctx context.Context) error
+}
+
+func (e *pausingTestEmbedder) Dim() int { return 4 }
+
+func (e *pausingTestEmbedder) Embed(ctx context.Context, _ string) ([]float32, error) {
+	if e.onEmbed != nil {
+		if err := e.onEmbed(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return []float32{0.1, 0.2, 0.3, 0.4}, nil
+}
+
+func (e *pausingTestEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		v, err := e.Embed(ctx, texts[i])
+		if err != nil {
+			return nil, err
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+func TestPruneStaleEpisodes_WriterInterleaveSerializedAcrossManagers(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		retainExisting bool
+	}{
+		{name: "retained_session", retainExisting: true},
+		{name: "empty_session", retainExisting: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			cfg := &config.Config{DataDir: tempDir, EmbeddingModel: "none"}
+
+			inEmbed := make(chan struct{})
+			releaseEmbed := make(chan struct{})
+			writerEmb := &pausingTestEmbedder{
+				onEmbed: func(ctx context.Context) error {
+					select {
+					case <-inEmbed:
+					default:
+						close(inEmbed)
+					}
+					select {
+					case <-releaseEmbed:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+
+			mgrWriter := NewManager(cfg, writerEmb)
+			defer func() { _ = mgrWriter.Close() }()
+			mgrPruner := NewManager(cfg, nil)
+			defer func() { _ = mgrPruner.Close() }()
+
+			ctx := context.Background()
+			now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			oldTime := now.AddDate(0, 0, -120).Unix()
+
+			dbW, err := mgrWriter.GetDB(ctx, "dm_interleave", true)
+			require.NoError(t, err)
+			dbP, err := mgrPruner.GetDB(ctx, "dm_interleave", true)
+			require.NoError(t, err)
+
+			if tc.retainExisting {
+				require.NoError(t, mgrPruner.saveEpisode(ctx, dbP, Episode{
+					ID: "ep_keep", ChatID: "dm_interleave", ChatType: "dm",
+					StartSeq: 1, EndSeq: 2, StartTime: now.Unix() - 10, EndTime: now.Unix(),
+					Participants: []string{"Alice"}, TopicTags: []string{"keep"}, TaskStatus: EpisodeStatusCompleted,
+					Summary: "recent episode", SourceChunkIDs: []string{}, ModelDerived: true, CreatedAt: now.Unix(),
+				}))
+			}
+
+			writerDone := make(chan error, 1)
+			go func() {
+				writerDone <- mgrWriter.saveEpisode(ctx, dbW, Episode{
+					ID: "ep_target", ChatID: "dm_interleave", ChatType: "dm",
+					StartSeq: 10, EndSeq: 20, StartTime: oldTime - 10, EndTime: oldTime,
+					Participants: []string{"Alice"}, TopicTags: []string{"target"}, TaskStatus: EpisodeStatusCompleted,
+					Summary: "expired target", SourceChunkIDs: []string{}, ModelDerived: true, CreatedAt: oldTime,
+				})
+			}()
+
+			select {
+			case <-inEmbed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for writer embedding")
+			}
+
+			pruneDone := make(chan error, 1)
+			go func() {
+				_, pErr := mgrPruner.PruneStaleEpisodes(ctx, "dm_interleave", true, EpisodePruneOptions{
+					RetentionDays: 30,
+					Now:           now,
+				})
+				pruneDone <- pErr
+			}()
+
+			// Pruner must remain blocked by the cross-manager episode flock while writer is inside embedding.
+			select {
+			case pErr := <-pruneDone:
+				t.Fatalf("expected pruner to serialize behind active writer, finished early with err=%v", pErr)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			close(releaseEmbed)
+
+			require.NoError(t, <-writerDone)
+			require.NoError(t, <-pruneDone)
+
+			var epCnt, msgCnt int
+			require.NoError(t, dbP.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM memory_episodes WHERE id = 'ep_target'").Scan(&epCnt))
+			require.NoError(t, dbP.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE id = 'episode:ep_target'").Scan(&msgCnt))
+			assert.Equal(t, 0, epCnt)
+			assert.Equal(t, 0, msgCnt, "pruned episode must never leave an orphan index row")
+		})
+	}
 }

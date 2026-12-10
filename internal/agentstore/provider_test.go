@@ -649,3 +649,52 @@ func TestMemoryStoreProvider_DBPath_And_LookupRunStatus(t *testing.T) {
 	assert.False(t, found)
 	assert.Empty(t, status)
 }
+
+func TestMemoryStoreProvider_MaintainKnowledgeChat(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.Config{DataDir: tempDir, EmbeddingModel: "none"}
+	memMgr := memory.NewManager(cfg, nil)
+	defer func() { _ = memMgr.Close() }()
+
+	provider := NewMemoryStoreProvider(memMgr, tempDir)
+	ctx := context.Background()
+
+	// Townhall is a safe no-op.
+	thRes, err := provider.MaintainKnowledgeChat(ctx, "townhall", false, "", 50)
+	require.NoError(t, err)
+	assert.True(t, thRes.EOF)
+	assert.Equal(t, 0, thRes.EnqueuedOrphans)
+
+	// DM chat indexes a memory, then orphans it directly in SQL, and MaintainKnowledgeChat cleans it up.
+	kStore, err := provider.GetKnowledgeStore(ctx, "dm_maint", true)
+	require.NoError(t, err)
+	idx, err := provider.GetKnowledgeIndexer(ctx, "dm_maint", true)
+	require.NoError(t, err)
+
+	item, ver, err := kStore.ProposeMemory(ctx, &knowledge.KnowledgeItem{
+		ChatID: "dm_maint",
+		UserID: "u_maint",
+	}, &knowledge.MemoryVersion{
+		Type:       knowledge.MemoryTypeFact,
+		Content:    "Maintain test memory",
+		Confidence: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, ver.ID, "u_maint"))
+	require.NoError(t, idx.IndexVersion(ctx, ver.ID))
+
+	// Orphan it by archiving item directly.
+	_, err = kStore.DB().ExecContext(ctx, "UPDATE knowledge_items SET status = 'archived', active_version_id = NULL WHERE id = ?", item.ID)
+	require.NoError(t, err)
+
+	res, err := provider.MaintainKnowledgeChat(ctx, "dm_maint", true, "", 50)
+	require.NoError(t, err)
+	assert.True(t, res.EOF)
+	assert.Equal(t, 1, res.EnqueuedOrphans)
+	assert.Equal(t, 1, res.Reconciled)
+
+	var msgCount int
+	err = kStore.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE id = ?", ver.ID).Scan(&msgCount)
+	require.NoError(t, err)
+	assert.Equal(t, 0, msgCount)
+}

@@ -67,9 +67,9 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 		INSERT INTO fsm_runs (
 			id, chat_id, user_id, is_dm, frontend_id, scope_id, model, execution_kind,
 			fsm_type, status, current_state,
-			iteration, max_iterations, wait_cycles, context_json, result_json,
+			iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
 			error_text, resume_at, version, source_message_seq, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	var resumeAt sql.NullInt64
@@ -84,7 +84,7 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 	_, err := s.db.ExecContext(ctx, query,
 		run.ID, run.ChatID, run.UserID, isDMInt, run.FrontendID, run.ScopeID, run.Model, string(run.ExecutionKind),
 		string(run.FSMType), string(run.Status), string(run.CurrentState),
-		run.Iteration, run.MaxIterations, run.WaitCycles, run.ContextJSON, run.ResultJSON,
+		run.Iteration, run.MaxIterations, run.WaitCycles, run.ContextJSON, run.PromotedContextJSON, run.ResultJSON,
 		run.ErrorText, resumeAt, run.Version, sourceMsgSeq, run.CreatedAt, run.UpdatedAt,
 	)
 	if err != nil {
@@ -101,7 +101,7 @@ type rowScanner interface {
 
 const runSelectColumns = `id, chat_id, user_id, is_dm, frontend_id, scope_id, model, execution_kind,
        fsm_type, status, current_state,
-       iteration, max_iterations, wait_cycles, context_json, result_json,
+       iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
        error_text, resume_at, version, source_message_seq, created_at, updated_at`
 
 func scanRun(scanner rowScanner) (*FSMRun, error) {
@@ -111,13 +111,13 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	var fsmType, status, currentState string
 	var resumeAt sql.NullInt64
 	var sourceMsgSeq sql.NullInt64
-	var resultJSON, errorText sql.NullString
+	var promotedContextJSON, resultJSON, errorText sql.NullString
 
 	err := scanner.Scan(
 		&run.ID, &run.ChatID, &run.UserID, &isDMInt,
 		&run.FrontendID, &run.ScopeID, &run.Model, &executionKind,
 		&fsmType, &status, &currentState,
-		&run.Iteration, &run.MaxIterations, &run.WaitCycles, &run.ContextJSON, &resultJSON,
+		&run.Iteration, &run.MaxIterations, &run.WaitCycles, &run.ContextJSON, &promotedContextJSON, &resultJSON,
 		&errorText, &resumeAt, &run.Version, &sourceMsgSeq, &run.CreatedAt, &run.UpdatedAt,
 	)
 	if err != nil {
@@ -129,6 +129,9 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	run.FSMType = FSMType(fsmType)
 	run.Status = RunStatus(status)
 	run.CurrentState = RunState(currentState)
+	if promotedContextJSON.Valid {
+		run.PromotedContextJSON = promotedContextJSON.String
+	}
 	if resultJSON.Valid {
 		run.ResultJSON = resultJSON.String
 	}
@@ -194,23 +197,23 @@ func (s *Store) UpdateRunState(ctx context.Context, run *FSMRun) error {
 	if isDirty {
 		query := `
 			UPDATE fsm_runs
-			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?, context_json = ?,
+			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?, context_json = ?, promoted_context_json = ?,
 			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?, version = ?, updated_at = ?
 			WHERE id = ? AND version = ?
 		`
 		res, err = s.db.ExecContext(ctx, query,
-			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles, run.ContextJSON,
+			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles, run.ContextJSON, run.PromotedContextJSON,
 			run.ResultJSON, run.ErrorText, resumeAt, isDMInt, newVersion, now, run.ID, oldVersion,
 		)
 	} else {
 		query := `
 			UPDATE fsm_runs
-			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?,
+			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?, promoted_context_json = ?,
 			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?, version = ?, updated_at = ?
 			WHERE id = ? AND version = ?
 		`
 		res, err = s.db.ExecContext(ctx, query,
-			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles,
+			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles, run.PromotedContextJSON,
 			run.ResultJSON, run.ErrorText, resumeAt, isDMInt, newVersion, now, run.ID, oldVersion,
 		)
 	}

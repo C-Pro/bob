@@ -312,6 +312,16 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		_ = store.UpdateRun(ctx, run)
 		return err
 	}
+	if store != nil {
+		changed, syncErr := syncRunToolAvailability(run, binding)
+		if syncErr != nil {
+			slog.Warn("failed to sync promoted tool availability", "run_id", run.ID, "error", syncErr)
+		} else if changed {
+			if updateErr := store.UpdateRun(ctx, run); updateErr != nil {
+				return updateErr
+			}
+		}
+	}
 
 	messages, err := r.buildChatMessages(ctx, run, store)
 	if err != nil {
@@ -332,7 +342,7 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		Tools:    tools,
 	}
 
-	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	resp, err := r.requestAssistantTurn(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -356,6 +366,9 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 	}
 
 	assistantMsg := resp.Choices[0].Message
+	if strings.TrimSpace(assistantMsg.Content) == "" && len(assistantMsg.ToolCalls) == 0 {
+		assistantMsg.Content = assistantMsg.Refusal
+	}
 
 	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "loop", assistantMsg.Content, assistantMsg.ReasoningContent, assistantMsg.ToolCalls); evErr == nil {
 		_ = store.RecordEvent(ctx, ev)
@@ -419,6 +432,87 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 	run.Iteration++
 	run.CurrentState = StatePrepareSteps
 	return store.UpdateRun(ctx, run)
+}
+
+func (r *ToolLoopRunner) requestAssistantTurn(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("llm returned no response")
+	}
+	if len(resp.Choices) == 0 {
+		return resp, nil
+	}
+
+	retryHint := assistantTurnRetryHint(resp.Choices[0].Message, req.Tools)
+	if retryHint == "" {
+		return resp, nil
+	}
+
+	retryMessages := append([]openai.ChatCompletionMessage(nil), req.Messages...)
+	req.Messages = append(retryMessages, openai.ChatCompletionMessage{
+		Role: openai.ChatMessageRoleUser, Content: retryHint,
+	})
+	resp, err = r.llmClient.CreateChatCompletion(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("llm returned no response")
+	}
+	if len(resp.Choices) == 0 {
+		return resp, nil
+	}
+	if assistantTurnRetryHint(resp.Choices[0].Message, req.Tools) != "" {
+		return nil, errors.New("llm returned another empty or malformed response after retry")
+	}
+	return resp, nil
+}
+
+func assistantTurnRetryHint(msg openai.ChatCompletionMessage, schemas []openai.Tool) string {
+	if len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.Refusal) == "" {
+		if len(schemas) == 0 {
+			return "The previous response was empty. Provide a concise visible final answer."
+		}
+		return "The previous response was empty. Provide a visible answer or use the structured tool-call interface."
+	}
+	if len(msg.ToolCalls) == 0 {
+		return ""
+	}
+
+	advertised := make(map[string]bool, len(schemas))
+	for _, schema := range schemas {
+		if schema.Function != nil {
+			advertised[schema.Function.Name] = true
+		}
+	}
+	instruction := ""
+	for _, call := range msg.ToolCalls {
+		name := call.Function.Name
+		if !advertised[name] {
+			prefix := strings.TrimSpace(name)
+			if index := strings.IndexAny(prefix, "=<> \t\r\n"); index >= 0 {
+				prefix = prefix[:index]
+			}
+			if prefix == name || !advertised[prefix] {
+				return "" // Leave authorization failures to the tool binding.
+			}
+			instruction = "a malformed function name"
+			continue
+		}
+
+		args := strings.TrimSpace(call.Function.Arguments)
+		if args != "" && (args[0] != '{' || !json.Valid([]byte(args))) {
+			instruction = "malformed function arguments"
+		}
+	}
+	if instruction == "" {
+		return ""
+	}
+	return "Tool-call error: the previous response contained " + instruction +
+		". None of its calls ran. If tools are needed, send a fresh structured tool call with the exact advertised function name and a valid JSON object for arguments. Otherwise, provide a visible answer."
 }
 
 func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, store *Store, toolset agentapi.Toolset) error {
@@ -699,7 +793,7 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 		Tools:    nil,
 	}
 
-	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
+	resp, err := r.requestAssistantTurn(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -724,6 +818,9 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 	}
 
 	finalMsg := resp.Choices[0].Message
+	if strings.TrimSpace(finalMsg.Content) == "" {
+		finalMsg.Content = finalMsg.Refusal
+	}
 
 	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "synthesis", finalMsg.Content, finalMsg.ReasoningContent, nil); evErr == nil {
 		_ = store.RecordEvent(ctx, ev)
@@ -788,14 +885,45 @@ func (r *ToolLoopRunner) buildChatMessages(ctx context.Context, run *FSMRun, sto
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest compaction for run %s: %w", run.ID, err)
 	}
-	return reconstructChatMessages(messages, steps, latestCompaction), nil
+	promoted := collectPromotedContextEntries(run, steps)
+	return reconstructChatMessagesWithPromoted(messages, steps, latestCompaction, promoted), nil
 }
 
 func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FSMStep, latestCompaction *CompactedTaskState) []openai.ChatCompletionMessage {
+	return reconstructChatMessagesWithPromoted(messages, steps, latestCompaction, nil)
+}
+
+func formatPromotedSkillToolStub(payload loadedSkillPayload) string {
+	stub, err := json.Marshal(map[string]string{
+		"status":     "loaded",
+		"item_id":    payload.ItemID,
+		"version_id": payload.VersionID,
+		"name":       payload.Name,
+		"note":       "Skill instructions are pinned verbatim in the [Promoted Active Context] prefix above.",
+	})
+	if err != nil {
+		return fmt.Sprintf(`{"status":"loaded","item_id":%q}`, payload.ItemID)
+	}
+	return string(stub)
+}
+
+func reconstructChatMessagesWithPromoted(
+	messages []openai.ChatCompletionMessage,
+	steps []FSMStep,
+	latestCompaction *CompactedTaskState,
+	promoted []PromotedContextEntry,
+) []openai.ChatCompletionMessage {
 	stepsByCallID := make(map[string]FSMStep, len(steps))
 	for _, s := range steps {
 		if s.ToolCallID != "" {
 			stepsByCallID[s.ToolCallID] = s
+		}
+	}
+
+	promotedSkillVersions := make(map[string]string, len(promoted))
+	for _, entry := range promoted {
+		if entry.Kind == "skill" && strings.HasPrefix(entry.Key, "skill:") {
+			promotedSkillVersions[strings.TrimPrefix(entry.Key, "skill:")] = entry.Version
 		}
 	}
 
@@ -813,10 +941,21 @@ func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FS
 		compactedUpTo = latestCompaction.CompactedUpToIter
 	}
 
-	reconstructed := make([]openai.ChatCompletionMessage, 0, len(messages)+len(steps)+1)
-	compactedInserted := false
+	leadingSystemCount := 0
+	for leadingSystemCount < len(messages) && messages[leadingSystemCount].Role == openai.ChatMessageRoleSystem {
+		leadingSystemCount++
+	}
 
-	for _, m := range messages {
+	reconstructed := make([]openai.ChatCompletionMessage, 0, len(messages)+len(steps)+2)
+	compactedInserted := false
+	promotedInserted := len(promoted) == 0
+
+	for idx, m := range messages {
+		if !promotedInserted && idx == leadingSystemCount {
+			reconstructed = append(reconstructed, RenderPromotedContextMessage(promoted))
+			promotedInserted = true
+		}
+
 		// Tool responses are emitted only with their parent assistant message.
 		if m.Role == openai.ChatMessageRoleTool {
 			continue
@@ -862,11 +1001,21 @@ func reconstructChatMessages(messages []openai.ChatCompletionMessage, steps []FS
 					response.Content = formatToolStepResult(s)
 				}
 			}
+			if s, exists := stepsByCallID[tc.ID]; exists {
+				if payload, isSkill := decodeLoadedSkillStep(s); isSkill {
+					if pinnedVer, ok := promotedSkillVersions[payload.ItemID]; ok && (pinnedVer == "" || pinnedVer == payload.VersionID) {
+						response.Content = formatPromotedSkillToolStub(payload)
+					}
+				}
+			}
 			reconstructed = append(reconstructed, response)
 			delete(toolResponses, tc.ID)
 		}
 	}
 
+	if !promotedInserted {
+		reconstructed = append(reconstructed, RenderPromotedContextMessage(promoted))
+	}
 	if compactedUpTo > 0 && !compactedInserted {
 		reconstructed = append(reconstructed, RenderCompactedStateMessage(latestCompaction))
 	}

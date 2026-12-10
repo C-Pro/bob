@@ -92,9 +92,10 @@ type FSMRun struct {
 	CurrentState     RunState               `json:"current_state"`
 	Iteration        int                    `json:"iteration"`
 	MaxIterations    int                    `json:"max_iterations"`
-	WaitCycles       int                    `json:"wait_cycles"`
-	ContextJSON      string                 `json:"context_json"`
-	ResultJSON       string                 `json:"result_json"`
+	WaitCycles          int    `json:"wait_cycles"`
+	ContextJSON         string `json:"context_json"`
+	PromotedContextJSON string `json:"promoted_context_json,omitempty"`
+	ResultJSON          string `json:"result_json"`
 	ErrorText        string                 `json:"error_text"`
 	ResumeAt         *int64                 `json:"resume_at"` // Unix timestamp in seconds; nil if not waiting
 	Version          int                    `json:"version"`

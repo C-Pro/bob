@@ -12,12 +12,49 @@ import (
 	"bob/internal/models"
 )
 
+// SleepSourceRef identifies a source trajectory ID and revision cited by a sleep proposal.
+type SleepSourceRef struct {
+	ID       string
+	Revision int
+}
+
+// SleepProposalProvenance captures sleep proposal metadata associated with a skill version.
+type SleepProposalProvenance struct {
+	ProposalID         string
+	SleepRunID         string
+	Action             string
+	Rationale          string
+	SourceTrajectories []SleepSourceRef
+	CreatedAt          int64
+}
+
+// SleepProvenanceLookup resolves optional sleep proposal provenance for a staged skill version ID.
+type SleepProvenanceLookup interface {
+	LookupProposalProvenance(ctx context.Context, versionID string) (*SleepProposalProvenance, bool, error)
+}
+
+// SleepProvenanceLookupFunc adapts a function to the SleepProvenanceLookup interface.
+type SleepProvenanceLookupFunc func(ctx context.Context, versionID string) (*SleepProposalProvenance, bool, error)
+
+// LookupProposalProvenance invokes f(ctx, versionID).
+func (f SleepProvenanceLookupFunc) LookupProposalProvenance(ctx context.Context, versionID string) (*SleepProposalProvenance, bool, error) {
+	return f(ctx, versionID)
+}
+
 // SkillHandler handles /skill slash commands.
 type SkillHandler struct {
-	Store      *knowledge.Store
-	Indexer    *knowledge.Indexer
-	Authorizer Authorizer
-	BotID      string
+	Store           *knowledge.Store
+	Indexer         *knowledge.Indexer
+	Authorizer      Authorizer
+	BotID           string
+	SleepProvenance SleepProvenanceLookup
+}
+
+// SetSleepProvenanceLookup configures optional sleep proposal provenance lookup for /skill show.
+func (h *SkillHandler) SetSleepProvenanceLookup(lookup SleepProvenanceLookup) {
+	if h != nil {
+		h.SleepProvenance = lookup
+	}
 }
 
 // NewSkillHandler creates a new SkillHandler.
@@ -218,7 +255,8 @@ func (h *SkillHandler) handleShow(ctx context.Context, req Request) (Result, err
 		if ver.Status == knowledge.VersionStatusProposed {
 			ui = models.NewSkillApprovalUI(ver.ID)
 		}
-		return Result{Reply: h.formatSkillVersionDetails(ver), UI: ui}, nil
+		prov := h.lookupSleepProvenance(ctx, ver.ID)
+		return Result{Reply: h.formatSkillVersionDetails(ver, prov), UI: ui}, nil
 	}
 
 	item, err := h.Store.GetItem(ctx, itemID)
@@ -268,13 +306,67 @@ func (h *SkillHandler) handleShow(ctx context.Context, req Request) (Result, err
 		activeVer, err := h.Store.GetSkillVersion(ctx, item.ActiveVersionID)
 		if err == nil && activeVer != nil {
 			fmt.Fprintf(&b, "\n**Instructions (`%s`):**\n%s\n", activeVer.ID, FormatAdaptiveFence(activeVer.InstructionsMarkdown, "markdown"))
+			if prov := h.lookupSleepProvenance(ctx, activeVer.ID); prov != nil {
+				writeSleepProvenanceLines(&b, activeVer.ID, prov)
+			}
+		}
+	} else {
+		for i := len(vers) - 1; i >= 0; i-- {
+			sv, ok := vers[i].(*knowledge.SkillVersion)
+			if !ok {
+				continue
+			}
+			if prov := h.lookupSleepProvenance(ctx, sv.ID); prov != nil {
+				b.WriteString("\n")
+				writeSleepProvenanceLines(&b, sv.ID, prov)
+				break
+			}
 		}
 	}
 
 	return Result{Reply: b.String()}, nil
 }
 
-func (h *SkillHandler) formatSkillVersionDetails(ver *knowledge.SkillVersion) string {
+func (h *SkillHandler) lookupSleepProvenance(ctx context.Context, versionID string) *SleepProposalProvenance {
+	if h == nil || h.SleepProvenance == nil || versionID == "" {
+		return nil
+	}
+	prov, ok, err := h.SleepProvenance.LookupProposalProvenance(ctx, versionID)
+	if err != nil {
+		slog.Warn("failed to look up sleep proposal provenance", "version_id", versionID, "error", err)
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return prov
+}
+
+func writeSleepProvenanceLines(b *strings.Builder, versionID string, prov *SleepProposalProvenance) {
+	if b == nil || prov == nil {
+		return
+	}
+	if versionID != "" {
+		fmt.Fprintf(b, "• **Sleep Proposal (`%s`):** `%s` (%s)\n", versionID, prov.ProposalID, prov.Action)
+	} else {
+		fmt.Fprintf(b, "• **Sleep Proposal:** `%s` (%s)\n", prov.ProposalID, prov.Action)
+	}
+	if prov.SleepRunID != "" {
+		fmt.Fprintf(b, "• **Sleep Run ID:** `%s`\n", prov.SleepRunID)
+	}
+	if len(prov.SourceTrajectories) > 0 {
+		refs := make([]string, 0, len(prov.SourceTrajectories))
+		for _, src := range prov.SourceTrajectories {
+			refs = append(refs, fmt.Sprintf("`%s@%d`", src.ID, src.Revision))
+		}
+		fmt.Fprintf(b, "• **Source Trajectories:** %s\n", strings.Join(refs, ", "))
+	}
+	if prov.Rationale != "" {
+		fmt.Fprintf(b, "• **Sleep Rationale:** %s\n", prov.Rationale)
+	}
+}
+
+func (h *SkillHandler) formatSkillVersionDetails(ver *knowledge.SkillVersion, sleepProv *SleepProposalProvenance) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "🛠️ **Skill Version: `%s`**\n\n", ver.ID)
 	fmt.Fprintf(&b, "• **Name:** %s\n", ver.Name)
@@ -310,6 +402,9 @@ func (h *SkillHandler) formatSkillVersionDetails(ver *knowledge.SkillVersion) st
 		fmt.Fprintf(&b, "• **Reviewed At:** %s\n", time.Unix(*ver.Provenance.ReviewedAt, 0).UTC().Format(time.RFC3339))
 	}
 	fmt.Fprintf(&b, "• **Content Hash:** `%s`\n", ver.Provenance.ContentHash)
+	if sleepProv != nil {
+		writeSleepProvenanceLines(&b, "", sleepProv)
+	}
 
 	return b.String()
 }

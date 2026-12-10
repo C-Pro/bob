@@ -51,6 +51,13 @@ func TestFormatExecResult(t *testing.T) {
 		assert.Equal(t, expected, FormatExecResult(res))
 	})
 
+	t.Run("binary stdout preserves text stderr", func(t *testing.T) {
+		result := FormatExecResult(&sandbox.ExecResult{Stdout: "header\x00body", Stderr: "read warning"})
+		assert.Contains(t, result, "Binary stream omitted from inline output (11 bytes)")
+		assert.Contains(t, result, "read warning")
+		assert.NotContains(t, result, "\x00")
+	})
+
 	t.Run("no output", func(t *testing.T) {
 		res := &sandbox.ExecResult{
 			ExitCode: 0,

@@ -54,19 +54,20 @@ type CompactionConfig struct {
 func DefaultCompactionConfig() CompactionConfig {
 	return CompactionConfig{
 		Enabled:            true,
-		MinIterations:      3,
+		MinIterations:      10,
 		IntervalIterations: 3,
 		TailIterations:     1,
 		SoftThresholdBytes: 65536,
 		HardThresholdBytes: 262144,
 		ProbeTimeout:       config.DefaultCompactionProbeTimeout,
+		PressureOnly:       true,
 	}
 }
 
 func (c CompactionConfig) normalized() CompactionConfig {
 	out := c
 	if out.MinIterations <= 0 {
-		out.MinIterations = 3
+		out.MinIterations = 10
 	}
 	if out.IntervalIterations <= 0 {
 		out.IntervalIterations = 3
@@ -98,6 +99,7 @@ type CompactionProbeInput struct {
 	ActiveBytes      int
 	ActiveSkills     []string
 	ActiveMemories   []string
+	PromotedItems    []PromotedContextSummary
 }
 
 // CompactionDecider evaluates the SelfCompact rubric and optionally produces a CompactedTaskState.
@@ -265,10 +267,6 @@ func evaluateCompactionTrigger(
 	}
 	cfg = cfg.normalized()
 
-	if currentIter < cfg.MinIterations {
-		return compactionTriggerNone, 0
-	}
-
 	for _, s := range allSteps {
 		if s.Iteration <= currentIter && !s.Status.IsTerminal() {
 			return compactionTriggerNone, 0
@@ -295,7 +293,7 @@ func evaluateCompactionTrigger(
 		return compactionTriggerForceBackstop, targetIter
 	}
 
-	if isStuckRepeatingFailure(allSteps, currentIter) {
+	if currentIter < cfg.MinIterations || isStuckRepeatingFailure(allSteps, currentIter) {
 		return compactionTriggerNone, 0
 	}
 
@@ -309,7 +307,7 @@ func evaluateCompactionTrigger(
 func extractOriginalObjective(messages []openai.ChatCompletionMessage) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == openai.ChatMessageRoleUser && strings.TrimSpace(messages[i].Content) != "" {
-			return strings.TrimSpace(messages[i].Content)
+			return messages[i].Content
 		}
 	}
 	return ""
@@ -551,6 +549,7 @@ DO-NOT-COMPACT CRITERIA (should_compact = false):
 3. The agent is repeating identical failing calls.
 
 For each item in "verified_findings", "source_step_ids" MUST cite the exact short StepID aliases (e.g. "S1", "S2") listed in the prompt. Do not abbreviate, invent, or cite compaction snapshot IDs or tail step references.
+Items listed under "Promoted Context Pinned Verbatim in Uncompressible Prefix" are preserved verbatim outside compaction; do NOT repeat, paraphrase, or summarize their contents in the compacted state.
 
 Respond ONLY with valid JSON matching this schema:
 {
@@ -571,6 +570,7 @@ Respond ONLY with valid JSON matching this schema:
 const selfCompactSummarizerSystemPrompt = `You are evaluating Stage 2 of the SelfCompact trajectory summarizer for an autonomous tool-using agent.
 A calibrated compaction gate has ALREADY approved compacting the candidate iterations into a durable task state snapshot.
 Distill ONLY verified facts, constraints, decisions/rejected paths, exact artifact paths, current subgoal, next intended actions, and unresolved blockers strictly grounded in the candidate steps and prior compacted state. Do not invent outcomes or claim unverified checks passed.
+Items listed under "Promoted Context Pinned Verbatim in Uncompressible Prefix" are preserved verbatim outside compaction; do NOT repeat, paraphrase, or summarize their contents in the compacted state.
 For each item in "verified_findings", "source_step_ids" MUST cite the exact short StepID aliases (e.g. "S1", "S2") listed in the prompt. Do not abbreviate, invent, or cite compaction snapshot IDs or tail step references.
 
 Respond ONLY with valid JSON matching this schema:
@@ -803,6 +803,14 @@ func renderFullCompactionPromptWithAliases(input CompactionProbeInput) (string, 
 			prevStr = truncateUTF8Bytes(prevStr, maxProbePrevStateBytes-15) + "...[truncated]"
 		}
 		fmt.Fprintf(&b, "Previous Compacted State (v%d, up to iter %d):\n%s\n\n", input.PreviousState.Version, input.PreviousState.CompactedUpToIter, prevStr)
+	}
+
+	if len(input.PromotedItems) > 0 {
+		b.WriteString("Promoted Context Pinned Verbatim in Uncompressible Prefix (DO NOT duplicate or re-summarize in compacted state):\n")
+		for _, item := range input.PromotedItems {
+			fmt.Fprintf(&b, "- [%s] %s\n", item.Kind, item.Label)
+		}
+		b.WriteByte('\n')
 	}
 
 	b.WriteString("Candidate Steps to Compact:\n")
@@ -1185,6 +1193,7 @@ func validateCandidateCompaction(
 	state *CompactedTaskState,
 	baseMsgs []openai.ChatCompletionMessage,
 	allSteps []FSMStep,
+	promoted []PromotedContextEntry,
 	activeBytes int,
 ) (skipReason string, err error) {
 	stateBytes, err := NormalizeCompactionState(state)
@@ -1196,7 +1205,7 @@ func validateCandidateCompaction(
 		return "probe_oversized_state", nil
 	}
 
-	candidateMsgs := reconstructChatMessages(baseMsgs, allSteps, state)
+	candidateMsgs := reconstructChatMessagesWithPromoted(baseMsgs, allSteps, state, promoted)
 	encodedCandidate, err := EncodeMessages(candidateMsgs)
 	if err != nil {
 		return "", fmt.Errorf("failed to encode candidate compacted messages: %w", err)
@@ -1249,7 +1258,8 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 	if err != nil {
 		return fmt.Errorf("failed to decode base messages for compaction check: %w", err)
 	}
-	activeMsgs := reconstructChatMessages(baseMsgs, allSteps, latestCompaction)
+	promoted := collectPromotedContextEntries(run, allSteps)
+	activeMsgs := reconstructChatMessagesWithPromoted(baseMsgs, allSteps, latestCompaction, promoted)
 	encodedActive, err := EncodeMessages(activeMsgs)
 	if err != nil {
 		return fmt.Errorf("failed to encode active messages for compaction check: %w", err)
@@ -1280,7 +1290,7 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 	}
 
 	originalGoal := extractOriginalObjective(baseMsgs)
-	if latestCompaction != nil && latestCompaction.OriginalObjective != "" {
+	if strings.TrimSpace(originalGoal) == "" && latestCompaction != nil && latestCompaction.OriginalObjective != "" {
 		originalGoal = latestCompaction.OriginalObjective
 	}
 	activeSkills, activeMemories := extractActiveKnowledgeVersions(allSteps, latestCompaction)
@@ -1296,11 +1306,12 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 		ActiveBytes:      activeBytes,
 		ActiveSkills:     activeSkills,
 		ActiveMemories:   activeMemories,
+		PromotedItems:    SummarizePromotedContext(promoted),
 	}
 
 	if mode == compactionTriggerForceBackstop {
 		state := buildDeterministicCompactedState(input, CompactionVerdictBackstopForced)
-		skipReason, err := validateCandidateCompaction(state, baseMsgs, allSteps, activeBytes)
+		skipReason, err := validateCandidateCompaction(state, baseMsgs, allSteps, promoted, activeBytes)
 		if err != nil {
 			return err
 		}
@@ -1396,8 +1407,9 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 		state.RunID = run.ID
 		state.CompactedUpToIter = targetIter
 		state.CompactedStepIDs = collectCompactedStepIDs(latestCompaction, stepsToCompact)
-		if strings.TrimSpace(state.OriginalObjective) == "" {
+		if strings.TrimSpace(originalGoal) != "" {
 			state.OriginalObjective = originalGoal
+
 		}
 		if strings.TrimSpace(state.CurrentSubgoal) == "" {
 			if latestCompaction != nil && strings.TrimSpace(latestCompaction.CurrentSubgoal) != "" {
@@ -1425,7 +1437,7 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 		return recordProbeSkipEvent(ctx, store, run.ID, run.Iteration, prevVersion, prevCompactedIter, model, activeBytes, fmt.Sprintf("probe_error: %v", err), compMeta)
 	}
 
-	skipReason, err := validateCandidateCompaction(state, baseMsgs, allSteps, activeBytes)
+	skipReason, err := validateCandidateCompaction(state, baseMsgs, allSteps, promoted, activeBytes)
 	if err != nil {
 		return err
 	}

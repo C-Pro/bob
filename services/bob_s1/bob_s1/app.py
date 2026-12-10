@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import hmac
 import json
 import logging
+import os
 import time
 from typing import Any, Callable
 import uuid
@@ -396,13 +398,31 @@ def create_app(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Run temporary OpenAI-compatible bob-s1 inference sidecar")
+    parser = argparse.ArgumentParser(description="Run OpenAI-compatible bob-s1 inference sidecar")
     parser.add_argument("--host", default=None, help="Bind host (overrides BOB_S1_HOST, default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (overrides BOB_S1_PORT, default 8090)")
+    parser.add_argument(
+        "--hf-repo",
+        default=None,
+        help="Hugging Face model repository ID (e.g. SergeyMelekhin/bob-s1-0.8b)",
+    )
+    parser.add_argument("--hf-revision", default=None, help="Optional Hugging Face branch/tag/commit revision")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     cfg = SidecarConfig.from_env()
+    if args.hf_repo is not None or args.hf_revision is not None:
+        updates: dict[str, Any] = {}
+        if args.hf_repo is not None:
+            updates["hf_repo_id"] = args.hf_repo.strip() or None
+            if (
+                updates["hf_repo_id"] is not None
+                and not (os.environ.get("BOB_S1_LOCAL_FILES_ONLY") or "").strip()
+            ):
+                updates["local_files_only"] = False
+        if args.hf_revision is not None:
+            updates["hf_revision"] = args.hf_revision.strip() or None
+        cfg = replace(cfg, **updates)
     host = args.host or cfg.host
     port = args.port or cfg.port
     uvicorn.run(create_app(cfg), host=host, port=port, log_level="info")

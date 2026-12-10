@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"bob/internal/knowledge"
 	"bob/internal/memory"
 	"bob/internal/models"
 	"bob/internal/sandbox"
@@ -461,6 +462,15 @@ func (r *Registry) ToolDefinitions() []openai.Tool {
 // so the agent interacts with the active sandbox rather than requesting a redundant one.
 // In Townhall, only base tools (search, fetch, recall) are provided.
 func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []openai.Tool {
+	return r.ToolDefinitionsForSessionContext(context.Background(), session)
+}
+
+// ToolDefinitionsForSessionContext returns tool definitions tailored to the session using ctx
+// to gate empty memory/skill read tools when the session's knowledge store has 0 active items.
+func (r *Registry) ToolDefinitionsForSessionContext(ctx context.Context, session ChatSessionContext) []openai.Tool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var tools []openai.Tool
 	if session.IsDM {
 		if r.sandboxManager != nil && session.UserID != "" {
@@ -480,7 +490,7 @@ func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []opena
 			tools = append(tools, r.dmToolDefinitions...)
 		}
 		if !session.IsScheduled {
-			tools = append(tools, r.knowledgeToolDefs...)
+			tools = append(tools, r.knowledgeToolDefinitionsForSession(ctx, session)...)
 		}
 	} else {
 		tools = make([]openai.Tool, 0, len(r.toolDefinitions)+2)
@@ -494,6 +504,44 @@ func (r *Registry) ToolDefinitionsForSession(session ChatSessionContext) []opena
 		tools = append(tools, AskUserToolDefinition())
 	}
 	return tools
+}
+
+func (r *Registry) knowledgeToolDefinitionsForSession(ctx context.Context, session ChatSessionContext) []openai.Tool {
+	if r.knowledgeStoreProvider == nil || strings.TrimSpace(session.ChatID) == "" {
+		return r.knowledgeToolDefs
+	}
+	kStore, err := r.knowledgeStoreProvider.GetKnowledgeStore(ctx, session.ChatID, session.IsDM)
+	if err != nil || kStore == nil {
+		return r.knowledgeToolDefs
+	}
+	var counts knowledge.KnowledgeCounts
+	if strings.TrimSpace(session.UserID) != "" {
+		counts, err = kStore.ActiveCountsForOwner(ctx, session.ChatID, session.UserID)
+	} else {
+		counts, err = kStore.ActiveCounts(ctx, session.ChatID)
+	}
+	if err != nil {
+		return r.knowledgeToolDefs
+	}
+
+	filtered := make([]openai.Tool, 0, len(r.knowledgeToolDefs))
+	for _, toolDef := range r.knowledgeToolDefs {
+		if toolDef.Function == nil {
+			continue
+		}
+		switch toolDef.Function.Name {
+		case "discover_memories", "load_memory":
+			if counts.MemoryCount == 0 {
+				continue
+			}
+		case "discover_skills", "load_skill":
+			if counts.SkillCount == 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, toolDef)
+	}
+	return filtered
 }
 
 // ToolDefinitionsForChat returns tool definitions for a given chat session context.
@@ -510,7 +558,7 @@ func (r *Registry) ToolDefinitionsForChat(ctx context.Context, chatID string, is
 			session.KnowledgeBudget = NewKnowledgeBudgetTracker(r.knowledgeLimits)
 		}
 	}
-	return r.ToolDefinitionsForSession(session)
+	return r.ToolDefinitionsForSessionContext(ctx, session)
 }
 
 // WebSearchArgs defines arguments for the web_search tool.
@@ -1096,6 +1144,43 @@ func (r *Registry) executeWebFetch(ctx context.Context, argsJSON string) (string
 	}
 }
 
+// marshalWebFetchPayload fits the complete JSON result inside the tool context budget.
+func marshalWebFetchPayload(payload map[string]any) ([]byte, error) {
+	encoded, err := json.Marshal(payload)
+	if err != nil || len(encoded) <= webfetch.MaxContentSize {
+		return encoded, err
+	}
+	content, ok := payload["content"].(string)
+	if !ok {
+		return nil, errors.New("oversized web fetch result without text content")
+	}
+	content = strings.TrimSuffix(content, webfetch.TruncationNotice)
+	payload["content"] = webfetch.TruncationNotice
+	best, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(best) > webfetch.MaxContentSize {
+		return nil, errors.New("oversized web fetch metadata")
+	}
+	lo, hi := 0, min(len(content), webfetch.MaxContentSize-len(best))
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		payload["content"] = webfetch.TruncateUTF8Bytes(content, mid) + webfetch.TruncationNotice
+		candidate, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidate) <= webfetch.MaxContentSize {
+			best = candidate
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, nil
+}
+
 func (r *Registry) executeFetchExtractMode(ctx context.Context, targetURL string) (string, error) {
 	if r.tavilyClient == nil {
 		return "", ClassifyWebFetchError(errors.New("tavily client is not configured for extract mode"))
@@ -1122,7 +1207,7 @@ func (r *Registry) executeFetchExtractMode(ctx context.Context, targetURL string
 		"content": truncatedContent,
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", ClassifyWebFetchError(fmt.Errorf("failed to format extract response: %w", err))
 	}
@@ -1135,7 +1220,7 @@ func (r *Registry) executeFetchRawMode(ctx context.Context, targetURL string) (s
 		return "", ClassifyWebFetchError(fmt.Errorf("fetch error: %w", err))
 	}
 
-	truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated)
+	truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated || len(fetchRes.RawBody) > webfetch.MaxContentSize)
 
 	payload := map[string]interface{}{
 		"url":          fetchRes.URL,
@@ -1145,7 +1230,7 @@ func (r *Registry) executeFetchRawMode(ctx context.Context, targetURL string) (s
 		"content":      truncatedContent,
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", ClassifyWebFetchError(fmt.Errorf("failed to format raw fetch response: %w", err))
 	}
@@ -1173,7 +1258,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"status_code":  fetchRes.StatusCode,
 			"content":      fmt.Sprintf("[Binary file of type %s (%d bytes). Direct display not supported; file download support will be added in a future update.]", fetchRes.ContentType, len(fetchRes.RawBody)),
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1181,7 +1266,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 	}
 
 	if !webfetch.IsHTML(fetchRes.ContentType) {
-		truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated)
+		truncatedContent := webfetch.TruncateText(string(fetchRes.RawBody), fetchRes.Truncated || len(fetchRes.RawBody) > webfetch.MaxContentSize)
 		payload := map[string]interface{}{
 			"url":          fetchRes.URL,
 			"mode":         "auto",
@@ -1189,7 +1274,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"status_code":  fetchRes.StatusCode,
 			"content":      truncatedContent,
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1212,7 +1297,7 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 					"fallback_reason": fallbackReason,
 					"content":         webfetch.TruncateText(res.RawContent, len(res.RawContent) > webfetch.MaxContentSize),
 				}
-				respBytes, err := json.Marshal(payload)
+				respBytes, err := marshalWebFetchPayload(payload)
 				if err != nil {
 					return "", fmt.Errorf("failed to format extract response: %w", err)
 				}
@@ -1233,9 +1318,9 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 			"mode":            "auto",
 			"source":          "direct_html_fallback",
 			"fallback_reason": fallbackReason,
-			"content":         webfetch.TruncateText(content, fetchRes.Truncated),
+			"content":         webfetch.TruncateText(content, fetchRes.Truncated || len(content) > webfetch.MaxContentSize),
 		}
-		respBytes, err := json.Marshal(payload)
+		respBytes, err := marshalWebFetchPayload(payload)
 		if err != nil {
 			return "", fmt.Errorf("failed to format response: %w", err)
 		}
@@ -1246,13 +1331,13 @@ func (r *Registry) executeFetchAutoMode(ctx context.Context, targetURL string) (
 	payload := map[string]interface{}{
 		"url":     fetchRes.URL,
 		"mode":    "auto",
-		"title":   rResult.Title,
-		"byline":  rResult.Byline,
-		"excerpt": rResult.Excerpt,
-		"content": webfetch.TruncateText(rResult.TextContent, fetchRes.Truncated),
+		"title":   webfetch.TruncateUTF8Bytes(rResult.Title, 512),
+		"byline":  webfetch.TruncateUTF8Bytes(rResult.Byline, 512),
+		"excerpt": webfetch.TruncateUTF8Bytes(rResult.Excerpt, 1024),
+		"content": webfetch.TruncateText(rResult.TextContent, fetchRes.Truncated || len(rResult.TextContent) > webfetch.MaxContentSize),
 	}
 
-	respBytes, err := json.Marshal(payload)
+	respBytes, err := marshalWebFetchPayload(payload)
 	if err != nil {
 		return "", fmt.Errorf("failed to format readability response: %w", err)
 	}

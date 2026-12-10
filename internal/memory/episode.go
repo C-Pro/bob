@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -635,6 +638,12 @@ func containsAnyKeyword(lower string, keywords ...string) bool {
 
 // saveEpisode persists an Episode row in memory_episodes and indexes it in CortexDB under NamespaceEpisodes.
 func (m *Manager) saveEpisode(ctx context.Context, db *cortexdb.DB, ep Episode) error {
+	unlockFile, err := acquireEpisodeFileLock(ctx, db.SQL())
+	if err != nil {
+		return fmt.Errorf("acquire episode lock: %w", err)
+	}
+	defer unlockFile()
+
 	participantsJSON, err := json.Marshal(ep.Participants)
 	if err != nil {
 		return fmt.Errorf("marshal episode participants: %w", err)
@@ -1114,4 +1123,310 @@ func queryRawChunksInDB(ctx context.Context, rawDB *sql.DB, expectedChatID, sour
 		return items[i].StartSeq < items[j].StartSeq
 	})
 	return items, nil
+}
+
+// EpisodePruneOptions configures retention and clock behavior for PruneStaleEpisodes.
+type EpisodePruneOptions struct {
+	RetentionDays int
+	Now           time.Time
+}
+
+// EpisodePruneReport summarizes the number of duplicate and expired model-derived episodes pruned.
+type EpisodePruneReport struct {
+	DuplicatesPruned int `json:"duplicates_pruned"`
+	ExpiredPruned    int `json:"expired_pruned"`
+}
+
+// PruneStaleEpisodes atomically deduplicates and prunes expired model-derived episodes
+// (excluding task_status == 'ongoing') together with their CortexDB episodic index entries
+// inside a single BEGIN IMMEDIATE SQLite transaction, leaving raw chunk_* and watermark rows untouched.
+func (m *Manager) PruneStaleEpisodes(ctx context.Context, chatID string, isDM bool, opts EpisodePruneOptions) (*EpisodePruneReport, error) {
+	if m == nil {
+		return nil, errors.New("memory manager is nil")
+	}
+	if !isDM || chatID == "townhall" {
+		chatID = "townhall"
+		isDM = false
+	}
+
+	release, err := m.acquireChatLock(ctx, chatID, isDM)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	db, err := m.GetDB(ctx, chatID, isDM)
+	if err != nil {
+		return nil, err
+	}
+	rawDB := db.SQL()
+	if rawDB == nil {
+		return nil, errors.New("underlying SQLite database is nil")
+	}
+
+	unlockFile, err := acquireEpisodeFileLock(ctx, rawDB)
+	if err != nil {
+		return nil, fmt.Errorf("acquire episode lock: %w", err)
+	}
+	defer unlockFile()
+
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var cutoffUnix int64
+	if opts.RetentionDays > 0 {
+		cutoffUnix = now.AddDate(0, 0, -opts.RetentionDays).Unix()
+	}
+
+	conn, err := rawDB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire sqlite conn for episode pruning: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	type epKey struct {
+		chatID   string
+		chatType string
+		threadID string
+		startSeq int64
+		endSeq   int64
+	}
+	type pruneCandidate struct {
+		id          string
+		endTime     int64
+		isDuplicate bool
+	}
+
+	var report EpisodePruneReport
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(time.Duration(15*attempt*attempt) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			lastErr = fmt.Errorf("begin immediate episode prune tx: %w", err)
+			if isSQLiteBusyErr(err) {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		report = EpisodePruneReport{}
+		txErr := func() error {
+			rows, err := conn.QueryContext(ctx, `
+				SELECT id, chat_id, chat_type, thread_id, start_seq, end_seq, end_time, task_status
+				FROM memory_episodes
+				WHERE chat_id = ? AND model_derived = 1
+				ORDER BY created_at DESC, id DESC
+			`, chatID)
+			if err != nil {
+				return fmt.Errorf("query memory_episodes for pruning: %w", err)
+			}
+
+			seen := make(map[epKey]struct{})
+			var candidates []pruneCandidate
+			for rows.Next() {
+				var id, cID, cType, tID, taskStatus string
+				var startSeq, endSeq, endTime int64
+				if err := rows.Scan(&id, &cID, &cType, &tID, &startSeq, &endSeq, &endTime, &taskStatus); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("scan memory_episode for pruning: %w", err)
+				}
+				key := epKey{
+					chatID:   cID,
+					chatType: cType,
+					threadID: tID,
+					startSeq: startSeq,
+					endSeq:   endSeq,
+				}
+				if _, dup := seen[key]; dup {
+					if taskStatus != EpisodeStatusOngoing {
+						candidates = append(candidates, pruneCandidate{
+							id:          id,
+							endTime:     endTime,
+							isDuplicate: true,
+						})
+					}
+					continue
+				}
+				seen[key] = struct{}{}
+
+				if opts.RetentionDays > 0 && endTime < cutoffUnix && taskStatus != EpisodeStatusOngoing {
+					candidates = append(candidates, pruneCandidate{
+						id:          id,
+						endTime:     endTime,
+						isDuplicate: false,
+					})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+
+			deletedAny := false
+			for _, cand := range candidates {
+				res, err := conn.ExecContext(ctx, `
+					DELETE FROM memory_episodes
+					WHERE id = ? AND model_derived = 1 AND task_status != 'ongoing' AND end_time = ?
+				`, cand.id, cand.endTime)
+				if err != nil {
+					return fmt.Errorf("delete stale episode %s: %w", cand.id, err)
+				}
+				affected, err := res.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("check rows affected for episode %s: %w", cand.id, err)
+				}
+				if affected != 1 {
+					continue
+				}
+
+				deletedAny = true
+				if cand.isDuplicate {
+					report.DuplicatesPruned++
+				} else {
+					report.ExpiredPruned++
+				}
+
+				if _, err := conn.ExecContext(ctx, `
+					DELETE FROM messages
+					WHERE id = ? AND session_id = 'memory:global:episode'
+				`, EpisodeIDPrefix+cand.id); err != nil {
+					return fmt.Errorf("delete indexed episode message %s: %w", cand.id, err)
+				}
+			}
+
+			// Sweep any pre-existing orphaned episode:* index rows that lack a memory_episodes parent.
+			if res, err := conn.ExecContext(ctx, `
+				DELETE FROM messages
+				WHERE session_id = 'memory:global:episode'
+				  AND id LIKE 'episode:%'
+				  AND substr(id, 9) NOT IN (SELECT id FROM memory_episodes)
+			`); err != nil {
+				return fmt.Errorf("sweep orphaned episode index rows: %w", err)
+			} else if n, err := res.RowsAffected(); err == nil && n > 0 {
+				deletedAny = true
+			}
+
+			if deletedAny {
+				if _, err := conn.ExecContext(ctx, `
+					DELETE FROM sessions
+					WHERE id = 'memory:global:episode'
+					  AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = 'memory:global:episode')
+				`); err != nil {
+					return fmt.Errorf("cleanup empty episode session: %w", err)
+				}
+			}
+
+			return nil
+		}()
+
+		if txErr != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			lastErr = txErr
+			if isSQLiteBusyErr(txErr) {
+				continue
+			}
+			return nil, txErr
+		}
+
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			lastErr = fmt.Errorf("commit episode prune tx: %w", err)
+			if isSQLiteBusyErr(err) {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		return &report, nil
+	}
+
+	return nil, lastErr
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "busy") || strings.Contains(msg, "locked")
+}
+
+// acquireEpisodeFileLock acquires a cross-process and cross-connection advisory flock on the
+// database's companion .episode.lock file so saveEpisode (including embedding + CortexDB save)
+// and PruneStaleEpisodes serialize cleanly without interleaving.
+func acquireEpisodeFileLock(ctx context.Context, rawDB *sql.DB) (func(), error) {
+	if rawDB == nil {
+		return func() {}, nil
+	}
+	rows, err := rawDB.QueryContext(ctx, "PRAGMA database_list")
+	if err != nil {
+		return nil, err
+	}
+	var dbFile string
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if scanErr := rows.Scan(&seq, &name, &file); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if name == "main" {
+			dbFile = file
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(dbFile) == "" {
+		return func() {}, nil
+	}
+
+	lockPath := dbFile + ".episode.lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

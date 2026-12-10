@@ -1,0 +1,11 @@
+FROM python:3.8-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip install --no-cache-dir \
+    asgiref==3.5.2 \
+    sqlparse==0.4.4 \
+    pytz==2024.2
+ENV PYTHONDONTWRITEBYTECODE=1

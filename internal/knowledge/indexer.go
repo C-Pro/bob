@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -14,7 +15,16 @@ import (
 const (
 	NamespaceMemories = "dm_memories"
 	NamespaceSkills   = "dm_skills"
+
+	sessionBucketMemories = "memory:global:dm_memories"
+	sessionBucketSkills   = "memory:global:dm_skills"
 )
+
+// IndexedKnowledgeRecord identifies a CortexDB-indexed knowledge entry and its logical namespace.
+type IndexedKnowledgeRecord struct {
+	VersionID string
+	Namespace string
+}
 
 // VectorDB defines the interface for vector and lexical storage required for knowledge indexing.
 // *cortexdb.DB satisfies this interface.
@@ -293,6 +303,91 @@ func (idx *Indexer) ReconcilePending(ctx context.Context, limit int) (int, error
 	}
 
 	return successCount, errors.Join(allErrs...)
+}
+
+// ListIndexedKnowledgeIDs enumerates indexed knowledge version IDs stored in CortexDB's
+// global DM memory and skill buckets using keyset pagination (id > afterID).
+func ListIndexedKnowledgeIDs(ctx context.Context, rawDB *sql.DB, afterID string, limit int) (records []IndexedKnowledgeRecord, nextCursor string, eof bool, err error) {
+	if rawDB == nil {
+		return nil, "", true, errors.New("database connection is nil")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	var tableExists int
+	err = rawDB.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").Scan(&tableExists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", true, nil
+	}
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to inspect messages table: %w", err)
+	}
+
+	stmt, err := rawDB.PrepareContext(ctx, "SELECT id, session_id FROM messages WHERE session_id IN (?, ?) AND id > ? ORDER BY id ASC LIMIT ?")
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to prepare indexed knowledge query: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	fetchLimit := limit + 1
+	rows, err := stmt.QueryContext(ctx, sessionBucketMemories, sessionBucketSkills, afterID, fetchLimit)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to list indexed knowledge records: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id, sessionID string
+		if err := rows.Scan(&id, &sessionID); err != nil {
+			return nil, "", false, fmt.Errorf("failed to scan indexed knowledge record: %w", err)
+		}
+		ns := NamespaceMemories
+		if sessionID == sessionBucketSkills {
+			ns = NamespaceSkills
+		}
+		records = append(records, IndexedKnowledgeRecord{
+			VersionID: id,
+			Namespace: ns,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", false, err
+	}
+
+	if len(records) > limit {
+		records = records[:limit]
+		return records, records[len(records)-1].VersionID, false, nil
+	}
+	return records, "", true, nil
+}
+
+// EnqueueOrphanedIndexDeletions scans up to limit indexed knowledge entries after afterID
+// and enqueues any non-active/non-approved versions into pending_index_deletions.
+func (idx *Indexer) EnqueueOrphanedIndexDeletions(ctx context.Context, afterID string, limit int) (enqueued int, nextCursor string, eof bool, err error) {
+	if idx == nil || idx.store == nil {
+		return 0, "", true, nil
+	}
+	records, nextCursor, eof, err := ListIndexedKnowledgeIDs(ctx, idx.store.DB(), afterID, limit)
+	if err != nil {
+		return 0, afterID, false, err
+	}
+	for _, rec := range records {
+		if ctx.Err() != nil {
+			return enqueued, nextCursor, false, ctx.Err()
+		}
+		active, err := idx.store.IsVersionActiveAndApproved(ctx, rec.VersionID)
+		if err != nil {
+			return enqueued, afterID, false, fmt.Errorf("failed to verify indexed version %s: %w", rec.VersionID, err)
+		}
+		if !active {
+			if err := idx.store.EnqueueIndexDeletion(ctx, rec.VersionID, rec.Namespace); err != nil {
+				return enqueued, afterID, false, fmt.Errorf("failed to enqueue orphaned version %s: %w", rec.VersionID, err)
+			}
+			enqueued++
+		}
+	}
+	return enqueued, nextCursor, eof, nil
 }
 
 // FormatMemoryContent builds the searchable representation for a structured memory version.

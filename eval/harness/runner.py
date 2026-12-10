@@ -23,7 +23,14 @@ import tempfile
 import importlib.util
 import urllib.error
 import urllib.request
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from eval.harness.train_provenance import QUARANTINED_TASK_IDS
+except ImportError:
+    from train_provenance import QUARANTINED_TASK_IDS
 
 BASE_DIR = Path(__file__).parent.resolve()
 REPO_ROOT = BASE_DIR.parent.parent
@@ -530,75 +537,298 @@ def run_bash_oracle(task: dict, run_root: Path, fs_id: str) -> dict:
         "file_hashes_after": files_after
     }
 
-def extract_trajectory_from_db(db_path: Path) -> dict:
+def list_db_run_and_traj_ids(db_path: Path) -> tuple[set, set]:
+    if not db_path.exists():
+        return set(), set()
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        cur = conn.cursor()
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        run_ids = set()
+        if "fsm_runs" in tables:
+            run_ids = {r[0] for r in cur.execute("SELECT id FROM fsm_runs").fetchall()}
+        traj_ids = set()
+        if "agent_trajectories" in tables:
+            traj_ids = {r[0] for r in cur.execute("SELECT id FROM agent_trajectories").fetchall()}
+        return run_ids, traj_ids
+    finally:
+        conn.close()
+
+
+def extract_trajectory_from_db(db_path: Path, exclude_run_ids: set = None) -> dict:
     if not db_path.exists():
         return {}
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    
-    cur.execute("SELECT * FROM fsm_runs ORDER BY created_at DESC LIMIT 1")
-    run_row = cur.fetchone()
-    if not run_row:
-        conn.close()
-        return {}
-        
-    run_id = run_row["id"]
-    cur.execute("SELECT * FROM fsm_steps WHERE run_id = ? ORDER BY iteration, step_index", (run_id,))
-    steps = [dict(r) for r in cur.fetchall()]
-    for s in steps:
-        for col in ("args_json", "result_json"):
-            if s.get(col) and isinstance(s[col], str):
-                try:
-                    s[col] = json.loads(s[col])
-                except Exception:
-                    pass
-    
-    cur.execute("SELECT * FROM fsm_compactions WHERE run_id = ? ORDER BY version", (run_id,))
-    compactions = [dict(r) for r in cur.fetchall()]
-    for c in compactions:
-        if c.get("state_json") and isinstance(c["state_json"], str):
-            try:
-                c["state_json"] = json.loads(c["state_json"])
-            except Exception:
-                pass
-    
-    cur.execute("SELECT * FROM agent_trajectories WHERE run_id = ?", (run_id,))
-    traj_row = cur.fetchone()
-    traj_dict = {}
-    if traj_row:
-        traj_dict = dict(traj_row)
-        if "payload" in traj_dict and isinstance(traj_dict["payload"], (bytes, bytearray)):
-            try:
-                traj_dict["payload"] = json.loads(traj_dict["payload"].decode("utf-8"))
-            except Exception:
-                traj_dict["payload"] = traj_dict["payload"].decode("utf-8", errors="replace")
-    
-    events = []
     try:
-        cur.execute(
-            "SELECT id, trajectory_id, run_id, generation, iteration, phase, step_id, attempt, event_type, payload, created_at FROM agent_trajectory_events WHERE run_id = ? ORDER BY created_at",
-            (run_id,)
+        cur = conn.cursor()
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "fsm_runs" not in tables:
+            return {}
+
+        run_row = None
+        for candidate in cur.execute("SELECT * FROM fsm_runs ORDER BY created_at DESC"):
+            if not exclude_run_ids or candidate["id"] not in exclude_run_ids:
+                run_row = candidate
+                break
+        if not run_row:
+            return {}
+
+        run_id = run_row["id"]
+        steps = []
+        if "fsm_steps" in tables:
+            cur.execute("SELECT * FROM fsm_steps WHERE run_id = ? ORDER BY iteration, step_index", (run_id,))
+            steps = [dict(r) for r in cur.fetchall()]
+            for s in steps:
+                for col in ("args_json", "result_json"):
+                    if s.get(col) and isinstance(s[col], str):
+                        try:
+                            s[col] = json.loads(s[col])
+                        except Exception:
+                            pass
+
+        compactions = []
+        if "fsm_compactions" in tables:
+            cur.execute("SELECT * FROM fsm_compactions WHERE run_id = ? ORDER BY version", (run_id,))
+            compactions = [dict(r) for r in cur.fetchall()]
+            for c in compactions:
+                if c.get("state_json") and isinstance(c["state_json"], str):
+                    try:
+                        c["state_json"] = json.loads(c["state_json"])
+                    except Exception:
+                        pass
+
+        traj_dict = {}
+        if "agent_trajectories" in tables:
+            cur.execute("SELECT * FROM agent_trajectories WHERE run_id = ?", (run_id,))
+            traj_row = cur.fetchone()
+            if traj_row:
+                traj_dict = dict(traj_row)
+                if "payload" in traj_dict and isinstance(traj_dict["payload"], (bytes, bytearray)):
+                    try:
+                        traj_dict["payload"] = json.loads(traj_dict["payload"].decode("utf-8"))
+                    except Exception:
+                        traj_dict["payload"] = traj_dict["payload"].decode("utf-8", errors="replace")
+
+        events = []
+        if "agent_trajectory_events" in tables:
+            try:
+                cur.execute(
+                    "SELECT id, trajectory_id, run_id, generation, iteration, phase, step_id, attempt, event_type, payload, created_at FROM agent_trajectory_events WHERE run_id = ? ORDER BY created_at",
+                    (run_id,),
+                )
+                for r in cur.fetchall():
+                    ed = dict(r)
+                    if "payload" in ed and isinstance(ed["payload"], (bytes, bytearray)):
+                        try:
+                            ed["payload"] = json.loads(ed["payload"].decode("utf-8"))
+                        except Exception:
+                            ed["payload"] = ed["payload"].decode("utf-8", errors="replace")
+                    events.append(ed)
+            except Exception as e:
+                print(f"    Warning reading events: {e}")
+
+        return {
+            "run": dict(run_row),
+            "trajectory": traj_dict,
+            "steps": steps,
+            "compactions": compactions,
+            "events": events,
+        }
+    finally:
+        conn.close()
+
+
+def seed_data_dir_from_snapshot(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.exists() or not src_dir.is_dir():
+        raise FileNotFoundError(f"Seed data directory not found: {src_dir}")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_dir.iterdir()):
+        if item.name.endswith(("-wal", "-shm", ".lock")):
+            continue
+        dst = dst_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst, dirs_exist_ok=True)
+        elif item.suffix == ".db":
+            if not backup_sqlite_db(item, dst):
+                shutil.copy2(item, dst)
+        elif item.is_file():
+            shutil.copy2(item, dst)
+
+
+def _eval_passed(task: dict, grade_res: dict) -> bool:
+    if task.get("benchmark") == "swe-bench-lite" and grade_res.get("resolved") is not None:
+        return bool(grade_res.get("resolved"))
+    return grade_res.get("benchmark_reward") == 1.0
+
+
+def sanitize_feedback_note(task: dict, grade_res: dict) -> str:
+    bmark = str(task.get("benchmark") or "eval").strip()
+    if _eval_passed(task, grade_res):
+        note = f"Benchmark verification PASSED ({bmark})."
+    else:
+        detail = str(grade_res.get("eval_details") or "verification failed")
+        for field in ("gold_answer", "gold_flag", "gold_command"):
+            secret = task.get(field)
+            if isinstance(secret, str):
+                trimmed = secret.strip()
+                if len(trimmed) >= 2:
+                    detail = re.sub(re.escape(trimmed), "[REDACTED]", detail, flags=re.IGNORECASE)
+        detail = re.sub(
+            r"\b(Oracle answer|Oracle number|Target|Numeric token)\s+'[^']*'",
+            r"\1 '[REDACTED]'",
+            detail,
+            flags=re.IGNORECASE,
         )
-        for r in cur.fetchall():
-            ed = dict(r)
-            if "payload" in ed and isinstance(ed["payload"], (bytes, bytearray)):
-                try:
-                    ed["payload"] = json.loads(ed["payload"].decode("utf-8"))
-                except Exception:
-                    ed["payload"] = ed["payload"].decode("utf-8", errors="replace")
-            events.append(ed)
-    except Exception as e:
-        print(f"    Warning reading events: {e}")
-        
-    conn.close()
-    return {
-        "run": dict(run_row),
-        "trajectory": traj_dict,
-        "steps": steps,
-        "compactions": compactions,
-        "events": events
-    }
+        detail = re.sub(
+            r"\b(missing|expected|extra):\s*(\[[^\]]*\]|[^,)]+)",
+            r"\1: [REDACTED]",
+            detail,
+            flags=re.IGNORECASE,
+        )
+        detail = re.sub(
+            r"\b(Created|Modified)\s+file\s+'[^']*'",
+            r"\1 file '[REDACTED]'",
+            detail,
+            flags=re.IGNORECASE,
+        )
+        note = f"Benchmark verification FAILED ({bmark}): {detail}"
+    compact = " ".join(note.split())
+    return compact[:240]
+
+
+def inject_grade_feedback(
+    db_path: Path,
+    task: dict,
+    grade_res: dict,
+    exclude_traj_ids: set = None,
+):
+    if not db_path.exists() or grade_res.get("grading_status") != "graded":
+        return None
+
+    passed = _eval_passed(task, grade_res)
+    rating = 1.0 if passed else -1.0
+    note = sanitize_feedback_note(task, grade_res)
+    task_id = str(task.get("task_id") or "")
+
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "agent_trajectories" not in tables:
+            conn.rollback()
+            return None
+
+        traj_row = None
+        for candidate in cur.execute("SELECT * FROM agent_trajectories ORDER BY created_at DESC"):
+            if not exclude_traj_ids or candidate["id"] not in exclude_traj_ids:
+                traj_row = candidate
+                break
+        if traj_row is None:
+            conn.rollback()
+            return None
+
+        traj_id = traj_row["id"]
+        msg_id = f"eval:{task_id}:{traj_id}"
+
+        if "agent_trajectory_feedback" in tables:
+            existing = cur.execute(
+                "SELECT trajectory_id FROM agent_trajectory_feedback WHERE message_id = ?",
+                (msg_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.rollback()
+                return traj_id
+
+        raw_payload = traj_row["payload"]
+        if isinstance(raw_payload, (bytes, bytearray)):
+            raw_payload = raw_payload.decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) and raw_payload.strip() else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+
+        eb = payload.get("eval_breakdown")
+        if not isinstance(eb, dict):
+            eb = {}
+            payload["eval_breakdown"] = eb
+        eb["has_user_feedback"] = True
+        eb["user_feedback"] = rating
+        eb["feedback_note"] = note
+
+        cur_rev = int(traj_row["revision"] or 1)
+        new_rev = cur_rev + 1
+        cur_reward = float(traj_row["r_eval"] or 0.0)
+        new_reward = max(cur_reward, 0.5) if passed else min(cur_reward, -1.0)
+        payload["revision"] = new_rev
+        payload["r_eval"] = new_reward
+        new_payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+        now_str = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if "agent_trajectory_feedback" in tables:
+            cur.execute(
+                """
+                INSERT INTO agent_trajectory_feedback (
+                    id, message_id, trajectory_id, frontend_id, session_id, scope_id, actor_id, rating, note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    msg_id,
+                    traj_id,
+                    traj_row["frontend_id"],
+                    traj_row["session_id"],
+                    traj_row["scope_id"],
+                    traj_row["actor_id"],
+                    rating,
+                    note,
+                    now_str,
+                ),
+            )
+
+        traj_cols = {
+            r[1]
+            for r in cur.execute("PRAGMA table_info(agent_trajectories)").fetchall()
+        }
+        set_clauses = [
+            "payload = ?",
+            "r_eval = ?",
+            "status = 'staged'",
+            "revision = ?",
+        ]
+        params = [new_payload_bytes, new_reward, new_rev]
+        if "consolidation_status" in traj_cols:
+            set_clauses.append("consolidation_status = 'pending'")
+        if "consolidation_attempts" in traj_cols:
+            set_clauses.append("consolidation_attempts = 0")
+        if "consolidation_last_error" in traj_cols:
+            set_clauses.append("consolidation_last_error = ''")
+        params.append(traj_id)
+
+        cur.execute(
+            f"UPDATE agent_trajectories SET {', '.join(set_clauses)} WHERE id = ?",
+            params,
+        )
+        conn.commit()
+        return traj_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def resolve_tavily_key() -> str:
     k = os.environ.get("TAVILY_API_KEY", "")
@@ -674,6 +904,27 @@ def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = N
             api_key = "dummy-key"
 
     return model, base_url, api_key
+
+
+def resolve_docker_socket() -> str | None:
+    """Resolve explicit or rootless Docker Unix socket path when not using default /var/run/docker.sock."""
+    explicit = os.environ.get("SANDBOX_DOCKER_SOCKET", "").strip()
+    if explicit:
+        return explicit
+    docker_host = os.environ.get("DOCKER_HOST", "").strip()
+    if docker_host.startswith("unix://"):
+        return docker_host[len("unix://"):]
+    if Path("/var/run/docker.sock").exists():
+        return None
+    candidates = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidates.append(Path(xdg) / "docker.sock")
+    candidates.append(Path(f"/run/user/{os.getuid()}/docker.sock"))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return None
 
 
 def parse_bool_flag(value, default: bool = True) -> bool:
@@ -785,13 +1036,30 @@ def build_config_yaml(
     sandbox_max_lifetime: str = "2h",
     compaction_probe_timeout: str = "5m",
     retry_on_timeout: bool = True,
-    compaction_pressure_only: bool = False,
+    compaction_pressure_only: bool = True,
+    embedding_model: str = None,
+    swe_sandbox_image: str = None,
+    compaction_min_iterations: int = 10,
+    docker_socket: str = None,
 ) -> str:
+    if compaction_min_iterations < 1:
+        raise ValueError("compaction_min_iterations must be positive")
+    emb_line = ""
+    if embedding_model is not None and str(embedding_model).strip() != "":
+        emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
+    sandbox_runtime = '  default_driver: "bwrap"\n'
+    if swe_sandbox_image:
+        image = _yaml_quote(swe_sandbox_image)
+        socket_line = f"  docker_socket: {_yaml_quote(docker_socket)}\n" if docker_socket else ""
+        sandbox_runtime = (
+            f'  default_driver: "docker"\n{socket_line}  docker_image: {image}\n'
+            f'  allowed_images: [{image}]\n'
+        )
     cfg = f"""llm:
   api_key: {_yaml_quote(resolved_api_key)}
   base_url: {_yaml_quote(resolved_base_url)}
   model: {_yaml_quote(resolved_model)}
-  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
+{emb_line}  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
   request_timeout: {_yaml_quote(request_timeout)}
   retry_on_timeout: {json.dumps(retry_on_timeout)}
 
@@ -805,13 +1073,13 @@ cli:
   max_iterations: {int(max_iterations)}
 
 sandbox:
-  default_driver: "bwrap"
-  allowed_network_modes: ["none", "restricted", "full"]
+{sandbox_runtime}  allowed_network_modes: ["none", "restricted", "full"]
   default_exec_timeout: "2m"
   max_exec_timeout: "1h"
   max_lifetime: {_yaml_quote(sandbox_max_lifetime)}
 
 fsm:
+  compaction_min_iterations: {compaction_min_iterations}
   compaction_interval_iterations: 10
   compaction_probe_timeout: {_yaml_quote(compaction_probe_timeout)}
   compaction_pressure_only: {json.dumps(compaction_pressure_only)}
@@ -899,9 +1167,64 @@ def extract_task_system1_metrics(traj: dict) -> dict:
     return metrics
 
 
+def extract_task_knowledge_metrics(traj: dict) -> dict:
+    metrics = {
+        "discover_skills_calls": 0,
+        "load_skill_calls": 0,
+        "discover_memories_calls": 0,
+        "load_memory_calls": 0,
+        "propose_skill_calls": 0,
+        "propose_memory_calls": 0,
+        "active_skills_count": 0,
+        "active_memories_count": 0,
+    }
+    if not isinstance(traj, dict):
+        return metrics
+
+    for s in traj.get("steps", []) or []:
+        if not isinstance(s, dict):
+            continue
+        tool_name = str(s.get("tool_name") or "").strip()
+        if tool_name == "discover_skills":
+            metrics["discover_skills_calls"] += 1
+        elif tool_name == "load_skill":
+            metrics["load_skill_calls"] += 1
+        elif tool_name == "discover_memories":
+            metrics["discover_memories_calls"] += 1
+        elif tool_name == "load_memory":
+            metrics["load_memory_calls"] += 1
+        elif tool_name == "propose_skill":
+            metrics["propose_skill_calls"] += 1
+        elif tool_name == "propose_memory":
+            metrics["propose_memory_calls"] += 1
+
+    inner = traj.get("trajectory") or {}
+    payload = inner.get("payload") if isinstance(inner, dict) else {}
+    if isinstance(payload, dict):
+        active_skills = payload.get("active_skills") or []
+        active_memories = payload.get("active_memories") or []
+        if isinstance(active_skills, list):
+            metrics["active_skills_count"] = len(set(str(x) for x in active_skills if x))
+        if isinstance(active_memories, list):
+            metrics["active_memories_count"] = len(set(str(x) for x in active_memories if x))
+    return metrics
+
+
 def summarize_batch_metrics(results: list) -> dict:
     per_benchmark = {}
     s1_totals = extract_task_system1_metrics({})
+    know_totals = {
+        "discover_skills_calls": 0,
+        "load_skill_calls": 0,
+        "discover_memories_calls": 0,
+        "load_memory_calls": 0,
+        "propose_skill_calls": 0,
+        "propose_memory_calls": 0,
+        "tasks_discovering_skills": 0,
+        "tasks_loading_skills": 0,
+        "tasks_discovering_memories": 0,
+        "tasks_loading_memories": 0,
+    }
 
     for r in results:
         bmark = r.get("benchmark") or "unknown"
@@ -930,6 +1253,20 @@ def summarize_batch_metrics(results: list) -> dict:
         for k in s1_totals:
             s1_totals[k] += int(task_s1.get(k, 0) or 0)
 
+        task_know = r.get("knowledge_metrics")
+        if not isinstance(task_know, dict):
+            task_know = extract_task_knowledge_metrics(r.get("trajectory", {}))
+        for k in ("discover_skills_calls", "load_skill_calls", "discover_memories_calls", "load_memory_calls", "propose_skill_calls", "propose_memory_calls"):
+            know_totals[k] += int(task_know.get(k, 0) or 0)
+        if int(task_know.get("discover_skills_calls", 0) or 0) > 0:
+            know_totals["tasks_discovering_skills"] += 1
+        if int(task_know.get("load_skill_calls", 0) or 0) > 0 or int(task_know.get("active_skills_count", 0) or 0) > 0:
+            know_totals["tasks_loading_skills"] += 1
+        if int(task_know.get("discover_memories_calls", 0) or 0) > 0:
+            know_totals["tasks_discovering_memories"] += 1
+        if int(task_know.get("load_memory_calls", 0) or 0) > 0 or int(task_know.get("active_memories_count", 0) or 0) > 0:
+            know_totals["tasks_loading_memories"] += 1
+
     for bucket in per_benchmark.values():
         denom = bucket["graded"] or bucket["total"]
         bucket["pass_rate"] = (bucket["passed"] / denom) if denom else 0.0
@@ -937,6 +1274,7 @@ def summarize_batch_metrics(results: list) -> dict:
     return {
         "per_benchmark": per_benchmark,
         "system1_metrics": s1_totals,
+        "knowledge_metrics": know_totals,
     }
 
 def resolve_swe_repo(task: dict) -> Path:
@@ -966,7 +1304,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     system1_cfg: dict = None, first_byte_timeout: str = "5m",
                     request_timeout: str = "10m", sandbox_max_lifetime: str = "2h",
                     compaction_probe_timeout: str = "5m", retry_on_timeout: bool = True,
-                    compaction_pressure_only: bool = False) -> dict:
+                    compaction_pressure_only: bool = True, shared_data_dir: Path = None,
+                    seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
+                    embedding_model: str = None, swe_sandbox_image: str = None,
+                    compaction_min_iterations: int = 10) -> dict:
+    if shared_data_dir is not None and seed_data_dir is not None:
+        raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
         batch_dir = ROLLOUTS_DIR
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -981,11 +1324,20 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
     run_root = Path(f"/tmp/bob-eval-runs/{run_id}")
     workspace = run_root / "workspace"
     host_dir = run_root / "host"
-    data_dir = host_dir / "data"
+    if shared_data_dir is not None:
+        data_dir = Path(shared_data_dir).resolve()
+    else:
+        data_dir = host_dir / "data"
     
     workspace.mkdir(parents=True, exist_ok=True)
+    host_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
-    
+    if seed_data_dir is not None:
+        seed_data_dir_from_snapshot(Path(seed_data_dir), data_dir)
+
+    db_path = data_dir / "dm_cli.db"
+    pre_run_ids, pre_traj_ids = list_db_run_and_traj_ids(db_path)
+
     cfg_file = host_dir / "config.yaml"
     tavily_key = resolve_tavily_key()
     resolved_model, resolved_base_url, resolved_api_key = resolve_llm_config(model, base_url, api_key)
@@ -1004,6 +1356,10 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         compaction_probe_timeout=compaction_probe_timeout,
         retry_on_timeout=retry_on_timeout,
         compaction_pressure_only=compaction_pressure_only,
+        compaction_min_iterations=compaction_min_iterations,
+        embedding_model=embedding_model,
+        swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
+        docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1136,10 +1492,19 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             print(f"    Saved candidate patch to {patch_file}")
             
         db_path = data_dir / "dm_cli.db"
+        feedback_traj_id = None
+        if inject_grade_feedback_flag:
+            try:
+                feedback_traj_id = inject_grade_feedback(db_path, task, grade_res, exclude_traj_ids=pre_traj_ids)
+                if feedback_traj_id:
+                    print(f"    Injected grade feedback into trajectory {feedback_traj_id}")
+            except Exception as e:
+                print(f"    [!] Grade feedback injection error: {e}")
+
         traj = {}
         if db_path.exists():
             try:
-                traj = extract_trajectory_from_db(db_path)
+                traj = extract_trajectory_from_db(db_path, exclude_run_ids=pre_run_ids)
             except Exception as e:
                 print(f"    [!] Trajectory extraction error: {e}")
                 
@@ -1159,6 +1524,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "grading_status": grade_res.get("grading_status", "graded"),
             "resolved": grade_res.get("resolved"),
             "system1_metrics": extract_task_system1_metrics(traj),
+            "knowledge_metrics": extract_task_knowledge_metrics(traj),
+            "grade_feedback_trajectory_id": feedback_traj_id,
             "stdout": stdout_output,
             "stderr": stderr_output,
             "trajectory": traj
@@ -1207,10 +1574,12 @@ def main():
     if len(sys.argv) < 2:
         print(
             "Usage: runner.py <manifest.json> [--limit N] [--timeout SEC] "
-            "[--max-iterations N] [--system1-url URL] [--system1-model NAME] "
+            "[--max-iterations N] [--shared-data-dir DIR] [--seed-data-dir DIR] "
+            "[--inject-grade-feedback [BOOL]] [--exclude-quarantined [BOOL]] "
+            "[--embedding-model NAME] [--system1-url URL] [--system1-model NAME] "
             "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL] "
             "[--compaction-probe-timeout DURATION] [--retry-on-timeout BOOL] "
-            "[--compaction-pressure-only [BOOL]]"
+            "[--compaction-pressure-only [BOOL]] [--compaction-min-iterations N] [--swe-sandbox-image IMAGE]"
         )
         sys.exit(1)
         
@@ -1223,6 +1592,45 @@ def main():
         manifest = json.load(f)
         
     tasks = manifest.get("tasks", []) if isinstance(manifest, dict) else manifest
+
+    split = _extract_cli_value(sys.argv, "--split")
+    if split is None:
+        if "train" in manifest_file.parts:
+            split = "train"
+        elif "heldout" in manifest_file.parts:
+            split = "heldout"
+
+    shared_data_dir_val = _extract_cli_value(sys.argv, "--shared-data-dir")
+    seed_data_dir_val = _extract_cli_value(sys.argv, "--seed-data-dir")
+    if shared_data_dir_val and seed_data_dir_val:
+        print("Error: --shared-data-dir and --seed-data-dir are mutually exclusive")
+        sys.exit(2)
+    shared_data_dir = Path(shared_data_dir_val).resolve() if shared_data_dir_val else None
+    seed_data_dir = Path(seed_data_dir_val).resolve() if seed_data_dir_val else None
+    if seed_data_dir is not None and not seed_data_dir.is_dir():
+        print(f"Error: --seed-data-dir not found: {seed_data_dir}")
+        sys.exit(2)
+
+    inject_feedback_raw = _extract_cli_bool(sys.argv, "--inject-grade-feedback")
+    inject_grade_feedback_flag = parse_bool_flag(inject_feedback_raw, default=(shared_data_dir is not None))
+
+    exclude_quarantined_raw = _extract_cli_bool(sys.argv, "--exclude-quarantined")
+    exclude_quarantined = parse_bool_flag(
+        exclude_quarantined_raw,
+        default=(shared_data_dir is not None or split == "train"),
+    )
+    if exclude_quarantined:
+        filtered_tasks = []
+        skipped_ids = []
+        for t in tasks:
+            tid = str(t.get("task_id") or "").strip()
+            if tid in QUARANTINED_TASK_IDS:
+                skipped_ids.append(tid)
+                continue
+            filtered_tasks.append(t)
+        if skipped_ids:
+            print(f"[+] Excluded {len(skipped_ids)} quarantined task(s): {', '.join(skipped_ids)}")
+        tasks = filtered_tasks
     
     limit_val = _extract_cli_value(sys.argv, "--limit")
     if limit_val is not None:
@@ -1237,6 +1645,8 @@ def main():
     model = _extract_cli_value(sys.argv, "--model")
     base_url = _extract_cli_value(sys.argv, "--base-url")
     api_key = _extract_cli_value(sys.argv, "--api-key")
+    embedding_model = _extract_cli_value(sys.argv, "--embedding-model")
+    swe_sandbox_image = (_extract_cli_value(sys.argv, "--swe-sandbox-image") or "").strip()
     first_byte_timeout = _extract_cli_value(sys.argv, "--first-byte-timeout", "5m")
     request_timeout = _extract_cli_value(sys.argv, "--request-timeout", "10m")
     sandbox_max_lifetime = _extract_cli_value(
@@ -1247,8 +1657,16 @@ def main():
     compaction_probe_timeout = _extract_cli_value(sys.argv, "--compaction-probe-timeout", "5m")
     retry_on_timeout = parse_bool_flag(_extract_cli_bool(sys.argv, "--retry-on-timeout"), default=True)
     compaction_pressure_only = parse_bool_flag(
-        _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=False,
+        _extract_cli_bool(sys.argv, "--compaction-pressure-only"), default=True,
     )
+
+    try:
+        compaction_min_iterations = int(_extract_cli_value(sys.argv, "--compaction-min-iterations", 10))
+        if compaction_min_iterations < 1:
+            raise ValueError
+    except ValueError:
+        print("Error: --compaction-min-iterations must be a positive integer")
+        sys.exit(2)
 
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
@@ -1263,13 +1681,6 @@ def main():
         system1_timeout=system1_timeout,
     )
 
-    split = _extract_cli_value(sys.argv, "--split")
-    if split is None:
-        if "train" in manifest_file.parts:
-            split = "train"
-        elif "heldout" in manifest_file.parts:
-            split = "heldout"
-
     batch_timestamp = int(time.time())
     output_dir_val = _extract_cli_value(sys.argv, "--output-dir")
     if output_dir_val:
@@ -1283,7 +1694,13 @@ def main():
     resolved_model, resolved_base_url, _ = resolve_llm_config(model, base_url, api_key)
     print(f"[+] Loaded {len(tasks)} tasks from {manifest_file} (Timeout: {timeout_sec}s, Max iterations: {max_iterations})")
     print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url})")
+    if shared_data_dir is not None:
+        print(f"[+] Shared data_dir: {shared_data_dir} (inject_grade_feedback={inject_grade_feedback_flag})")
+    elif seed_data_dir is not None:
+        print(f"[+] Seed data_dir: {seed_data_dir} (isolated copy per task)")
     healthz_info = None
+    if swe_sandbox_image:
+        print(f"[+] Offline SWE actor image: {swe_sandbox_image}")
     if system1_cfg["enabled"]:
         print(
             f"[+] System-1: {system1_cfg['url']} (model={system1_cfg['model']}, "
@@ -1331,12 +1748,33 @@ def main():
 
         print(f"\n[{i+1}/{len(tasks)}]")
         try:
-            r = run_single_task(t, max_iterations=max_iterations, timeout_sec=timeout_sec, batch_dir=batch_dir,
-                                model=resolved_model, base_url=resolved_base_url, api_key=api_key,
-                                system1_cfg=system1_cfg, first_byte_timeout=first_byte_timeout,
-                                request_timeout=request_timeout, sandbox_max_lifetime=sandbox_max_lifetime,
-                                compaction_probe_timeout=compaction_probe_timeout, retry_on_timeout=retry_on_timeout,
-                                compaction_pressure_only=compaction_pressure_only)
+            task_kwargs = dict(
+                max_iterations=max_iterations,
+                timeout_sec=timeout_sec,
+                batch_dir=batch_dir,
+                model=resolved_model,
+                base_url=resolved_base_url,
+                api_key=api_key,
+                system1_cfg=system1_cfg,
+                first_byte_timeout=first_byte_timeout,
+                request_timeout=request_timeout,
+                sandbox_max_lifetime=sandbox_max_lifetime,
+                compaction_probe_timeout=compaction_probe_timeout,
+                retry_on_timeout=retry_on_timeout,
+                compaction_pressure_only=compaction_pressure_only,
+                compaction_min_iterations=compaction_min_iterations,
+            )
+            if shared_data_dir is not None:
+                task_kwargs["shared_data_dir"] = shared_data_dir
+            if seed_data_dir is not None:
+                task_kwargs["seed_data_dir"] = seed_data_dir
+            if inject_grade_feedback_flag:
+                task_kwargs["inject_grade_feedback_flag"] = True
+            if embedding_model is not None:
+                task_kwargs["embedding_model"] = embedding_model
+            if swe_sandbox_image:
+                task_kwargs["swe_sandbox_image"] = swe_sandbox_image
+            r = run_single_task(t, **task_kwargs)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")
             r = {
@@ -1367,6 +1805,7 @@ def main():
                 
     batch_agg = summarize_batch_metrics(results)
     s1_agg = batch_agg["system1_metrics"]
+    know_agg = batch_agg["knowledge_metrics"]
     per_bench = batch_agg["per_benchmark"]
 
     print(f"\n========================================================")
@@ -1379,6 +1818,17 @@ def main():
     if swe_total > 0:
         print(f"    SWE-bench Patch Generation Rate: {swe_patch_count}/{swe_total} ({swe_patch_count/swe_total*100:.1f}%)")
         print(f"    SWE-bench Resolved Rate: {swe_resolved_count}/{swe_total} ({swe_resolved_count/swe_total*100:.1f}%) [Docker Validated]")
+    if (
+        know_agg["discover_skills_calls"] > 0
+        or know_agg["load_skill_calls"] > 0
+        or know_agg["tasks_loading_skills"] > 0
+        or know_agg["discover_memories_calls"] > 0
+    ):
+        print(
+            f"    Knowledge Telemetry: discover_skills={know_agg['discover_skills_calls']} (tasks={know_agg['tasks_discovering_skills']}), "
+            f"load_skill={know_agg['load_skill_calls']} (tasks={know_agg['tasks_loading_skills']}), "
+            f"discover_memories={know_agg['discover_memories_calls']}, load_memory={know_agg['load_memory_calls']}"
+        )
     if system1_cfg["enabled"] or s1_agg["decision_events"] > 0:
         print(
             f"    System-1 Telemetry: decisions={s1_agg['decision_events']}, "
@@ -1398,6 +1848,12 @@ def main():
             "manifest": str(manifest_file),
             "model": resolved_model,
             "base_url": resolved_base_url,
+            "shared_data_dir": str(shared_data_dir) if shared_data_dir is not None else None,
+            "seed_data_dir": str(seed_data_dir) if seed_data_dir is not None else None,
+            "inject_grade_feedback": inject_grade_feedback_flag,
+            "exclude_quarantined": exclude_quarantined,
+            "compaction_pressure_only": compaction_pressure_only,
+            "compaction_min_iterations": compaction_min_iterations,
             "system1": {
                 **system1_cfg,
                 "healthz": healthz_info,
@@ -1409,6 +1865,7 @@ def main():
             "graded_pass_rate": passed_count / graded_count if graded_count else 0,
             "per_benchmark": per_bench,
             "system1_metrics": s1_agg,
+            "knowledge_metrics": know_agg,
             "swe_total": swe_total,
             "swe_patches_generated": swe_patch_count,
             "swe_patch_rate": swe_patch_count / swe_total if swe_total else 0,
@@ -1424,6 +1881,7 @@ def main():
                 "duration": r.get("duration_seconds", 0.0),
                 "exit_code": r.get("exit_code", -1),
                 "system1_metrics": r.get("system1_metrics"),
+                "knowledge_metrics": r.get("knowledge_metrics"),
                 "eval_details": r.get("eval_details"),
             } for r in results]
         }, f, indent=2)

@@ -173,7 +173,7 @@ fsm:
   compaction_soft_threshold_bytes: 32768
   compaction_hard_threshold_bytes: 131072
   compaction_probe_timeout: "9m"
-  compaction_pressure_only: true
+  compaction_pressure_only: false
 `
 
 	require.NoError(t, os.WriteFile(cfgFile, []byte(content), 0600))
@@ -234,7 +234,7 @@ fsm:
 	assert.Equal(t, 32768, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 131072, cfg.FSMCompactionHardThresholdBytes)
 	assert.Equal(t, 9*time.Minute, cfg.FSMCompactionProbeTimeout)
-	assert.True(t, cfg.FSMCompactionPressureOnly)
+	assert.False(t, cfg.FSMCompactionPressureOnly)
 
 	// Passes ValidateCLI
 	assert.NoError(t, cfg.ValidateCLI())
@@ -807,5 +807,107 @@ web:
 		cfg, err := LoadFromFile(f)
 		require.NoError(t, err)
 		assert.ErrorContains(t, cfg.ValidateCLI(), "invalid tavily_quota_cooldown")
+	})
+}
+
+func TestSleepConfigYAML(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("explicit_false_and_zero_retention_overrides", func(t *testing.T) {
+		yamlContent := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+sleep:
+  enabled: true
+  cron: "15 2 * * *"
+  proposer_model: "local-proposer"
+  proposer_base_url: "http://127.0.0.1:8091/v1"
+  proposer_allow_unauthenticated: true
+  proposer_allow_cross_origin_private: false
+  max_trajectories_per_chat: 10
+  max_proposer_calls_per_pass: 2
+  max_pending_proposals_per_chat: 3
+  episode_retention_days: 0
+  history_retention_days: 45
+  notify_dm: false
+  chat_timeout: "2m"
+`
+		f := filepath.Join(tempDir, "sleep_valid.yaml")
+		require.NoError(t, os.WriteFile(f, []byte(yamlContent), 0600))
+		cfg, err := LoadFromFile(f)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.True(t, cfg.SleepEnabled)
+		assert.Equal(t, "15 2 * * *", cfg.SleepCron)
+		assert.Equal(t, "local-proposer", cfg.SleepProposerModel)
+		assert.Equal(t, "http://127.0.0.1:8091/v1", cfg.SleepProposerBaseURL)
+		assert.True(t, cfg.SleepProposerAllowUnauthenticated)
+		assert.False(t, cfg.SleepProposerAllowCrossOriginPrivate)
+		assert.Equal(t, 10, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 2, cfg.SleepMaxProposerCallsPerPass)
+		assert.Equal(t, 3, cfg.SleepMaxPendingProposalsPerChat)
+		assert.Equal(t, 0, cfg.SleepEpisodeRetentionDays)
+		assert.Equal(t, 45, cfg.SleepHistoryRetentionDays)
+		assert.False(t, cfg.SleepNotifyDM)
+		assert.Equal(t, 2*time.Minute, cfg.SleepChatTimeout)
+	})
+
+	t.Run("explicit_zero_limits_and_cross_origin_rejected_by_ValidateCLI", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			yaml   string
+			errSub string
+		}{
+			{
+				name:   "empty_cron",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  cron: \"\"\n",
+				errSub: "invalid sleep.cron",
+			},
+			{
+				name:   "zero_max_trajectories",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  max_trajectories_per_chat: 0\n",
+				errSub: "invalid sleep.max_trajectories_per_chat",
+			},
+			{
+				name:   "zero_max_proposer_calls",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  max_proposer_calls_per_pass: 0\n",
+				errSub: "invalid sleep.max_proposer_calls_per_pass",
+			},
+			{
+				name:   "zero_max_pending",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  max_pending_proposals_per_chat: 0\n",
+				errSub: "invalid sleep.max_pending_proposals_per_chat",
+			},
+			{
+				name:   "negative_retention",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  episode_retention_days: -5\n",
+				errSub: "invalid sleep.episode_retention_days",
+			},
+			{
+				name:   "negative_history_retention",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  history_retention_days: -2\n",
+				errSub: "invalid sleep.history_retention_days",
+			},
+			{
+				name:   "zero_chat_timeout",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  chat_timeout: \"0s\"\n",
+				errSub: "invalid sleep.chat_timeout",
+			},
+			{
+				name:   "cross_origin_missing_proposer_key",
+				yaml:   "llm:\n  api_key: k\n  model: m\nsleep:\n  proposer_base_url: \"http://127.0.0.1:8091/v1\"\n",
+				errSub: "sleep.proposer_api_key",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := filepath.Join(tempDir, tc.name+".yaml")
+				require.NoError(t, os.WriteFile(f, []byte(tc.yaml), 0600))
+				cfg, err := LoadFromFile(f)
+				require.NoError(t, err)
+				assert.ErrorContains(t, cfg.ValidateCLI(), tc.errSub)
+			})
+		}
 	})
 }

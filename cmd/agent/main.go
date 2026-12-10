@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"bob/internal/agentstore"
 	"bob/internal/backup"
 	"bob/internal/bootstrap"
 	"bob/internal/config"
@@ -22,6 +25,7 @@ import (
 	"bob/internal/llm"
 	"bob/internal/memory"
 	"bob/internal/objectstore"
+	"bob/internal/sleep"
 	"bob/internal/store"
 	"bob/internal/trajectory"
 
@@ -38,6 +42,11 @@ func main() {
 	reembedFlag := flag.Bool("reembed", false, "Alias for -regenerate-vectors")
 	initDBFlag := flag.Bool("init-db", false, "Skip S3 database recovery on startup and initialize fresh empty databases")
 	backupFlag := flag.Bool("backup", false, "Trigger an immediate full backup of all databases to S3 and exit")
+	sleepFlag := flag.Bool("sleep", false, "Run a one-shot non-parametric sleep consolidation and maintenance pass across active databases and exit")
+	sleepDryRunFlag := flag.Bool("sleep-dry-run", false, "Run read-only sleep inspection without writing to any database or invoking an LLM")
+	sleepRetryFailedFlag := flag.Bool("sleep-retry-failed", false, "With -sleep (or -sleep-dry-run), reset failed consolidation trajectories for retry")
+	sleepChatFlag := flag.String("sleep-chat", "", "Limit -sleep / -sleep-dry-run / -sleep-prune-graph to a specific canonical chat ID")
+	sleepPruneGraphFlag := flag.Bool("sleep-prune-graph", false, "Prune junk entities from CortexDB knowledge graphs across targeted databases and exit")
 	dataDirFlag := flag.String("data-dir", "", "Override DATA_DIR directory path")
 	flag.Parse()
 
@@ -76,6 +85,33 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	if *sleepFlag || *sleepDryRunFlag || *sleepPruneGraphFlag {
+		if *sleepRetryFailedFlag && !*sleepFlag && !*sleepDryRunFlag {
+			slog.Error("-sleep-retry-failed requires -sleep or -sleep-dry-run")
+			os.Exit(2)
+		}
+		opts := sleepCLIOptions{
+			RunSleep:    *sleepFlag,
+			DryRun:      *sleepDryRunFlag,
+			RetryFailed: *sleepRetryFailedFlag,
+			ChatFilter:  strings.TrimSpace(*sleepChatFlag),
+			PruneGraph:  *sleepPruneGraphFlag,
+		}
+		if err := runSleepCLI(ctx, cfg, nil, opts, os.Stdout); err != nil {
+			slog.Error("sleep CLI pass failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if strings.TrimSpace(*sleepChatFlag) != "" {
+		slog.Error("-sleep-chat requires -sleep, -sleep-dry-run, or -sleep-prune-graph")
+		os.Exit(2)
+	}
+	if *sleepRetryFailedFlag {
+		slog.Error("-sleep-retry-failed requires -sleep or -sleep-dry-run")
+		os.Exit(2)
 	}
 
 	// Initialize S3 object storage client if configured
@@ -254,6 +290,21 @@ func main() {
 		slog.Info("trajectory exporter started", "bucket", cfg.TrajectoryBucket(), "prefix", cfg.TrajectoryS3Prefix)
 	}
 
+	// Start scheduled non-parametric sleep worker if enabled
+	var sleepWorker *sleep.Worker
+	if cfg.SleepEnabled {
+		notifier := sleepDMNotifierFunc(func(notifyCtx context.Context, chatID, msg string) error {
+			return gw.SendMessageContext(notifyCtx, chatID, msg)
+		})
+		sleepWorker, err = rt.NewSleepWorker(notifier)
+		if err != nil {
+			slog.Error("failed to initialize sleep worker", "error", err)
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		sleepWorker.Start(ctx)
+	}
+
 	slog.Info("starting agent gateway event loop")
 	if err := gw.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("gateway exited with error", "error", err)
@@ -261,6 +312,12 @@ func main() {
 
 	slog.Info("shutdown signal received, stopping agent gateway...")
 	gw.Stop()
+
+	// Stop and join sleep worker BEFORE trajectory exporter, S3 backup, and runtime close
+	if sleepWorker != nil {
+		slog.Info("stopping sleep worker...")
+		sleepWorker.Stop()
+	}
 
 	// Stop trajectory exporter and run bounded final flush before database backup and close
 	if trajExporter != nil {
@@ -318,4 +375,167 @@ func resolveRegenerateEmbedder(cfg *config.Config, httpClient *http.Client) (cor
 		}
 		return localEmb, llm.DefaultLocalModel, func() { _ = localEmb.Close() }, nil
 	}
+}
+
+type sleepDMNotifierFunc func(ctx context.Context, chatID, message string) error
+
+func (f sleepDMNotifierFunc) NotifyDM(ctx context.Context, chatID, message string) error {
+	return f(ctx, chatID, message)
+}
+
+type sleepCLIOptions struct {
+	RunSleep    bool
+	DryRun      bool
+	RetryFailed bool
+	ChatFilter  string
+	PruneGraph  bool
+}
+
+type sleepCLIOutput struct {
+	DryRun      bool                                  `json:"dry_run"`
+	ChatFilter  string                                `json:"chat_filter,omitempty"`
+	Targets     int                                   `json:"targets"`
+	Reports     []*sleep.RunReport                    `json:"reports,omitempty"`
+	GraphPruned map[string]*cortexdb.GraphPruneReport `json:"graph_pruned,omitempty"`
+	Notes       []string                              `json:"notes,omitempty"`
+	Errors      []string                              `json:"errors,omitempty"`
+}
+
+func runSleepCLI(ctx context.Context, cfg *config.Config, httpClient *http.Client, opts sleepCLIOptions, stdout io.Writer) error {
+	if cfg == nil {
+		return errors.New("configuration is required")
+	}
+	if !opts.RunSleep && !opts.DryRun && !opts.PruneGraph {
+		return errors.New("at least one sleep operation flag must be set")
+	}
+	if err := cfg.ValidateSleep(); err != nil {
+		return fmt.Errorf("invalid sleep configuration: %w", err)
+	}
+
+	var proposer sleep.Proposer
+	if opts.RunSleep && !opts.DryRun {
+		llmProposer, err := sleep.NewLLMProposer(cfg, httpClient)
+		if err != nil {
+			return fmt.Errorf("initialize sleep proposer: %w", err)
+		}
+		proposer = llmProposer
+		if cfg.SleepCrossOriginPrivateBlocked() {
+			slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+				"proposer_origin", cfg.SleepProposerOrigin(),
+			)
+		}
+	}
+
+	var embedder cortexdb.Embedder
+	if !opts.DryRun {
+		var embErr error
+		embedder, embErr = bootstrap.ResolveManagementEmbedder(cfg, httpClient)
+		if embErr != nil {
+			return fmt.Errorf("initialize sleep embedder: %w", embErr)
+		}
+	}
+
+	memMgr := memory.NewManager(cfg, embedder)
+	defer func() {
+		if closeErr := memMgr.Close(); closeErr != nil {
+			slog.Warn("failed to close memory manager after sleep CLI", "error", closeErr)
+		}
+	}()
+
+	storeProvider := agentstore.NewMemoryStoreProvider(memMgr, cfg.DataDir)
+	adapter := bootstrap.NewSleepTargetAdapter(storeProvider)
+	engine := sleep.NewEngine(cfg, adapter, proposer)
+
+	targets, err := adapter.DiscoverSleepTargets(ctx)
+	if err != nil {
+		return fmt.Errorf("discover sleep targets: %w", err)
+	}
+
+	if opts.ChatFilter != "" {
+		var filtered []sleep.ChatTarget
+		for _, t := range targets {
+			if t.ChatID == opts.ChatFilter {
+				filtered = append(filtered, t)
+			}
+		}
+		if len(filtered) == 0 {
+			return fmt.Errorf("no sleep target found matching -sleep-chat %q", opts.ChatFilter)
+		}
+		targets = filtered
+	}
+
+	out := sleepCLIOutput{
+		DryRun:     opts.DryRun,
+		ChatFilter: opts.ChatFilter,
+		Targets:    len(targets),
+	}
+
+	chatTimeout := 3 * time.Minute
+	if cfg.SleepChatTimeout > 0 {
+		chatTimeout = cfg.SleepChatTimeout
+	}
+
+	if opts.DryRun && opts.PruneGraph {
+		out.Notes = append(out.Notes, "graph prune skipped in strict read-only dry-run")
+	}
+
+	prunedDBs := make(map[string]bool)
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			out.Errors = append(out.Errors, ctx.Err().Error())
+			break
+		}
+
+		if opts.RunSleep || opts.DryRun {
+			runCtx, cancel := context.WithTimeout(ctx, chatTimeout)
+			rep, runErr := engine.RunChat(runCtx, target, sleep.RunOptions{
+				Trigger:     sleep.TriggerCLI,
+				DryRun:      opts.DryRun,
+				RetryFailed: opts.RetryFailed,
+			})
+			cancel()
+			if runErr != nil {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s: %v", target.ChatID, runErr))
+			} else if rep != nil {
+				out.Reports = append(out.Reports, rep)
+			}
+		}
+
+		if opts.PruneGraph && !opts.DryRun {
+			dbKey := target.DBPath
+			if dbKey == "" {
+				dbKey = fmt.Sprintf("%v:%s", target.IsDM, target.ChatID)
+			}
+			if !prunedDBs[dbKey] {
+				prunedDBs[dbKey] = true
+				cdb, dbErr := memMgr.GetDB(ctx, target.ChatID, target.IsDM)
+				if dbErr != nil {
+					out.Errors = append(out.Errors, fmt.Sprintf("%s graph open: %v", target.ChatID, dbErr))
+					continue
+				}
+				pruneRep, pruneErr := cdb.PruneJunkEntities(ctx, cortexdb.GraphMaintenanceOptions{DryRun: false})
+				if pruneErr != nil {
+					out.Errors = append(out.Errors, fmt.Sprintf("%s graph prune: %v", target.ChatID, pruneErr))
+					continue
+				}
+				if out.GraphPruned == nil {
+					out.GraphPruned = make(map[string]*cortexdb.GraphPruneReport)
+				}
+				out.GraphPruned[target.ChatID] = pruneRep
+			}
+		}
+	}
+
+	if stdout != nil {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if encErr := enc.Encode(out); encErr != nil {
+			out.Errors = append(out.Errors, fmt.Sprintf("encode output: %v", encErr))
+		}
+	}
+
+	if len(out.Errors) > 0 {
+		return errors.New(strings.Join(out.Errors, "; "))
+	}
+	return nil
 }

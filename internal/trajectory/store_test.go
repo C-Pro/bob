@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1233,4 +1235,325 @@ func TestTaskStateProvenance_LiteralMarkerInBasePromptRoundTrip(t *testing.T) {
 	assert.JSONEq(t, string(manifestJSON), string(manifest2))
 	assert.Equal(t, []string{"mem_1@1", "mem_2@3"}, mems2)
 	assert.Equal(t, []string{"skill_1@2", "skill_2@1"}, skills2)
+}
+
+func TestEnsureSchema_LegacyDBMigrationOrdering(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	// Simulate legacy schema before Phase 2.1 consolidation columns existed.
+	_, err = db.Exec(`
+		CREATE TABLE agent_trajectories (
+			id TEXT PRIMARY KEY,
+			run_id TEXT NOT NULL,
+			frontend_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			scope_id TEXT NOT NULL,
+			actor_id TEXT NOT NULL,
+			execution_kind TEXT NOT NULL DEFAULT 'interactive',
+			privacy_level TEXT NOT NULL DEFAULT 'private',
+			export_approved INTEGER NOT NULL DEFAULT 0,
+			generation INTEGER NOT NULL DEFAULT 1,
+			payload BLOB NOT NULL,
+			r_eval REAL NOT NULL,
+			status TEXT NOT NULL DEFAULT 'staged',
+			revision INTEGER NOT NULL DEFAULT 1,
+			exported_revision INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			completed_at DATETIME NOT NULL,
+			eligible_at DATETIME NOT NULL,
+			exported_at DATETIME
+		);
+	`)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, EnsureSchema(ctx, db))
+	// Idempotent second run must also succeed.
+	require.NoError(t, EnsureSchema(ctx, db))
+
+	cols, err := inspectTableColumns(ctx, db, "agent_trajectories")
+	require.NoError(t, err)
+	for _, col := range []string{
+		"consolidated_revision",
+		"consolidation_status",
+		"consolidated_at",
+		"consolidation_attempts",
+		"consolidation_last_error",
+	} {
+		assert.True(t, cols[col], "expected migrated column %s", col)
+	}
+
+	var idxCount int
+	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_trajectories_consolidation'").Scan(&idxCount)
+	require.NoError(t, err)
+	assert.Equal(t, 1, idxCount)
+}
+
+func TestStore_ListUnconsolidated_OwnerScopedPreLimitAndTiers(t *testing.T) {
+	_, store := setupTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	insert := func(id, actor string, completedOffset time.Duration, steps []Step, bd EvalBreakdown) {
+		traj := &Trajectory{
+			ID:          id,
+			RunID:       "run-" + id,
+			FrontendID:  "besedka",
+			SessionID:   "dm_1",
+			ScopeID:     "dm_1",
+			ActorID:     actor,
+			CreatedAt:   now.Add(completedOffset - time.Minute),
+			CompletedAt: now.Add(completedOffset),
+			UserInput:   "input-" + id,
+			FinalOutput: "output-" + id,
+			Steps:       steps,
+			Breakdown:   bd,
+		}
+		require.NoError(t, store.InsertStaged(ctx, traj, 0))
+	}
+
+	// Actor A has multiple Tier 1 items to ensure actor A cannot starve actor B under Limit=1.
+	for i := 0; i < 4; i++ {
+		insert(fmt.Sprintf("a-t1-%d", i), "actor-A", time.Duration(i)*time.Minute, nil, EvalBreakdown{
+			HasUserFeedback: true,
+			UserFeedback:    -1.0,
+		})
+	}
+
+	// Actor B has all 5 disjoint tiers (timestamps intentionally inverted vs tier priority).
+	// Tier 5: 0 tools, clean (newest)
+	insert("b-t5", "actor-B", 50*time.Minute, nil, EvalBreakdown{
+		TotalToolCalls: 0,
+	})
+	// Tier 4: 2 tools, clean
+	insert("b-t4", "actor-B", 40*time.Minute, nil, EvalBreakdown{
+		TotalToolCalls:      2,
+		SuccessfulToolCalls: 2,
+		ToolSuccessRate:     1.0,
+	})
+	// Tier 3: >= 4 tools, clean
+	insert("b-t3", "actor-B", 30*time.Minute, nil, EvalBreakdown{
+		TotalToolCalls:      4,
+		SuccessfulToolCalls: 4,
+		ToolSuccessRate:     1.0,
+	})
+	// Tier 2: FSM failed
+	insert("b-t2", "actor-B", 20*time.Minute, nil, EvalBreakdown{
+		TotalToolCalls:  1,
+		FailedToolCalls: 1,
+		FSMFailed:       true,
+	})
+	// Tier 1: neutral rating + non-empty FeedbackNote
+	insert("b-t1", "actor-B", 10*time.Minute, nil, EvalBreakdown{
+		HasUserFeedback: true,
+		UserFeedback:    0.0,
+		FeedbackNote:    "needs improvement",
+	})
+
+	// Pre-LIMIT owner scoping: Actor B must still get b-t1 with Limit=1 despite Actor A's Tier-1 backlog.
+	bOne, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		FrontendID: "besedka",
+		ScopeID:    "dm_1",
+		ActorID:    "actor-B",
+		Limit:      1,
+	})
+	require.NoError(t, err)
+	require.Len(t, bOne, 1)
+	assert.Equal(t, "b-t1", bOne[0].ID)
+
+	// Full priority order for Actor B across all 5 tiers.
+	bAll, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		FrontendID: "besedka",
+		ScopeID:    "dm_1",
+		ActorID:    "actor-B",
+		Limit:      10,
+	})
+	require.NoError(t, err)
+	require.Len(t, bAll, 5)
+	assert.Equal(t, []string{"b-t1", "b-t2", "b-t3", "b-t4", "b-t5"}, []string{
+		bAll[0].ID, bAll[1].ID, bAll[2].ID, bAll[3].ID, bAll[4].ID,
+	})
+	for i, tr := range bAll {
+		assert.Equal(t, i+1, ConsolidationTier(tr))
+	}
+
+	// OnlyHighSignal excludes Tiers 4 and 5.
+	bHigh, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		FrontendID:     "besedka",
+		ScopeID:        "dm_1",
+		ActorID:        "actor-B",
+		OnlyHighSignal: true,
+		Limit:          10,
+	})
+	require.NoError(t, err)
+	require.Len(t, bHigh, 3)
+	assert.Equal(t, []string{"b-t1", "b-t2", "b-t3"}, []string{bHigh[0].ID, bHigh[1].ID, bHigh[2].ID})
+
+	// OnlyLowSignal excludes Tiers 1-3.
+	bLow, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		FrontendID:    "besedka",
+		ScopeID:       "dm_1",
+		ActorID:       "actor-B",
+		OnlyLowSignal: true,
+		Limit:         10,
+	})
+	require.NoError(t, err)
+	require.Len(t, bLow, 2)
+	assert.Equal(t, []string{"b-t4", "b-t5"}, []string{bLow[0].ID, bLow[1].ID})
+
+	_, err = store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		OnlyHighSignal: true,
+		OnlyLowSignal:  true,
+	})
+	require.Error(t, err)
+
+	countB, err := store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{
+		FrontendID: "besedka",
+		ScopeID:    "dm_1",
+		ActorID:    "actor-B",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 5, countB)
+}
+
+func TestStore_MarkConsolidatedAndFailure_StaleRevisionAndDeadLetter(t *testing.T) {
+	db, store := setupTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	traj := &Trajectory{
+		ID:          "traj-cas",
+		RunID:       "run-cas",
+		FrontendID:  "besedka",
+		SessionID:   "dm_cas",
+		ScopeID:     "dm_cas",
+		ActorID:     "actor-cas",
+		CreatedAt:   now,
+		CompletedAt: now,
+		UserInput:   "help",
+		FinalOutput: "done",
+		Breakdown: EvalBreakdown{
+			TotalToolCalls:  1,
+			FailedToolCalls: 1,
+		},
+	}
+	require.NoError(t, store.InsertStaged(ctx, traj, 0))
+
+	// Simulate /bad feedback arriving before sleep worker finishes processing revision 1 -> bumps revision to 2.
+	updated, err := store.UpdateFeedback(ctx, FeedbackRequest{
+		MessageID:  "msg-bad-1",
+		FrontendID: "besedka",
+		SessionID:  "dm_cas",
+		ScopeID:    "dm_cas",
+		ActorID:    "actor-cas",
+		Rating:     -1.0,
+		Note:       "wrong command",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, updated.Revision)
+
+	// Late completion callback for revision 1 must advance consolidated_revision to 1
+	// WITHOUT overwriting revision 2's consolidation_status ('pending').
+	require.NoError(t, store.MarkConsolidated(ctx, "traj-cas", 1, ConsolidationStatusConsolidated, now))
+
+	var consRev, attempts int
+	var status, lastErr string
+	err = db.QueryRowContext(ctx, `
+		SELECT consolidated_revision, consolidation_status, consolidation_attempts, consolidation_last_error
+		FROM agent_trajectories WHERE id = 'traj-cas'
+	`).Scan(&consRev, &status, &attempts, &lastErr)
+	require.NoError(t, err)
+	assert.Equal(t, 1, consRev)
+	assert.Equal(t, "pending", status)
+	assert.Equal(t, 0, attempts)
+
+	// Still eligible for revision 2.
+	list, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, 2, list[0].Revision)
+
+	// Late failure callback for stale revision 1 must be a safe no-op.
+	require.NoError(t, store.RecordConsolidationFailure(ctx, "traj-cas", 1, "stale failure", 3))
+	err = db.QueryRowContext(ctx, `
+		SELECT consolidation_status, consolidation_attempts, consolidation_last_error
+		FROM agent_trajectories WHERE id = 'traj-cas'
+	`).Scan(&status, &attempts, &lastErr)
+	require.NoError(t, err)
+	assert.Equal(t, "pending", status)
+	assert.Equal(t, 0, attempts)
+	assert.Equal(t, "", lastErr)
+
+	// Record failures on revision 2 until dead-lettered at maxAttempts = 2.
+	longErr := strings.Repeat("a", 600)
+	require.NoError(t, store.RecordConsolidationFailure(ctx, "traj-cas", 2, longErr, 2))
+	err = db.QueryRowContext(ctx, `
+		SELECT consolidation_status, consolidation_attempts, length(consolidation_last_error)
+		FROM agent_trajectories WHERE id = 'traj-cas'
+	`).Scan(&status, &attempts, &consRev)
+	require.NoError(t, err)
+	assert.Equal(t, "pending", status)
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, 512, consRev)
+
+	require.NoError(t, store.RecordConsolidationFailure(ctx, "traj-cas", 2, "second error", 2))
+	err = db.QueryRowContext(ctx, `
+		SELECT consolidation_status, consolidation_attempts, consolidation_last_error
+		FROM agent_trajectories WHERE id = 'traj-cas'
+	`).Scan(&status, &attempts, &lastErr)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", status)
+	assert.Equal(t, 2, attempts)
+	assert.Equal(t, "second error", lastErr)
+
+	// Dead-lettered trajectory is excluded from ListUnconsolidated and CountUnconsolidated.
+	list, err = store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	assert.Empty(t, list)
+
+	cnt, err := store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, cnt)
+
+	// Subsequent /bad feedback bumps revision to 3 and resets consolidation_status='pending', attempts=0.
+	updated3, err := store.UpdateFeedback(ctx, FeedbackRequest{
+		MessageID:  "msg-bad-2",
+		FrontendID: "besedka",
+		SessionID:  "dm_cas",
+		ScopeID:    "dm_cas",
+		ActorID:    "actor-cas",
+		Rating:     -1.0,
+		Note:       "still broken",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, updated3.Revision)
+
+	list, err = store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+
+	// Idempotent MarkConsolidated on revision 3.
+	require.NoError(t, store.MarkConsolidated(ctx, "traj-cas", 3, ConsolidationStatusSkipped, now))
+	require.NoError(t, store.MarkConsolidated(ctx, "traj-cas", 3, ConsolidationStatusSkipped, now))
+
+	cnt, err = store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, cnt)
+
+	// Unchanged replay of revision 3 does NOT reset consolidation_status.
+	replay := *updated3
+	require.NoError(t, store.InsertStaged(ctx, &replay, 0))
+	cnt, err = store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, cnt)
+
+	// Substantive update bumps revision to 4 and resets consolidation_status='pending'.
+	changed := *updated3
+	changed.FinalOutput = "new output"
+	require.NoError(t, store.InsertStaged(ctx, &changed, 0))
+	cnt, err = store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{ActorID: "actor-cas"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, cnt)
 }

@@ -9,7 +9,8 @@ MODEL_MAX_POSITION_EMBEDDINGS = 262144
 MIN_CONFIGURABLE_SEQ_LEN = 256
 DEFAULT_MAX_SEQ_LEN = 4096
 DEFAULT_MODEL_ID = "bob-s1-0.8b"
-DEFAULT_CHECKPOINT_SHA256 = "9cd8215ff07085f84bba0e5f35538612c801ed2c81417a9b6e009ab1296fcae6"
+DEFAULT_HF_REPO = "SergeyMelekhin/bob-s1-0.8b"
+DEFAULT_CHECKPOINT_SHA256 = "9f0fb08f41fbd54c836f80d7baf9e861143a176387e22907a25c1eda5e957626"
 
 
 def _default_repo_root() -> Path:
@@ -40,8 +41,12 @@ class SidecarConfig:
     loader_kind: str = "checkpoint_overlay"
     repo_root: Path = _default_repo_root()
     checkpoint_path: Path = _default_repo_root() / "eval/jev/checkpoints/bob-s1-0.8b/model.pt"
+    checkpoint_explicit: bool = False
     expected_checkpoint_sha256: str | None = DEFAULT_CHECKPOINT_SHA256
+    hf_repo_id: str | None = None
+    hf_revision: str | None = None
     hf_cache_dir: Path | None = None
+    local_files_only: bool = True
     device: str = "auto"
     dtype: str = "auto"
     attn_implementation: str = "eager"
@@ -65,7 +70,9 @@ class SidecarConfig:
         src = os.environ if env is None else env
         repo_root = Path(src["BOB_S1_REPO_ROOT"]).resolve() if src.get("BOB_S1_REPO_ROOT") else _default_repo_root()
         default_ckpt = repo_root / "eval/jev/checkpoints/bob-s1-0.8b/model.pt"
-        checkpoint_path = Path(src["BOB_S1_CHECKPOINT"]).expanduser() if src.get("BOB_S1_CHECKPOINT") else default_ckpt
+        raw_ckpt = src.get("BOB_S1_CHECKPOINT")
+        checkpoint_explicit = bool(raw_ckpt and raw_ckpt.strip())
+        checkpoint_path = Path(raw_ckpt).expanduser() if checkpoint_explicit else default_ckpt
         if not checkpoint_path.is_absolute():
             checkpoint_path = (repo_root / checkpoint_path).resolve()
 
@@ -77,8 +84,19 @@ class SidecarConfig:
         else:
             expected_sha = raw_sha.strip().lower()
 
+        hf_repo_raw = src.get("BOB_S1_HF_REPO")
+        hf_repo_id = hf_repo_raw.strip() or None if hf_repo_raw is not None else None
+        hf_rev_raw = src.get("BOB_S1_HF_REVISION")
+        hf_revision = hf_rev_raw.strip() or None if hf_rev_raw is not None else None
+
         hf_cache_raw = src.get("BOB_S1_HF_CACHE_DIR")
         hf_cache_dir = Path(hf_cache_raw).expanduser().resolve() if hf_cache_raw else None
+
+        local_only_raw = src.get("BOB_S1_LOCAL_FILES_ONLY")
+        if local_only_raw is not None and local_only_raw.strip() != "":
+            local_files_only = local_only_raw.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            local_files_only = hf_repo_id is None
 
         loader_kind = (src.get("BOB_S1_LOADER") or "checkpoint_overlay").strip()
         if loader_kind not in ("checkpoint_overlay",):
@@ -117,8 +135,12 @@ class SidecarConfig:
             loader_kind=loader_kind,
             repo_root=repo_root,
             checkpoint_path=checkpoint_path,
+            checkpoint_explicit=checkpoint_explicit,
             expected_checkpoint_sha256=expected_sha,
+            hf_repo_id=hf_repo_id,
+            hf_revision=hf_revision,
             hf_cache_dir=hf_cache_dir,
+            local_files_only=local_files_only,
             device=device,
             dtype=dtype,
             attn_implementation=attn,

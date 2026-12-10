@@ -63,6 +63,7 @@ func EnsureDBSchema(ctx context.Context, db *sql.DB) error {
 			max_iterations INTEGER NOT NULL DEFAULT 20,
 			wait_cycles INTEGER NOT NULL DEFAULT 0,
 			context_json TEXT NOT NULL,
+			promoted_context_json TEXT NOT NULL DEFAULT '',
 			result_json TEXT,
 			error_text TEXT,
 			resume_at INTEGER,
@@ -177,6 +178,7 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	hasScopeID := false
 	hasModel := false
 	hasExecutionKind := false
+	hasPromotedContextJSON := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
@@ -206,6 +208,9 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 			}
 			if name == "execution_kind" {
 				hasExecutionKind = true
+			}
+			if name == "promoted_context_json" {
+				hasPromotedContextJSON = true
 			}
 		}
 	}
@@ -250,6 +255,11 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	if !hasExecutionKind {
 		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN execution_kind TEXT NOT NULL DEFAULT ''"); err != nil {
 			return fmt.Errorf("failed to add execution_kind column to fsm_runs: %w", err)
+		}
+	}
+	if !hasPromotedContextJSON {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN promoted_context_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add promoted_context_json column to fsm_runs: %w", err)
 		}
 	}
 	if err := trajectory.EnsureSchema(ctx, db); err != nil {

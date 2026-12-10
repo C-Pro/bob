@@ -84,7 +84,7 @@ func (s *SessionToolset) Definitions(ctx context.Context) ([]agentapi.ToolDefini
 			}
 		}
 	}
-	openaiTools := s.registry.ToolDefinitionsForSession(callSession)
+	openaiTools := s.registry.ToolDefinitionsForSessionContext(ctx, callSession)
 	defs := make([]agentapi.ToolDefinition, 0, len(openaiTools))
 	for _, t := range openaiTools {
 		if t.Function == nil || t.Function.Name == "" {

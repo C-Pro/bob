@@ -1466,3 +1466,112 @@ func TestToolLoop_DynamicToolDefinitionsRefresh(t *testing.T) {
 	assert.Equal(t, int32(1), atomic.LoadInt32(&requestedSandbox))
 	assert.Equal(t, int32(3), atomic.LoadInt32(&turn))
 }
+
+func TestToolLoop_RetriesReasoningOnlyResponse(t *testing.T) {
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprint(recover), func(t *testing.T) {
+			ctx := context.Background()
+			store := NewStore(setupTestDB(t))
+			contextJSON, err := EncodeMessages([]openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "What time is it?"}})
+			require.NoError(t, err)
+			run := &FSMRun{
+				ID: "run_reasoning_only", ChatID: "chat_1", UserID: "user_1", FSMType: FSMTypeToolLoop,
+				Status: RunStatusPending, CurrentState: StateInit, MaxIterations: 5, ContextJSON: contextJSON,
+			}
+			require.NoError(t, store.CreateRun(ctx, run))
+			client := &mockLLMClient{handler: func(_ context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				msg := openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant, ReasoningContent: "private reasoning"}
+				if len(req.Messages) > 1 {
+					assert.Contains(t, req.Messages[1].Content, "previous response was empty")
+					if recover {
+						msg.Content = "It is noon."
+					}
+				}
+				return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{Message: msg}}}, nil
+			}}
+			runner := NewToolLoopRunner(client, nil, "test-model")
+			err = runner.Execute(ctx, run, store, nil, "test-model")
+			if recover {
+				require.NoError(t, err)
+				assert.Equal(t, RunStatusCompleted, run.Status)
+				assert.Equal(t, "It is noon.", run.ResultJSON)
+			} else {
+				require.ErrorContains(t, err, "another empty or malformed response")
+				assert.Equal(t, RunStatusFailed, run.Status)
+			}
+			assert.Equal(t, int32(2), atomic.LoadInt32(&client.calls))
+			assert.NotContains(t, run.ContextJSON, "previous response was empty")
+		})
+	}
+}
+
+func TestAssistantTurnRetryHint_MalformedNameRequiresAnAdvertisedMatch(t *testing.T) {
+	schemas := []openai.Tool{{Function: &openai.FunctionDefinition{Name: "web_search"}}}
+	for _, tc := range []struct {
+		name string
+		args string
+		want bool
+	}{
+		{"web_search=\n", "{}", true},
+		{"web_search=<parameter=query>", "{}", true},
+		{"web_search", "{}", false},
+		{"web_search", `{"query":`, true},
+		{"web_search", `["query"]`, true},
+		{"other=\n", "{}", false},
+		{"other", "{}", false},
+	} {
+		msg := openai.ChatCompletionMessage{ToolCalls: []openai.ToolCall{{Function: openai.FunctionCall{Name: tc.name, Arguments: tc.args}}}}
+		assert.Equal(t, tc.want, assistantTurnRetryHint(msg, schemas) != "", tc.name)
+	}
+}
+
+func TestToolLoop_RepairsMalformedBatchBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	store := NewStore(setupTestDB(t))
+	contextJSON, err := EncodeMessages([]openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Find the forecast."}})
+	require.NoError(t, err)
+	run := &FSMRun{
+		ID: "run_repair_tool_batch", ChatID: "chat", UserID: "user", FSMType: FSMTypeToolLoop,
+		Status: RunStatusPending, CurrentState: StateInit, MaxIterations: 5, ContextJSON: contextJSON,
+	}
+	require.NoError(t, store.CreateRun(ctx, run))
+
+	var executed []string
+	invoker := ToolInvokerFunc(func(_ context.Context, name, args string) (string, error) {
+		executed = append(executed, name+":"+args)
+		return "Sunny", nil
+	})
+	tool := openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "web_search"}}
+	client := &mockLLMClient{}
+	client.handler = func(_ context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+		message := openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant}
+		switch atomic.LoadInt32(&client.calls) {
+		case 1:
+			message.ToolCalls = []openai.ToolCall{
+				{ID: "old_valid", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"old"}`}},
+				{ID: "malformed", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search=<parameter=private>"}},
+			}
+		case 2:
+			require.Empty(t, executed)
+			last := req.Messages[len(req.Messages)-1]
+			assert.Contains(t, last.Content, "None of its calls ran")
+			assert.NotContains(t, last.Content, "<parameter")
+			message.ToolCalls = []openai.ToolCall{
+				{ID: "fresh", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"forecast"}`}},
+			}
+		default:
+			assert.Equal(t, "fresh", req.Messages[len(req.Messages)-1].ToolCallID)
+			message.Content = "Sunny"
+		}
+		return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{Message: message}}}, nil
+	}
+	runner := NewToolLoopRunner(client, nil, "test-model")
+	require.NoError(t, runner.Execute(ctx, run, store, NewLegacyToolset([]openai.Tool{tool}, invoker), "test-model"))
+	assert.Equal(t, []string{`web_search:{"query":"forecast"}`}, executed)
+	assert.Equal(t, RunStatusCompleted, run.Status)
+	assert.NotContains(t, run.ContextJSON, "Tool-call error:")
+	steps, err := store.ListStepsByRun(ctx, run.ID)
+	require.NoError(t, err)
+	require.Len(t, steps, 1)
+	assert.Equal(t, "fresh", steps[0].ToolCallID)
+}

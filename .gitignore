@@ -27,6 +27,8 @@ eval/tasks/*.json
 eval/results/**/*.json
 eval/results/**/*.jsonl
 eval/results/**/*.patch
+eval/results/**/*.sqlite3*
+eval/results/**/multimodal_assets/
 eval/results/heldout/
 eval/results/train/
 eval/results/batch_*

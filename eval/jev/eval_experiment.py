@@ -347,6 +347,35 @@ def evaluate_variable_option_decisions(logits_list, rows, family, reference_logi
     }
 
 
+def _fpr_operating_point(pos_scores, labels, target_fpr: float):
+    pos_scores = np.asarray(pos_scores, dtype=np.float64)
+    labels = np.asarray(labels, dtype=int)
+    neg_mask = labels == 0
+    pos_mask = labels == 1
+    if not neg_mask.any() or not pos_mask.any():
+        return None
+    for thresh in np.sort(np.unique(pos_scores)):
+        pred = pos_scores >= thresh
+        fpr = float(pred[neg_mask].mean())
+        if fpr <= target_fpr + 1e-12:
+            tp = int((pred & pos_mask).sum())
+            n_pred = int(pred.sum())
+            return {
+                "threshold": float(thresh),
+                "fpr": fpr,
+                "recall": float(pred[pos_mask].mean()),
+                "precision": float(tp / n_pred) if n_pred > 0 else None,
+                "coverage": float(pred.mean()),
+            }
+    return {
+        "threshold": 1.000001,
+        "fpr": 0.0,
+        "recall": 0.0,
+        "precision": None,
+        "coverage": 0.0,
+    }
+
+
 def evaluate_loop_guard(model, all_loop_rows, max_seq_len, loop_limit, include_v2=True, max_v2=0):
     v1_rows = [r for r in all_loop_rows if r.get("schema_version") != "jev-extension-v2"]
     v2_rows = ([r for r in all_loop_rows if r.get("schema_version") == "jev-extension-v2"]
@@ -357,15 +386,47 @@ def evaluate_loop_guard(model, all_loop_rows, max_seq_len, loop_limit, include_v
     sampled_v1 = group_distributed_rows(v1_rows, loop_limit) if v1_rows else []
     v1_logits = decision_logits(model, sampled_v1, "loop_guard", max_seq_len) if sampled_v1 else np.zeros((0, 3))
     v1_normal = np.asarray([r["label"] == "none" for r in sampled_v1])
+    v1_stall = np.asarray([r["label"] in ("intercept", "force_synthesis") for r in sampled_v1])
     v1_fpr = float((v1_logits.argmax(-1)[v1_normal] != 0).mean()) if v1_normal.any() else None
 
     result = {
         "count": len(sampled_v1),
         "group_count": len({r["task_group"] for r in sampled_v1}),
         "negative_count": int(v1_normal.sum()),
+        "positive_count": int(v1_stall.sum()),
         "false_positive_rate": v1_fpr,
         "positive_recall": None,
     }
+    if sampled_v1 and v1_stall.any() and v1_normal.any():
+        v1_probs = probabilities(v1_logits)
+        y_stall = v1_stall.astype(int)
+        p_stall = np.clip(1.0 - v1_probs[:, 0], 0.0, 1.0)
+        bin_probs = np.stack([1.0 - p_stall, p_stall], axis=-1)
+        bin_metrics = classification_metrics(bin_probs, y_stall.tolist())
+        raw_pred_stall = v1_logits.argmax(-1) != 0
+        raw_tp = int((raw_pred_stall & v1_stall).sum())
+        raw_fp = int((raw_pred_stall & v1_normal).sum())
+        raw_recall = float(raw_pred_stall[v1_stall].mean())
+        raw_prec = float(raw_tp / (raw_tp + raw_fp)) if (raw_tp + raw_fp) > 0 else 0.0
+        raw_f1 = float(2 * raw_prec * raw_recall / max(1e-12, raw_prec + raw_recall)) if (raw_prec + raw_recall) > 0 else 0.0
+        raw_bal_acc = 0.5 * ((1.0 - float(v1_fpr or 0.0)) + raw_recall)
+        result["positive_recall"] = raw_recall
+        result["real_teacher_binary"] = {
+            "roc_auc": bin_metrics["roc_auc"],
+            "pr_auc": bin_metrics["pr_auc"],
+            "accuracy": float((raw_pred_stall == v1_stall).mean()),
+            "balanced_accuracy": float(raw_bal_acc),
+            "raw_argmax_fpr": v1_fpr,
+            "raw_argmax_recall": raw_recall,
+            "raw_argmax_precision": raw_prec,
+            "raw_argmax_f1": raw_f1,
+            "brier": bin_metrics["brier"],
+            "nll": bin_metrics["nll"],
+            "operating_points": {
+                "fpr_le_05": _fpr_operating_point(p_stall, y_stall, 0.05),
+                "fpr_le_10": _fpr_operating_point(p_stall, y_stall, 0.10),
+            },
+        }
     if v2_rows:
         v2_logits = decision_logits(model, v2_rows, "loop_guard", max_seq_len)
         v2_probs = probabilities(v2_logits)
@@ -388,11 +449,13 @@ def evaluate_loop_guard(model, all_loop_rows, max_seq_len, loop_limit, include_v
             "brier": syn_metrics["brier"],
             "nll": syn_metrics["nll"],
         }
-        result["positive_recall"] = float(np.mean([
+        syn_pos_rec = float(np.mean([
             named_classes[c]["recall"] for c in ("intercept", "force_synthesis")
             if c in named_classes and named_classes[c]["support"] > 0
         ]))
-    else:
+        if result["positive_recall"] is None:
+            result["positive_recall"] = syn_pos_rec
+    if not v2_rows and not v1_stall.any():
         result["limitation"] = "all-none dataset cannot validate true-loop detection"
     return result
 
@@ -576,6 +639,32 @@ def write_report(report, directory, prefix="experiment_report"):
                 f"| {name} | {g_acc} | {g_kl} | {lg_fpr} | {lg_f1} | "
                 f"{_emb_pair('embeddings')} | {_emb_pair('emb_pairs_bilingual')} | {_emb_pair('multimodal_emb_pairs')} | {m_acc} |"
             )
+
+    has_real_loop = any(
+        isinstance(v.get("loop_guard", {}).get("real_teacher_binary"), dict)
+        for v in report["models"].values()
+    )
+    if has_real_loop:
+        lines += [
+            "",
+            "### Real-Teacher Loop Guard (V1)",
+            "",
+            "| Model | Real Loop AUC | Raw FPR | Raw Rec | Raw Prec | Rec@5%FPR | Rec@10%FPR |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for name, value in report["models"].items():
+            rtb = value.get("loop_guard", {}).get("real_teacher_binary")
+            if not isinstance(rtb, dict):
+                continue
+            auc_s = f"{rtb['roc_auc']:.4f}" if rtb.get("roc_auc") is not None else "n/a"
+            fpr_s = f"{rtb['raw_argmax_fpr']:.4f}" if rtb.get("raw_argmax_fpr") is not None else "n/a"
+            rec_s = f"{rtb['raw_argmax_recall']:.4f}" if rtb.get("raw_argmax_recall") is not None else "n/a"
+            prec_s = f"{rtb['raw_argmax_precision']:.4f}" if rtb.get("raw_argmax_precision") is not None else "n/a"
+            op5 = rtb.get("operating_points", {}).get("fpr_le_05") or {}
+            op10 = rtb.get("operating_points", {}).get("fpr_le_10") or {}
+            r5_s = f"{op5['recall']:.4f}" if "recall" in op5 else "n/a"
+            r10_s = f"{op10['recall']:.4f}" if "recall" in op10 else "n/a"
+            lines.append(f"| {name} | {auc_s} | {fpr_s} | {rec_s} | {prec_s} | {r5_s} | {r10_s} |")
 
     lines += ["", "Current-Policy reuses the teacher verdict that defines compaction labels; its score is circular, not independent policy validation.",
               "", "Coverage is measured on held-out folds/dev using the cal threshold; <=5% error is not guaranteed.",
@@ -857,6 +946,22 @@ def run_cal_cv_evaluation(args):
         model.eval()
         if model.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
+        if name == "zero_shot_kev" and not record_in_report:
+            with torch.no_grad():
+                if "generic_decisions" in cal_data:
+                    zs_ref_logits["generic_decisions"] = decision_logits_list(
+                        model, cal_data["generic_decisions"], "generic_decisions", args.max_seq_len
+                    )
+                if "multimodal_decisions" in cal_data:
+                    zs_ref_logits["multimodal_decisions"] = decision_logits_list(
+                        model, cal_data["multimodal_decisions"], "multimodal_decisions",
+                        args.max_seq_len, dataset_root=dataset_root,
+                    )
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
         result = {
             "decisions": {},
             "checkpoint_metadata": checkpoint_metadata,
@@ -953,6 +1058,22 @@ def run_evaluation(args):
         model.eval()
         if model.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
+        if name == "zero_shot_kev" and not record_in_report:
+            with torch.no_grad():
+                if "generic_decisions" in data["dev"]:
+                    zs_ref_logits["generic_decisions"] = decision_logits_list(
+                        model, data["dev"]["generic_decisions"], "generic_decisions", args.max_seq_len
+                    )
+                if "multimodal_decisions" in data["dev"]:
+                    zs_ref_logits["multimodal_decisions"] = decision_logits_list(
+                        model, data["dev"]["multimodal_decisions"], "multimodal_decisions",
+                        args.max_seq_len, dataset_root=dataset_root,
+                    )
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
         result = {"decisions": {}, "checkpoint_metadata": checkpoint_metadata,
                   "kev_original_temperature": model.temperature,
                   "embedding_head": "untrained_random_projection" if name == "zero_shot_kev" else "trained"}

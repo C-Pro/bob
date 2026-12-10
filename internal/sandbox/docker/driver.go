@@ -42,6 +42,8 @@ type Driver struct {
 	forwarderPort       int
 	resolver            *net.Resolver
 	hostDataDirDetected bool
+	rootlessDetected    bool
+	rootless            bool
 }
 
 // Config provides configuration parameters for the Docker driver.
@@ -159,6 +161,60 @@ func (d *Driver) Available(ctx context.Context) bool {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	return resp.StatusCode == http.StatusOK
+}
+
+func securityOptionsHasRootless(opts []string) bool {
+	for _, opt := range opts {
+		for _, token := range strings.Split(opt, ",") {
+			trimmed := strings.TrimSpace(token)
+			if trimmed == "name=rootless" || trimmed == "rootless" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRootlessDaemon checks and caches whether the target Docker daemon runs in rootless mode.
+// On rootless daemons, container UID 0 maps to the unprivileged host user UID:GID.
+func (d *Driver) isRootlessDaemon(ctx context.Context) bool {
+	d.mu.Lock()
+	if d.rootlessDetected {
+		res := d.rootless
+		d.mu.Unlock()
+		return res
+	}
+	d.mu.Unlock()
+
+	infoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(infoCtx, http.MethodGet, "http://localhost/info", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var info struct {
+		SecurityOptions []string `json:"SecurityOptions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return false
+	}
+
+	rootless := securityOptionsHasRootless(info.SecurityOptions)
+	d.mu.Lock()
+	d.rootlessDetected = true
+	d.rootless = rootless
+	d.mu.Unlock()
+	return rootless
 }
 
 // Create spawns an idle sandbox container and initializes user mounts.
@@ -410,10 +466,15 @@ func (d *Driver) Create(ctx context.Context, sbx *sandbox.UserSandbox, userWorks
 		}
 	}
 
+	containerUser := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if d.isRootlessDaemon(ctx) {
+		containerUser = "0:0"
+	}
+
 	createPayload := map[string]interface{}{
 		"Image":      image,
 		"Cmd":        containerCmd,
-		"User":       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"User":       containerUser,
 		"WorkingDir": sandbox.DefaultWorkspaceMountPath,
 		"HostConfig": hostConfig,
 	}

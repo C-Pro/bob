@@ -2,10 +2,13 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -219,6 +222,30 @@ func (s *Store) ProposeSkill(ctx context.Context, item *KnowledgeItem, version *
 	if s.db == nil {
 		return nil, nil, errors.New("database connection is nil")
 	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	createdItem, createdVer, err := s.ProposeSkillTx(ctx, tx, item, version)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("failed to commit propose skill: %w", err)
+	}
+
+	return createdItem, createdVer, nil
+}
+
+// ProposeSkillTx creates a new skill item or appends a new proposed revision inside an existing SQLite transaction.
+func (s *Store) ProposeSkillTx(ctx context.Context, tx *sql.Tx, item *KnowledgeItem, version *SkillVersion) (*KnowledgeItem, *SkillVersion, error) {
+	if tx == nil {
+		return nil, nil, errors.New("transaction is nil")
+	}
 	if version == nil {
 		return nil, nil, errors.New("skill version cannot be nil")
 	}
@@ -230,11 +257,6 @@ func (s *Store) ProposeSkill(ctx context.Context, item *KnowledgeItem, version *
 	}
 
 	now := time.Now().Unix()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	isNewItem := false
 	targetItemID := version.ItemID
@@ -331,7 +353,7 @@ func (s *Store) ProposeSkill(ctx context.Context, item *KnowledgeItem, version *
 	}
 
 	var maxRev int
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(MAX(revision), 0) FROM skill_versions WHERE item_id = ?
 	`, item.ID).Scan(&maxRev)
 	if err != nil {
@@ -351,7 +373,9 @@ func (s *Store) ProposeSkill(ctx context.Context, item *KnowledgeItem, version *
 	}
 	version.Provenance.ChatID = item.ChatID
 	version.Provenance.UserID = item.UserID
-	version.Provenance.CreatedAt = now
+	if version.Provenance.CreatedAt == 0 {
+		version.Provenance.CreatedAt = now
+	}
 	version.Provenance.ContentHash = ComputeContentHash(version.InstructionsMarkdown)
 
 	triggersJSON, err := json.Marshal(version.Triggers)
@@ -388,10 +412,6 @@ func (s *Store) ProposeSkill(ctx context.Context, item *KnowledgeItem, version *
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to update knowledge item updated_at: %w", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, nil, fmt.Errorf("failed to commit propose skill: %w", err)
 	}
 
 	return item, version, nil
@@ -563,6 +583,15 @@ type KnowledgeCounts struct {
 	SkillCount  int
 }
 
+// SkillCatalogEntry holds lightweight metadata for an active approved skill shown in prompts.
+type SkillCatalogEntry struct {
+	ItemID      string
+	VersionID   string
+	Name        string
+	Description string
+	Triggers    []string
+}
+
 // ActiveCounts returns the number of active, non-expired memories and skills for a chat context.
 func (s *Store) ActiveCounts(ctx context.Context, chatID string) (KnowledgeCounts, error) {
 	if s.db == nil {
@@ -586,6 +615,131 @@ func (s *Store) ActiveCounts(ctx context.Context, chatID string) (KnowledgeCount
 		return KnowledgeCounts{}, fmt.Errorf("failed to query knowledge counts: %w", err)
 	}
 	return counts, nil
+}
+
+// ActiveCountsForOwner returns the number of active, non-expired memories and skills
+// owned strictly by (chatID, userID).
+func (s *Store) ActiveCountsForOwner(ctx context.Context, chatID, userID string) (KnowledgeCounts, error) {
+	if s.db == nil {
+		return KnowledgeCounts{}, errors.New("database connection is nil")
+	}
+
+	now := time.Now().Unix()
+	query := `
+		SELECT
+			(SELECT COUNT(*) FROM knowledge_items k
+			 WHERE k.chat_id = ? AND k.user_id = ? AND k.kind = 'memory' AND k.status = 'active'
+			   AND k.active_version_id IS NOT NULL AND k.active_version_id != ''
+			   AND k.active_version_id NOT IN (SELECT id FROM memory_versions WHERE expires_at IS NOT NULL AND expires_at <= ?)),
+			(SELECT COUNT(*) FROM knowledge_items k
+			 WHERE k.chat_id = ? AND k.user_id = ? AND k.kind = 'skill' AND k.status = 'active'
+			   AND k.active_version_id IS NOT NULL AND k.active_version_id != '')
+	`
+	var counts KnowledgeCounts
+	err := s.db.QueryRowContext(ctx, query, chatID, userID, now, chatID, userID).Scan(&counts.MemoryCount, &counts.SkillCount)
+	if err != nil {
+		return KnowledgeCounts{}, fmt.Errorf("failed to query owner knowledge counts: %w", err)
+	}
+	return counts, nil
+}
+
+// FindActiveSkillByName resolves the most recently updated active approved skill owned by (chatID, userID)
+// matching name case-insensitively.
+func (s *Store) FindActiveSkillByName(ctx context.Context, chatID, userID, name string) (*KnowledgeItem, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database connection is nil")
+	}
+	normChat := strings.TrimSpace(chatID)
+	normUser := strings.TrimSpace(userID)
+	normName := strings.TrimSpace(name)
+	if normChat == "" || normUser == "" || normName == "" {
+		return nil, ErrNotFound
+	}
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT i.id, i.chat_id, i.user_id, i.kind, i.status, i.active_version_id, i.created_at, i.updated_at
+		FROM knowledge_items i
+		JOIN skill_versions v ON i.active_version_id = v.id
+		WHERE i.chat_id = ?
+		  AND i.user_id = ?
+		  AND i.kind = 'skill'
+		  AND i.status = 'active'
+		  AND i.active_version_id IS NOT NULL
+		  AND i.active_version_id != ''
+		  AND v.status = 'approved'
+		  AND LOWER(v.name) = LOWER(?)
+		ORDER BY i.updated_at DESC, i.id ASC
+		LIMIT 1
+	`, normChat, normUser, normName)
+
+	var item KnowledgeItem
+	var activeVer sql.NullString
+	err := row.Scan(
+		&item.ID, &item.ChatID, &item.UserID, &item.Kind,
+		&item.Status, &activeVer, &item.CreatedAt, &item.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("failed to find active skill by name: %w", err)
+	}
+	if activeVer.Valid {
+		item.ActiveVersionID = activeVer.String
+	}
+	return &item, nil
+}
+
+// ListActiveSkillCatalog returns lightweight summaries of active approved skills owned by (chatID, userID),
+// ordered most recently updated first.
+func (s *Store) ListActiveSkillCatalog(ctx context.Context, chatID, userID string, limit int) ([]SkillCatalogEntry, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database connection is nil")
+	}
+	if strings.TrimSpace(chatID) == "" || strings.TrimSpace(userID) == "" {
+		return nil, errors.New("chatID and userID are required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT i.id, v.id, v.name, v.description, v.triggers_json
+		FROM knowledge_items i
+		JOIN skill_versions v ON i.active_version_id = v.id
+		WHERE i.chat_id = ?
+		  AND i.user_id = ?
+		  AND i.kind = 'skill'
+		  AND i.status = 'active'
+		  AND i.active_version_id IS NOT NULL
+		  AND i.active_version_id != ''
+		  AND v.status = 'approved'
+		ORDER BY i.updated_at DESC, i.id ASC
+		LIMIT ?
+	`, chatID, userID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active skill catalog: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var entries []SkillCatalogEntry
+	for rows.Next() {
+		var entry SkillCatalogEntry
+		var triggersJSON string
+		if err := rows.Scan(&entry.ItemID, &entry.VersionID, &entry.Name, &entry.Description, &triggersJSON); err != nil {
+			return nil, fmt.Errorf("failed to scan active skill catalog entry: %w", err)
+		}
+		if strings.TrimSpace(triggersJSON) != "" {
+			if err := json.Unmarshal([]byte(triggersJSON), &entry.Triggers); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal triggers for %s: %w", entry.VersionID, err)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating active skill catalog: %w", err)
+	}
+	return entries, nil
 }
 
 // ListItems retrieves knowledge items matching the chat ID, kind, and optional status filter.
@@ -667,7 +821,7 @@ func (s *Store) ListItems(ctx context.Context, chatID string, kind ItemKind, sta
 			query = `
 				SELECT id, chat_id, user_id, kind, status, active_version_id, created_at, updated_at
 				FROM knowledge_items
-				WHERE chat_id = ? AND kind = 'memory' AND status NOT IN ('forgotten', 'archived') AND (
+				WHERE chat_id = ? AND kind = 'memory' AND status != 'forgotten' AND (
 					id IN (SELECT item_id FROM memory_versions WHERE status = 'expired' OR (expires_at IS NOT NULL AND expires_at <= ?))
 				)
 				ORDER BY updated_at DESC
@@ -2128,4 +2282,279 @@ func (s *Store) DiscardStaleDeletionJob(ctx context.Context, versionID string) (
 		return false, fmt.Errorf("failed to commit tx: %w", err)
 	}
 	return true, nil
+}
+
+// ExpiredMemory describes an approved memory version transitioned to expired during TTL sweeping.
+type ExpiredMemory struct {
+	ItemID    string `json:"item_id"`
+	VersionID string `json:"version_id"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+// ExpireMemories transitions up to limit approved memory versions with expires_at <= nowUnix to 'expired',
+// updates their parent knowledge_items (preserving 'pending' if proposed revisions remain, otherwise 'archived'),
+// and enqueues their version IDs in pending_index_deletions.
+func (s *Store) ExpireMemories(ctx context.Context, nowUnix int64, limit int) ([]ExpiredMemory, error) {
+	if s.db == nil {
+		return nil, errors.New("database connection is nil")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin expire memories tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	expired, err := s.ExpireMemoriesTx(ctx, tx, nowUnix, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit expire memories tx: %w", err)
+	}
+	return expired, nil
+}
+
+// ExpireMemoriesTx expires up to limit approved memory versions inside an existing SQLite transaction.
+func (s *Store) ExpireMemoriesTx(ctx context.Context, tx *sql.Tx, nowUnix int64, limit int) ([]ExpiredMemory, error) {
+	if tx == nil {
+		return nil, errors.New("transaction is nil")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT item_id, id, expires_at
+		FROM memory_versions
+		WHERE status = 'approved' AND expires_at IS NOT NULL AND expires_at <= ?
+		ORDER BY expires_at ASC
+		LIMIT ?
+	`, nowUnix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query expired memories: %w", err)
+	}
+
+	var expired []ExpiredMemory
+	for rows.Next() {
+		var em ExpiredMemory
+		if err := rows.Scan(&em.ItemID, &em.VersionID, &em.ExpiresAt); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("failed to scan expired memory: %w", err)
+		}
+		expired = append(expired, em)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	if len(expired) == 0 {
+		return nil, nil
+	}
+
+	for _, em := range expired {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE memory_versions
+			SET status = 'expired'
+			WHERE id = ? AND status = 'approved'
+		`, em.VersionID); err != nil {
+			return nil, fmt.Errorf("failed to mark memory version %s expired: %w", em.VersionID, err)
+		}
+
+		var hasPending int
+		err := tx.QueryRowContext(ctx, `
+			SELECT 1 FROM memory_versions WHERE item_id = ? AND status = 'proposed' LIMIT 1
+		`, em.ItemID).Scan(&hasPending)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("failed to check pending revisions for %s: %w", em.ItemID, err)
+		}
+		nextStatus := string(ItemStatusArchived)
+		if err == nil && hasPending == 1 {
+			nextStatus = string(ItemStatusPending)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE knowledge_items
+			SET active_version_id = NULL,
+			    status = ?,
+			    updated_at = ?
+			WHERE id = ? AND active_version_id = ?
+		`, nextStatus, nowUnix, em.ItemID, em.VersionID); err != nil {
+			return nil, fmt.Errorf("failed to update parent knowledge item %s: %w", em.ItemID, err)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO pending_index_deletions (version_id, namespace, created_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(version_id) DO NOTHING
+		`, em.VersionID, NamespaceMemories, nowUnix); err != nil {
+			return nil, fmt.Errorf("failed to enqueue expired memory %s for deletion: %w", em.VersionID, err)
+		}
+	}
+
+	return expired, nil
+}
+
+// CountPendingVersionsTx counts proposed versions in chatID/userID scope for kind inside an open transaction.
+func (s *Store) CountPendingVersionsTx(ctx context.Context, tx *sql.Tx, chatID, userID string, kind ItemKind) (int, error) {
+	if tx == nil {
+		return 0, errors.New("transaction is nil")
+	}
+	if !IsValidItemKind(kind) {
+		return 0, fmt.Errorf("%w: invalid item kind %q", ErrInvalidStatus, kind)
+	}
+
+	table := "memory_versions"
+	if kind == KindSkill {
+		table = "skill_versions"
+	}
+
+	var count int
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT COUNT(*)
+		FROM %s v
+		JOIN knowledge_items i ON v.item_id = i.id
+		WHERE v.status = 'proposed'
+		  AND v.chat_id = ?
+		  AND v.user_id = ?
+		  AND i.status NOT IN ('forgotten', 'archived')
+	`, table), chatID, userID).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count pending %s versions: %w", kind, err)
+	}
+	return count, nil
+}
+
+// ComputeSkillCompositeHash computes a deterministic SHA-256 hash over normalized skill metadata and instructions.
+func ComputeSkillCompositeHash(name, description string, triggers, tags []string, instructionsMarkdown string) string {
+	normTriggers := normalizeUniqueSortedStrings(triggers)
+	normTags := normalizeUniqueSortedStrings(tags)
+	payload, _ := json.Marshal(struct {
+		Name         string   `json:"name"`
+		Description  string   `json:"description"`
+		Triggers     []string `json:"triggers"`
+		Tags         []string `json:"tags"`
+		Instructions string   `json:"instructions"`
+	}{
+		Name:         strings.TrimSpace(name),
+		Description:  strings.TrimSpace(description),
+		Triggers:     normTriggers,
+		Tags:         normTags,
+		Instructions: strings.TrimSpace(instructionsMarkdown),
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeUniqueSortedStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; !ok {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ListActiveOrProposedSkillVersionsTx returns all proposed or approved skill versions in (chatID, userID)
+// whose parent knowledge_item is not forgotten or archived.
+func (s *Store) ListActiveOrProposedSkillVersionsTx(ctx context.Context, tx *sql.Tx, chatID, userID string) ([]*SkillVersion, error) {
+	if tx == nil {
+		return nil, errors.New("transaction is nil")
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT v.id, v.item_id, v.revision, v.name, v.description, v.triggers_json, v.tags_json,
+		       v.instructions_markdown, v.status, v.chat_id, v.user_id, v.source_message_seq,
+		       v.fsm_run_id, v.content_hash, v.created_at, v.reviewed_at, v.reviewed_by, v.index_status
+		FROM skill_versions v
+		JOIN knowledge_items i ON v.item_id = i.id
+		WHERE v.chat_id = ?
+		  AND v.user_id = ?
+		  AND v.status IN ('proposed', 'approved')
+		  AND i.status NOT IN ('forgotten', 'archived')
+		ORDER BY v.created_at DESC
+	`, chatID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active or proposed skill versions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var versions []*SkillVersion
+	for rows.Next() {
+		var v SkillVersion
+		var triggersJSON, tagsJSON string
+		var srcSeq, reviewedAt sql.NullInt64
+		var fsmRunID, reviewedBy sql.NullString
+
+		if err := rows.Scan(
+			&v.ID, &v.ItemID, &v.Revision, &v.Name, &v.Description, &triggersJSON, &tagsJSON,
+			&v.InstructionsMarkdown, &v.Status, &v.Provenance.ChatID, &v.Provenance.UserID,
+			&srcSeq, &fsmRunID, &v.Provenance.ContentHash, &v.Provenance.CreatedAt,
+			&reviewedAt, &reviewedBy, &v.IndexStatus,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan skill version: %w", err)
+		}
+		if err := json.Unmarshal([]byte(triggersJSON), &v.Triggers); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal triggers for %s: %w", v.ID, err)
+		}
+		if err := json.Unmarshal([]byte(tagsJSON), &v.Tags); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal tags for %s: %w", v.ID, err)
+		}
+		if srcSeq.Valid {
+			val := srcSeq.Int64
+			v.Provenance.SourceMessageSeq = &val
+		}
+		if fsmRunID.Valid {
+			v.Provenance.FSMRunID = fsmRunID.String
+		}
+		if reviewedAt.Valid {
+			val := reviewedAt.Int64
+			v.Provenance.ReviewedAt = &val
+		}
+		if reviewedBy.Valid {
+			v.Provenance.ReviewedBy = reviewedBy.String
+		}
+		versions = append(versions, &v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return versions, nil
+}
+
+// HasMatchingCompositeSkillTx reports whether any active or proposed skill version in (chatID, userID)
+// has the exact same normalized composite hash.
+func (s *Store) HasMatchingCompositeSkillTx(ctx context.Context, tx *sql.Tx, chatID, userID, compositeHash string) (bool, error) {
+	if compositeHash == "" {
+		return false, nil
+	}
+	versions, err := s.ListActiveOrProposedSkillVersionsTx(ctx, tx, chatID, userID)
+	if err != nil {
+		return false, err
+	}
+	for _, v := range versions {
+		if ComputeSkillCompositeHash(v.Name, v.Description, v.Triggers, v.Tags, v.InstructionsMarkdown) == compositeHash {
+			return true, nil
+		}
+	}
+	return false, nil
 }

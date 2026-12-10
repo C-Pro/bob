@@ -200,7 +200,7 @@ var (
 		"properties": map[string]interface{}{
 			"skill_id": map[string]interface{}{
 				"type":        "string",
-				"description": "The stable skill identifier returned by discover_skills. Do not guess or invent IDs; only use IDs explicitly returned by discover_skills.",
+				"description": "The skill identifier ('skill_...' with optional '@rev' revision suffix) or exact active skill name.",
 			},
 		},
 		"required": []string{"skill_id"},
@@ -846,6 +846,22 @@ func (r *Registry) executeDiscoverSkills(ctx context.Context, argsJSON string) (
 	return string(out), nil
 }
 
+func isHexIDString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLowerHex := c >= 'a' && c <= 'f'
+		isUpperHex := c >= 'A' && c <= 'F'
+		if !isDigit && !isLowerHex && !isUpperHex {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Registry) executeLoadSkill(ctx context.Context, argsJSON string) (string, error) {
 	session, ok := ChatSessionFromContext(ctx)
 	if !ok {
@@ -870,25 +886,82 @@ func (r *Registry) executeLoadSkill(ctx context.Context, argsJSON string) (strin
 	if skillID == "" {
 		return "", errors.New("skill_id cannot be empty")
 	}
-	itemID, rev, hasRev, err := knowledge.ParseItemOrVersionRef(skillID)
-	if err != nil || !strings.HasPrefix(itemID, "skill_") {
-		return "", fmt.Errorf("invalid skill_id %q: must start with 'skill_'", skillID)
+	baseRef, rev, hasRev, err := knowledge.ParseItemOrVersionRef(skillID)
+	if err != nil {
+		return "", fmt.Errorf("invalid skill_id %q: %w", skillID, err)
 	}
 
 	if r.knowledgeStoreProvider == nil {
+		if strings.HasPrefix(baseRef, knowledge.PrefixMemory) {
+			return "", fmt.Errorf("invalid skill_id %q: must start with 'skill_'", skillID)
+		}
 		return "", errors.New("knowledge store provider is not configured")
 	}
 
 	store, err := r.knowledgeStoreProvider.GetKnowledgeStore(ctx, session.ChatID, session.IsDM)
 	if err != nil {
-		session.KnowledgeBudget.Evict(itemID)
+		if strings.HasPrefix(baseRef, knowledge.PrefixSkill) {
+			session.KnowledgeBudget.Evict(baseRef)
+		}
 		return "", fmt.Errorf("failed to get knowledge store: %w", err)
 	}
 
-	item, err := store.GetItem(ctx, itemID)
-	if err != nil {
-		session.KnowledgeBudget.Evict(itemID)
-		return "", fmt.Errorf("skill %s not found: %w", itemID, err)
+	itemID := ""
+	var item *knowledge.KnowledgeItem
+	if strings.HasPrefix(baseRef, knowledge.PrefixSkill) {
+		candItem, getErr := store.GetItem(ctx, baseRef)
+		if getErr == nil && candItem != nil {
+			itemID = candItem.ID
+			item = candItem
+			err = nil
+		} else {
+			// A valid skill name may itself start with "skill_" (e.g. "skill_review"); fall back to owner-scoped name lookup.
+			namedItem, nameErr := store.FindActiveSkillByName(ctx, session.ChatID, session.UserID, baseRef)
+			if nameErr == nil && namedItem != nil {
+				itemID = namedItem.ID
+				item = namedItem
+				err = nil
+			} else {
+				itemID = baseRef
+				err = getErr
+			}
+		}
+	} else {
+		if isHexIDString(baseRef) {
+			// Precedence: bare hex item ID match in owner scope before exact skill name match.
+			candidateID := knowledge.PrefixSkill + strings.ToLower(baseRef)
+			candItem, candErr := store.GetItem(ctx, candidateID)
+			if candErr == nil && candItem != nil &&
+				candItem.Kind == knowledge.KindSkill &&
+				candItem.ChatID == session.ChatID &&
+				candItem.UserID == session.UserID {
+				itemID = candItem.ID
+				item = candItem
+				err = nil
+			}
+		}
+		if item == nil {
+			namedItem, nameErr := store.FindActiveSkillByName(ctx, session.ChatID, session.UserID, baseRef)
+			if nameErr == nil && namedItem != nil {
+				itemID = namedItem.ID
+				item = namedItem
+				err = nil
+			} else if strings.HasPrefix(baseRef, knowledge.PrefixMemory) {
+				return "", fmt.Errorf("invalid skill_id %q: must start with 'skill_'", skillID)
+			} else if nameErr != nil {
+				err = nameErr
+			}
+		}
+	}
+
+	if err != nil || item == nil {
+		if itemID != "" {
+			session.KnowledgeBudget.Evict(itemID)
+		}
+		if err == nil {
+			err = knowledge.ErrNotFound
+		}
+		return "", fmt.Errorf("skill %s not found: %w", skillID, err)
 	}
 	if item.Kind != knowledge.KindSkill {
 		session.KnowledgeBudget.Evict(itemID)

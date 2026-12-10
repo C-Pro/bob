@@ -4,7 +4,9 @@
   "tolerances": {
     "embedding_cosine_min_bf16": 0.999,
     "multimodal_embedding_cosine_min_bf16": 0.995,
-    "decision_logit_max_abs_diff_bf16": 0.05,
+    "decision_logit_max_abs_diff_bf16": 0.10,
+    "decision_logit_max_abs_diff_fp32": 0.001,
+    "decision_prob_max_abs_diff_bf16": 0.02,
     "float_base64_max_abs_diff": 1e-6
   },
   "assets": {

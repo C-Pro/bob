@@ -264,3 +264,18 @@ for rollout_file in batch_dir.glob("*.json"):
     compactions = data["trajectory"]["compactions"]
     print(f"Task: {task_id:<30} Benchmark: {benchmark:<15} Steps: {len(steps):<4} Compactions: {len(compactions)}")
 ```
+
+
+### OpenRouter loop labels
+
+With `OPENROUTER_API_KEY` set in the environment, build the dataset against the certified train pool:
+
+```bash
+python3 eval/harness/build_jev_dataset.py \
+  --rollout-dir eval/results/train/batch_train_pool_1794581821 \
+  --loop-label-source openrouter \
+  --loop-label-workers 8 \
+  --output-dir eval/results/jev_dataset_jev114
+```
+
+Jev 1.14 classifies proposed batches from the preceding tool history. Requests include the objective, redacted arguments, statuses, exit codes, and observation equality IDs. Raw tool output stays local. Only supported train benchmarks are submitted. The SQLite cache stores verdicts keyed by model, rubric, and request contents so interrupted builds can resume, and `--loop-label-workers` controls bounded concurrent pre-warming. `stats.json` reports the label distribution by train partition and the audit lists refusal and exclusion reasons. A build requires both stall and non-stall judgments. The extension builder uses these rows when it finds them in the base dataset. [OpenRouter Decisions API](https://openrouter.ai/docs/guides/features/decisions)
