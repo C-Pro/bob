@@ -12,6 +12,7 @@ type SleepStatusReport struct {
 	ChatID                 string
 	ActorID                string
 	UnconsolidatedCount    int
+	FailedCount            int
 	PendingSkillProposals  int
 	LastRunID              string
 	LastRunStatus          string
@@ -22,6 +23,13 @@ type SleepStatusReport struct {
 	LastRunMemoriesExpired int
 	LastRunEpisodesPruned  int
 	LastRunError           string
+	Warnings               []string
+}
+
+// SleepRunOptions configures a /sleep run invocation.
+type SleepRunOptions struct {
+	DryRun      bool
+	RetryFailed bool
 }
 
 // SleepRunReport holds command-facing execution metrics for a /sleep run invocation.
@@ -47,7 +55,7 @@ type SleepRunReport struct {
 // without introducing an import dependency on internal/sleep.
 type SleepRunner interface {
 	Status(ctx context.Context, chatID, actorID string) (*SleepStatusReport, error)
-	Run(ctx context.Context, chatID, actorID string, dryRun bool) (*SleepRunReport, error)
+	Run(ctx context.Context, chatID, actorID string, opts SleepRunOptions) (*SleepRunReport, error)
 }
 
 // SleepHandler handles /sleep slash commands strictly inside authorized DMs.
@@ -93,7 +101,7 @@ func (h *SleepHandler) Handle(ctx context.Context, req Request) (Result, error) 
 	default:
 		helpText := "🌙 **Sleep Commands:**\n" +
 			"• `/sleep status` — Inspect unconsolidated trajectories, pending skill proposals, and last sleep run\n" +
-			"• `/sleep run [--dry-run]` — Run consolidation and maintenance for this DM"
+			"• `/sleep run [--dry-run] [--retry-failed]` — Run consolidation and maintenance for this DM"
 		return Result{Reply: helpText}, nil
 	}
 }
@@ -116,6 +124,9 @@ func (h *SleepHandler) handleStatus(ctx context.Context, req Request) (Result, e
 	fmt.Fprintf(&b, "• **Chat:** `%s`\n", rep.ChatID)
 	fmt.Fprintf(&b, "• **Owner Actor:** `%s`\n", rep.ActorID)
 	fmt.Fprintf(&b, "• **Unconsolidated Trajectories:** %d\n", rep.UnconsolidatedCount)
+	if rep.FailedCount > 0 {
+		fmt.Fprintf(&b, "• **Failed Trajectories:** %d (retry with `/sleep run --retry-failed`)\n", rep.FailedCount)
+	}
 	fmt.Fprintf(&b, "• **Pending Skill Proposals:** %d\n", rep.PendingSkillProposals)
 	if rep.LastRunID != "" {
 		fmt.Fprintf(&b, "• **Last Run:** `%s` (%s)\n", rep.LastRunID, rep.LastRunStatus)
@@ -132,24 +143,32 @@ func (h *SleepHandler) handleStatus(ctx context.Context, req Request) (Result, e
 	} else {
 		b.WriteString("• **Last Run:** *(none recorded)*\n")
 	}
+	if len(rep.Warnings) > 0 {
+		b.WriteString("\n**Warnings:**\n")
+		for _, w := range rep.Warnings {
+			fmt.Fprintf(&b, "• %s\n", w)
+		}
+	}
 
 	return Result{Reply: b.String()}, nil
 }
 
 func (h *SleepHandler) handleRun(ctx context.Context, req Request) (Result, error) {
-	dryRun := false
+	var opts SleepRunOptions
 	for _, arg := range req.Args {
 		trimmed := strings.TrimSpace(arg)
 		switch trimmed {
 		case "":
 		case "--dry-run", "-dry-run":
-			dryRun = true
+			opts.DryRun = true
+		case "--retry-failed", "-retry-failed":
+			opts.RetryFailed = true
 		default:
-			return Result{Reply: fmt.Sprintf("⚠️ Unknown option %q for `/sleep run`. Usage: `/sleep run [--dry-run]`", trimmed)}, nil
+			return Result{Reply: fmt.Sprintf("⚠️ Unknown option %q for `/sleep run`. Usage: `/sleep run [--dry-run] [--retry-failed]`", trimmed)}, nil
 		}
 	}
 
-	rep, err := h.Runner.Run(ctx, req.Session.ScopeID, req.Actor.ID, dryRun)
+	rep, err := h.Runner.Run(ctx, req.Session.ScopeID, req.Actor.ID, opts)
 	if err != nil {
 		return Result{Reply: fmt.Sprintf("⚠️ Sleep run failed: %v", err)}, nil
 	}

@@ -42,6 +42,8 @@ import (
 
 var _ agentapi.Frontend = (*Gateway)(nil)
 
+const defaultSleepCommandCooldown = 1 * time.Minute
+
 // Gateway handles Besedka ingress (listening for mentions/messages) and egress (posting AI responses).
 type Gateway struct {
 	cfg                  *config.Config
@@ -76,6 +78,9 @@ type Gateway struct {
 	runner               agentapi.TurnRunner
 	runtime              *bootstrap.Runtime
 	ownsRuntime          bool
+	sleepRunCooldown     time.Duration
+	sleepRunLastAt       map[string]time.Time
+	sleepNow             func() time.Time
 }
 
 // NewGatewayWithRuntime creates a Besedka Gateway wired onto an initialized bootstrap.Runtime.
@@ -127,6 +132,9 @@ func NewGatewayWithRuntime(cfg *config.Config, rt *bootstrap.Runtime) *Gateway {
 		chatCache:            NewChatCache(),
 		fsmEngine:            rt.FSMEngine,
 		runner:               runner,
+		sleepRunCooldown:     defaultSleepCommandCooldown,
+		sleepRunLastAt:       make(map[string]time.Time),
+		sleepNow:             time.Now,
 	}
 
 	if rt.ToolsRegistry != nil {

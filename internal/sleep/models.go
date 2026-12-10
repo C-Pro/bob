@@ -18,7 +18,10 @@ var (
 	ErrLeaseLost = errors.New("sleep lease lost")
 	// ErrCrossOriginPrivacyDenied indicates a non-public prompt cannot be sent to a distinct proposer origin.
 	ErrCrossOriginPrivacyDenied = errors.New("cross-origin sleep proposer denied for non-public data")
-	errPendingCapReached        = errors.New("pending skill proposal cap reached")
+	// ErrTransientProposer marks a recoverable proposer failure (e.g. 429, 5xx, timeout, network error)
+	// that must not count toward permanent trajectory dead-lettering.
+	ErrTransientProposer = errors.New("transient sleep proposer error")
+	errPendingCapReached = errors.New("pending skill proposal cap reached")
 )
 
 const (
@@ -107,15 +110,18 @@ type RunSummary struct {
 	OrphanSweepEOF    bool                  `json:"orphan_sweep_eof,omitempty"`
 	EnqueuedOrphans   int                   `json:"enqueued_orphans,omitempty"`
 	ReconciledIndex   int                   `json:"reconciled_index,omitempty"`
+	RunsPruned        int                   `json:"runs_pruned,omitempty"`
+	ProposalsPruned   int                   `json:"proposals_pruned,omitempty"`
 	Notes             []string              `json:"notes,omitempty"`
 	Errors            []string              `json:"errors,omitempty"`
 }
 
 // RunOptions controls a single RunChat invocation.
 type RunOptions struct {
-	Trigger string
-	ActorID string
-	DryRun  bool
+	Trigger     string
+	ActorID     string
+	DryRun      bool
+	RetryFailed bool
 }
 
 // RunReport summarizes the outcome of RunChat.
@@ -142,20 +148,22 @@ type RunReport struct {
 
 // StatusReport summarizes read-only sleep consolidation state for a chat/actor.
 type StatusReport struct {
-	ChatID                 string `json:"chat_id"`
-	ActorID                string `json:"actor_id"`
-	IsDM                   bool   `json:"is_dm"`
-	UnconsolidatedCount    int    `json:"unconsolidated_count"`
-	PendingSkillProposals  int    `json:"pending_skill_proposals"`
-	LastRunID              string `json:"last_run_id,omitempty"`
-	LastRunStatus          string `json:"last_run_status,omitempty"`
-	LastRunStartedAt       int64  `json:"last_run_started_at,omitempty"`
-	LastRunFinishedAt      int64  `json:"last_run_finished_at,omitempty"`
-	LastRunSkillsProposed  int    `json:"last_run_skills_proposed,omitempty"`
-	LastRunRevisionsProp   int    `json:"last_run_revisions_proposed,omitempty"`
-	LastRunMemoriesExpired int    `json:"last_run_memories_expired,omitempty"`
-	LastRunEpisodesPruned  int    `json:"last_run_episodes_pruned,omitempty"`
-	LastRunError           string `json:"last_run_error,omitempty"`
+	ChatID                 string   `json:"chat_id"`
+	ActorID                string   `json:"actor_id"`
+	IsDM                   bool     `json:"is_dm"`
+	UnconsolidatedCount    int      `json:"unconsolidated_count"`
+	FailedCount            int      `json:"failed_count,omitempty"`
+	PendingSkillProposals  int      `json:"pending_skill_proposals"`
+	LastRunID              string   `json:"last_run_id,omitempty"`
+	LastRunStatus          string   `json:"last_run_status,omitempty"`
+	LastRunStartedAt       int64    `json:"last_run_started_at,omitempty"`
+	LastRunFinishedAt      int64    `json:"last_run_finished_at,omitempty"`
+	LastRunSkillsProposed  int      `json:"last_run_skills_proposed,omitempty"`
+	LastRunRevisionsProp   int      `json:"last_run_revisions_proposed,omitempty"`
+	LastRunMemoriesExpired int      `json:"last_run_memories_expired,omitempty"`
+	LastRunEpisodesPruned  int      `json:"last_run_episodes_pruned,omitempty"`
+	LastRunError           string   `json:"last_run_error,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
 // ProposalProvenance exposes sleep_proposals metadata for /skill show provenance rendering.

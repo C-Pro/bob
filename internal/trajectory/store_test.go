@@ -1391,6 +1391,24 @@ func TestStore_ListUnconsolidated_OwnerScopedPreLimitAndTiers(t *testing.T) {
 	require.Len(t, bHigh, 3)
 	assert.Equal(t, []string{"b-t1", "b-t2", "b-t3"}, []string{bHigh[0].ID, bHigh[1].ID, bHigh[2].ID})
 
+	// OnlyLowSignal excludes Tiers 1-3.
+	bLow, err := store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		FrontendID:    "besedka",
+		ScopeID:       "dm_1",
+		ActorID:       "actor-B",
+		OnlyLowSignal: true,
+		Limit:         10,
+	})
+	require.NoError(t, err)
+	require.Len(t, bLow, 2)
+	assert.Equal(t, []string{"b-t4", "b-t5"}, []string{bLow[0].ID, bLow[1].ID})
+
+	_, err = store.ListUnconsolidated(ctx, ListUnconsolidatedOptions{
+		OnlyHighSignal: true,
+		OnlyLowSignal:  true,
+	})
+	require.Error(t, err)
+
 	countB, err := store.CountUnconsolidated(ctx, CountUnconsolidatedOptions{
 		FrontendID: "besedka",
 		ScopeID:    "dm_1",

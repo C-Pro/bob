@@ -44,6 +44,7 @@ func main() {
 	backupFlag := flag.Bool("backup", false, "Trigger an immediate full backup of all databases to S3 and exit")
 	sleepFlag := flag.Bool("sleep", false, "Run a one-shot non-parametric sleep consolidation and maintenance pass across active databases and exit")
 	sleepDryRunFlag := flag.Bool("sleep-dry-run", false, "Run read-only sleep inspection without writing to any database or invoking an LLM")
+	sleepRetryFailedFlag := flag.Bool("sleep-retry-failed", false, "With -sleep (or -sleep-dry-run), reset failed consolidation trajectories for retry")
 	sleepChatFlag := flag.String("sleep-chat", "", "Limit -sleep / -sleep-dry-run / -sleep-prune-graph to a specific canonical chat ID")
 	sleepPruneGraphFlag := flag.Bool("sleep-prune-graph", false, "Prune junk entities from CortexDB knowledge graphs across targeted databases and exit")
 	dataDirFlag := flag.String("data-dir", "", "Override DATA_DIR directory path")
@@ -87,11 +88,16 @@ func main() {
 	}
 
 	if *sleepFlag || *sleepDryRunFlag || *sleepPruneGraphFlag {
+		if *sleepRetryFailedFlag && !*sleepFlag && !*sleepDryRunFlag {
+			slog.Error("-sleep-retry-failed requires -sleep or -sleep-dry-run")
+			os.Exit(2)
+		}
 		opts := sleepCLIOptions{
-			RunSleep:   *sleepFlag,
-			DryRun:     *sleepDryRunFlag,
-			ChatFilter: strings.TrimSpace(*sleepChatFlag),
-			PruneGraph: *sleepPruneGraphFlag,
+			RunSleep:    *sleepFlag,
+			DryRun:      *sleepDryRunFlag,
+			RetryFailed: *sleepRetryFailedFlag,
+			ChatFilter:  strings.TrimSpace(*sleepChatFlag),
+			PruneGraph:  *sleepPruneGraphFlag,
 		}
 		if err := runSleepCLI(ctx, cfg, nil, opts, os.Stdout); err != nil {
 			slog.Error("sleep CLI pass failed", "error", err)
@@ -101,6 +107,10 @@ func main() {
 	}
 	if strings.TrimSpace(*sleepChatFlag) != "" {
 		slog.Error("-sleep-chat requires -sleep, -sleep-dry-run, or -sleep-prune-graph")
+		os.Exit(2)
+	}
+	if *sleepRetryFailedFlag {
+		slog.Error("-sleep-retry-failed requires -sleep or -sleep-dry-run")
 		os.Exit(2)
 	}
 
@@ -374,20 +384,21 @@ func (f sleepDMNotifierFunc) NotifyDM(ctx context.Context, chatID, message strin
 }
 
 type sleepCLIOptions struct {
-	RunSleep   bool
-	DryRun     bool
-	ChatFilter string
-	PruneGraph bool
+	RunSleep    bool
+	DryRun      bool
+	RetryFailed bool
+	ChatFilter  string
+	PruneGraph  bool
 }
 
 type sleepCLIOutput struct {
-	DryRun      bool                                `json:"dry_run"`
-	ChatFilter  string                              `json:"chat_filter,omitempty"`
-	Targets     int                                 `json:"targets"`
-	Reports     []*sleep.RunReport                  `json:"reports,omitempty"`
+	DryRun      bool                                  `json:"dry_run"`
+	ChatFilter  string                                `json:"chat_filter,omitempty"`
+	Targets     int                                   `json:"targets"`
+	Reports     []*sleep.RunReport                    `json:"reports,omitempty"`
 	GraphPruned map[string]*cortexdb.GraphPruneReport `json:"graph_pruned,omitempty"`
-	Notes       []string                            `json:"notes,omitempty"`
-	Errors      []string                            `json:"errors,omitempty"`
+	Notes       []string                              `json:"notes,omitempty"`
+	Errors      []string                              `json:"errors,omitempty"`
 }
 
 func runSleepCLI(ctx context.Context, cfg *config.Config, httpClient *http.Client, opts sleepCLIOptions, stdout io.Writer) error {
@@ -408,6 +419,11 @@ func runSleepCLI(ctx context.Context, cfg *config.Config, httpClient *http.Clien
 			return fmt.Errorf("initialize sleep proposer: %w", err)
 		}
 		proposer = llmProposer
+		if cfg.SleepCrossOriginPrivateBlocked() {
+			slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+				"proposer_origin", cfg.SleepProposerOrigin(),
+			)
+		}
 	}
 
 	var embedder cortexdb.Embedder
@@ -473,8 +489,9 @@ func runSleepCLI(ctx context.Context, cfg *config.Config, httpClient *http.Clien
 		if opts.RunSleep || opts.DryRun {
 			runCtx, cancel := context.WithTimeout(ctx, chatTimeout)
 			rep, runErr := engine.RunChat(runCtx, target, sleep.RunOptions{
-				Trigger: sleep.TriggerCLI,
-				DryRun:  opts.DryRun,
+				Trigger:     sleep.TriggerCLI,
+				DryRun:      opts.DryRun,
+				RetryFailed: opts.RetryFailed,
 			})
 			cancel()
 			if runErr != nil {

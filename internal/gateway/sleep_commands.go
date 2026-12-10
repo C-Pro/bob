@@ -16,6 +16,7 @@ import (
 )
 
 type gatewaySleepRunner struct {
+	gw     *Gateway
 	engine *sleep.Engine
 	cfg    *config.Config
 	sp     *MemoryStoreProvider
@@ -47,6 +48,7 @@ func (r *gatewaySleepRunner) Status(ctx context.Context, chatID, actorID string)
 		ChatID:                 rep.ChatID,
 		ActorID:                rep.ActorID,
 		UnconsolidatedCount:    rep.UnconsolidatedCount,
+		FailedCount:            rep.FailedCount,
 		PendingSkillProposals:  rep.PendingSkillProposals,
 		LastRunID:              rep.LastRunID,
 		LastRunStatus:          rep.LastRunStatus,
@@ -57,13 +59,30 @@ func (r *gatewaySleepRunner) Status(ctx context.Context, chatID, actorID string)
 		LastRunMemoriesExpired: rep.LastRunMemoriesExpired,
 		LastRunEpisodesPruned:  rep.LastRunEpisodesPruned,
 		LastRunError:           rep.LastRunError,
+		Warnings:               rep.Warnings,
 	}, nil
 }
 
-func (r *gatewaySleepRunner) Run(ctx context.Context, chatID, actorID string, dryRun bool) (*commands.SleepRunReport, error) {
+func (r *gatewaySleepRunner) Run(ctx context.Context, chatID, actorID string, opts commands.SleepRunOptions) (*commands.SleepRunReport, error) {
 	if r.engine == nil {
 		return nil, errors.New("sleep engine is not initialized")
 	}
+	var prevCooldown time.Time
+	var hadPrevCooldown bool
+	var attemptAt time.Time
+	if !opts.DryRun {
+		if r.cfg == nil || !r.cfg.SleepEnabled {
+			return nil, errors.New("live sleep runs are disabled (enable sleep.enabled / SLEEP_ENABLED to run; `/sleep status` and `/sleep run --dry-run` remain available)")
+		}
+		if r.gw != nil {
+			var rem time.Duration
+			prevCooldown, hadPrevCooldown, attemptAt, rem = r.gw.tryAcquireSleepCooldown(chatID, actorID)
+			if rem > 0 {
+				return nil, fmt.Errorf("sleep run is rate-limited; please wait %s before running again", rem.Round(time.Second))
+			}
+		}
+	}
+
 	chatTimeout := 3 * time.Minute
 	if r.cfg != nil && r.cfg.SleepChatTimeout > 0 {
 		chatTimeout = r.cfg.SleepChatTimeout
@@ -72,12 +91,16 @@ func (r *gatewaySleepRunner) Run(ctx context.Context, chatID, actorID string, dr
 	defer cancel()
 
 	rep, err := r.engine.RunChat(runCtx, r.target(chatID, actorID), sleep.RunOptions{
-		Trigger: sleep.TriggerCommand,
-		ActorID: actorID,
-		DryRun:  dryRun,
+		Trigger:     sleep.TriggerCommand,
+		ActorID:     actorID,
+		DryRun:      opts.DryRun,
+		RetryFailed: opts.RetryFailed,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !opts.DryRun && rep != nil && rep.SkippedBusy && r.gw != nil {
+		r.gw.revertSleepCooldown(chatID, actorID, prevCooldown, hadPrevCooldown, attemptAt)
 	}
 	return &commands.SleepRunReport{
 		RunID:                    rep.RunID,
@@ -96,6 +119,81 @@ func (r *gatewaySleepRunner) Run(ctx context.Context, chatID, actorID string, dr
 		Notes:                    rep.Summary.Notes,
 		Errors:                   rep.Summary.Errors,
 	}, nil
+}
+
+func (g *Gateway) currentSleepTime() time.Time {
+	if g != nil && g.sleepNow != nil {
+		return g.sleepNow()
+	}
+	return time.Now()
+}
+
+func (g *Gateway) sleepCooldownDuration() time.Duration {
+	if g != nil && g.sleepRunCooldown > 0 {
+		return g.sleepRunCooldown
+	}
+	return defaultSleepCommandCooldown
+}
+
+func sleepCooldownKey(chatID, actorID string) string {
+	return chatID + "\x00" + actorID
+}
+
+func (g *Gateway) tryAcquireSleepCooldown(chatID, actorID string) (prev time.Time, hadPrev bool, attemptAt time.Time, remaining time.Duration) {
+	if g == nil {
+		return time.Time{}, false, time.Time{}, 0
+	}
+	now := g.currentSleepTime()
+	cooldown := g.sleepCooldownDuration()
+	key := sleepCooldownKey(chatID, actorID)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sleepRunLastAt == nil {
+		g.sleepRunLastAt = make(map[string]time.Time)
+	}
+	if last, ok := g.sleepRunLastAt[key]; ok {
+		elapsed := now.Sub(last)
+		if elapsed < cooldown {
+			rem := cooldown - elapsed
+			if rem < time.Second {
+				rem = time.Second
+			}
+			return time.Time{}, false, time.Time{}, rem
+		}
+		prev = last
+		hadPrev = true
+	}
+	if len(g.sleepRunLastAt) > 1000 {
+		for k, ts := range g.sleepRunLastAt {
+			if now.Sub(ts) >= cooldown {
+				delete(g.sleepRunLastAt, k)
+			}
+		}
+	}
+	g.sleepRunLastAt[key] = now
+	return prev, hadPrev, now, 0
+}
+
+func (g *Gateway) revertSleepCooldown(chatID, actorID string, prev time.Time, hadPrev bool, attemptAt time.Time) {
+	if g == nil || attemptAt.IsZero() {
+		return
+	}
+	key := sleepCooldownKey(chatID, actorID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sleepRunLastAt == nil {
+		return
+	}
+	cur, ok := g.sleepRunLastAt[key]
+	if !ok || !cur.Equal(attemptAt) {
+		return
+	}
+	if hadPrev {
+		g.sleepRunLastAt[key] = prev
+	} else {
+		delete(g.sleepRunLastAt, key)
+	}
 }
 
 func (g *Gateway) handleSleepCommand(ctx context.Context, msg models.Message, text, senderName string, isDM bool) error {
@@ -160,6 +258,7 @@ func (g *Gateway) handleSleepCommand(ctx context.Context, msg models.Message, te
 	})
 
 	runner := &gatewaySleepRunner{
+		gw:     g,
 		engine: engine,
 		cfg:    cfg,
 		sp:     sp,

@@ -718,6 +718,9 @@ func (s *SQLiteStore) ListUnconsolidated(ctx context.Context, opts ListUnconsoli
 	if s == nil || s.db == nil {
 		return nil, errors.New("trajectory store database is nil")
 	}
+	if opts.OnlyHighSignal && opts.OnlyLowSignal {
+		return nil, errors.New("OnlyHighSignal and OnlyLowSignal cannot both be true")
+	}
 
 	limit := opts.Limit
 	if limit <= 0 {
@@ -747,6 +750,9 @@ func (s *SQLiteStore) ListUnconsolidated(ctx context.Context, opts ListUnconsoli
 	if opts.OnlyHighSignal {
 		qb.WriteString(`
 		WHERE tier <= 3`)
+	} else if opts.OnlyLowSignal {
+		qb.WriteString(`
+		WHERE tier >= 4`)
 	}
 	qb.WriteString(`
 		ORDER BY tier ASC, completed_at DESC

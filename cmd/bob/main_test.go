@@ -849,6 +849,11 @@ func TestRun_SleepSkillMemory_Exclusions(t *testing.T) {
 			want: "--dry-run can only be used with --sleep",
 		},
 		{
+			name: "retry-failed without sleep",
+			args: []string{"--retry-failed"},
+			want: "--retry-failed can only be used with --sleep",
+		},
+		{
 			name: "sleep and prompt mutually exclusive",
 			args: []string{"--sleep", "-p", "hi"},
 			want: "mutually exclusive",

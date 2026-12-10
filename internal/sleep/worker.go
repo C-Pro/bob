@@ -64,6 +64,11 @@ func NewWorker(cfg *config.Config, engine *Engine, provider TargetProvider, noti
 	if sched.Next(time.Now()).IsZero() {
 		return nil, fmt.Errorf("sleep cron schedule %q has no future occurrences", cfg.SleepCron)
 	}
+	if cfg.SleepCrossOriginPrivateBlocked() {
+		slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+			"proposer_origin", cfg.SleepProposerOrigin(),
+		)
+	}
 	return &Worker{
 		cfg:      cfg,
 		engine:   engine,

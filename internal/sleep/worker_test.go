@@ -1,8 +1,10 @@
 package sleep
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -209,4 +211,30 @@ func TestWorker_RunOnce_LockCourtesyClaimsNotificationAndIsolation(t *testing.T)
 	defer notifier.mu.Unlock()
 	assert.Len(t, notifier.sent["dm_alice"], 1)
 	assert.Empty(t, notifier.sent["cli"])
+}
+
+func TestWorker_CrossOriginStartupWarningStripsURLCredentials(t *testing.T) {
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+	cfg.OpenAIBaseURL = "https://primary.example.com/v1/"
+	cfg.OpenAIAPIKey = "primary-key"
+	cfg.SleepProposerBaseURL = "https://svcuser:supersecretpass@proposer.example.com:8443/v1?token=querysecret"
+	cfg.SleepProposerAPIKey = "prop-key"
+	cfg.SleepProposerAllowCrossOriginPrivate = false
+
+	var buf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+
+	_, err := NewWorker(cfg, NewEngine(cfg, prov, nil), prov, nil, nil)
+	require.NoError(t, err)
+
+	logged := buf.String()
+	assert.Contains(t, logged, "https://proposer.example.com:8443")
+	assert.NotContains(t, logged, "svcuser")
+	assert.NotContains(t, logged, "supersecretpass")
+	assert.NotContains(t, logged, "querysecret")
 }

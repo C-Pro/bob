@@ -12,13 +12,14 @@ import (
 )
 
 const (
-	defaultMaintenanceLimit = 100
-	maxDuplicateScanItems   = 100
-	nearDuplicateJaccardMin = 0.90
+	defaultMaintenanceLimit  = 100
+	defaultHistoryPruneLimit = 500
+	maxDuplicateScanItems    = 100
+	nearDuplicateJaccardMin  = 0.90
 )
 
 // runDMKnowledgeMaintenance performs Phase 2.3 TTL memory expiration, cursor-based CortexDB orphan sweeping,
-// and episode pruning for a DM chat while renewing and verifying the active sleep lease.
+// episode pruning, and bounded sleep history retention pruning while renewing and verifying the active lease.
 func runDMKnowledgeMaintenance(
 	ctx context.Context,
 	provider TargetProvider,
@@ -27,6 +28,7 @@ func runDMKnowledgeMaintenance(
 	lease *leaseContext,
 	chatID string,
 	retentionDays int,
+	historyRetentionDays int,
 	report *RunReport,
 ) error {
 	if lease == nil {
@@ -113,7 +115,146 @@ func runDMKnowledgeMaintenance(
 		report.EpisodesPruned += epReport.DuplicatesPruned + epReport.ExpiredPruned
 	}
 
+	runsPruned, propsPruned, histErr := pruneSleepHistoryClaimed(ctx, rawDB, lease, chatID, historyRetentionDays)
+	if histErr != nil {
+		if errors.Is(histErr, ErrLeaseLost) {
+			return ErrLeaseLost
+		}
+		report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune sleep history: %s", SanitizeError(histErr, 256)))
+	} else {
+		report.Summary.RunsPruned += runsPruned
+		report.Summary.ProposalsPruned += propsPruned
+	}
+
 	return nil
+}
+
+func pruneSleepHistoryClaimed(ctx context.Context, rawDB *sql.DB, lease *leaseContext, chatID string, retentionDays int) (runsPruned, proposalsPruned int, err error) {
+	if retentionDays <= 0 || rawDB == nil || lease == nil {
+		return 0, 0, nil
+	}
+	cutoffUnix := lease.nowFn().AddDate(0, 0, -retentionDays).Unix()
+
+	err = withRetryTx(ctx, rawDB, func(tx *sql.Tx) error {
+		nowUnix := lease.nowFn().Unix()
+		if err := VerifyClaimTx(ctx, tx, lease.chatKey, lease.ownerID, nowUnix); err != nil {
+			return err
+		}
+
+		hasSkills, err := tableExistsTx(ctx, tx, "skill_versions")
+		if err != nil {
+			return err
+		}
+		hasItems, err := tableExistsTx(ctx, tx, "knowledge_items")
+		if err != nil {
+			return err
+		}
+		hasTraj, err := tableExistsTx(ctx, tx, "agent_trajectories")
+		if err != nil {
+			return err
+		}
+
+		var pq strings.Builder
+		pq.WriteString(`
+			SELECT p.id FROM sleep_proposals p
+			WHERE p.chat_id = ?
+			  AND p.created_at < ?`)
+		pArgs := []any{chatID, cutoffUnix}
+		if hasSkills && hasItems {
+			pq.WriteString(`
+			  AND NOT (
+			      p.version_id != '' AND EXISTS (
+			          SELECT 1 FROM skill_versions v
+			          JOIN knowledge_items i ON v.item_id = i.id
+			          WHERE v.id = p.version_id
+			            AND v.status IN ('proposed', 'approved')
+			            AND i.status NOT IN ('forgotten', 'archived')
+			      )
+			  )`)
+		} else {
+			pq.WriteString(`
+			  AND p.version_id = ''`)
+		}
+		if hasTraj {
+			pq.WriteString(`
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sleep_proposal_sources s
+			      JOIN agent_trajectories t ON t.id = s.trajectory_id
+			      WHERE s.proposal_id = p.id
+			        AND t.consolidated_revision < s.revision
+			        AND t.revision >= s.revision
+			  )`)
+		}
+		pq.WriteString(`
+			ORDER BY p.created_at ASC
+			LIMIT ?`)
+		pArgs = append(pArgs, defaultHistoryPruneLimit)
+
+		rows, err := tx.QueryContext(ctx, pq.String(), pArgs...)
+		if err != nil {
+			return fmt.Errorf("query prunable sleep proposals: %w", err)
+		}
+		var propIDs []string
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan prunable sleep proposal: %w", scanErr)
+			}
+			propIDs = append(propIDs, id)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		if cErr := rows.Close(); cErr != nil {
+			return cErr
+		}
+
+		if len(propIDs) > 0 {
+			placeholders := make([]string, len(propIDs))
+			delArgs := make([]any, len(propIDs))
+			for i, id := range propIDs {
+				placeholders[i] = "?"
+				delArgs[i] = id
+			}
+			inClause := strings.Join(placeholders, ", ")
+			if _, err := tx.ExecContext(ctx, "DELETE FROM sleep_proposal_sources WHERE proposal_id IN ("+inClause+")", delArgs...); err != nil {
+				return fmt.Errorf("delete expired sleep_proposal_sources: %w", err)
+			}
+			res, err := tx.ExecContext(ctx, "DELETE FROM sleep_proposals WHERE id IN ("+inClause+")", delArgs...)
+			if err != nil {
+				return fmt.Errorf("delete expired sleep_proposals: %w", err)
+			}
+			if n, err := res.RowsAffected(); err == nil {
+				proposalsPruned = int(n)
+			}
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM sleep_runs
+			WHERE id IN (
+				SELECT r.id FROM sleep_runs r
+				WHERE r.chat_id = ?
+				  AND r.status != 'running'
+				  AND COALESCE(r.finished_at, r.started_at) < ?
+				  AND NOT EXISTS (
+				      SELECT 1 FROM sleep_proposals p
+				      WHERE p.sleep_run_id = r.id
+				  )
+				ORDER BY COALESCE(r.finished_at, r.started_at) ASC
+				LIMIT ?
+			)
+		`, chatID, cutoffUnix, defaultHistoryPruneLimit)
+		if err != nil {
+			return fmt.Errorf("delete expired sleep_runs: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			runsPruned = int(n)
+		}
+		return nil
+	})
+	return runsPruned, proposalsPruned, err
 }
 
 // flagDuplicateMemories scans up to 100 active approved memories belonging strictly to (chatID, actorID)

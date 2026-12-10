@@ -155,6 +155,21 @@ func tableExists(ctx context.Context, db *sql.DB, tableName string) (bool, error
 	return exists == 1, nil
 }
 
+func tableExistsTx(ctx context.Context, tx *sql.Tx, tableName string) (bool, error) {
+	if tx == nil {
+		return false, nil
+	}
+	var exists int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", tableName).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
 func columnExists(ctx context.Context, db *sql.DB, tableName, colName string) (bool, error) {
 	if db == nil {
 		return false, nil

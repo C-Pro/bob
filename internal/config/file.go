@@ -163,6 +163,7 @@ type fileConfig struct {
 		MaxProposerCallsPerPass         *int           `yaml:"max_proposer_calls_per_pass"`
 		MaxPendingProposalsPerChat      *int           `yaml:"max_pending_proposals_per_chat"`
 		EpisodeRetentionDays            *int           `yaml:"episode_retention_days"`
+		HistoryRetentionDays            *int           `yaml:"history_retention_days"`
 		NotifyDM                        *bool          `yaml:"notify_dm"`
 		ChatTimeout                     *time.Duration `yaml:"chat_timeout"`
 	} `yaml:"sleep"`
@@ -549,6 +550,12 @@ func LoadFromFile(path string) (*Config, error) {
 			cfg.sleepEpisodeRetentionExplicitInvalid = true
 		}
 	}
+	if fc.Sleep.HistoryRetentionDays != nil {
+		cfg.SleepHistoryRetentionDays = *fc.Sleep.HistoryRetentionDays
+		if *fc.Sleep.HistoryRetentionDays < 0 {
+			cfg.sleepHistoryRetentionExplicitInvalid = true
+		}
+	}
 	if fc.Sleep.NotifyDM != nil {
 		cfg.SleepNotifyDM = *fc.Sleep.NotifyDM
 	}
@@ -731,6 +738,7 @@ sandbox:
 #   max_proposer_calls_per_pass: 5
 #   max_pending_proposals_per_chat: 5
 #   episode_retention_days: 90
+#   history_retention_days: 90
 #   notify_dm: true
 #   chat_timeout: "3m"
 `

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -159,6 +161,43 @@ func (p *LLMProposer) Propose(ctx context.Context, input ProposerInput) (*Propos
 	}
 
 	return ParseAndValidateProposerResponse(resp.Choices[0].Message.Content, input)
+}
+
+func isTransientProposerError(err error) bool {
+	if err == nil || errors.Is(err, ErrCrossOriginPrivacyDenied) {
+		return false
+	}
+	if errors.Is(err, ErrTransientProposer) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var timeoutErr *llm.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		return true
+	}
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.HTTPStatusCode == http.StatusTooManyRequests ||
+			apiErr.HTTPStatusCode == http.StatusRequestTimeout ||
+			apiErr.HTTPStatusCode >= 500
+	}
+	var reqErr *openai.RequestError
+	if errors.As(err, &reqErr) {
+		if reqErr.HTTPStatusCode > 0 {
+			return reqErr.HTTPStatusCode == http.StatusTooManyRequests ||
+				reqErr.HTTPStatusCode == http.StatusRequestTimeout ||
+				reqErr.HTTPStatusCode >= 500
+		}
+		// Transport error wrapped by go-openai RequestError without an HTTP status code.
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
 }
 
 func (p *LLMProposer) checkCrossOriginPrivacy(input ProposerInput) error {
@@ -533,13 +572,13 @@ func validateProposedSkillSpec(spec *ProposedSkillSpec) error {
 	if spec == nil {
 		return errors.New("skill spec cannot be nil")
 	}
-	name := strings.TrimSpace(spec.Name)
+	name := strings.TrimSpace(RedactSecrets(spec.Name))
 	if !isValidSkillName(name) {
 		return fmt.Errorf("invalid skill name %q: must match ^[a-z0-9_]{1,64}$", spec.Name)
 	}
 	spec.Name = name
 
-	desc := strings.TrimSpace(spec.Description)
+	desc := strings.TrimSpace(RedactSecrets(spec.Description))
 	if desc == "" {
 		return errors.New("skill description cannot be empty")
 	}
@@ -550,7 +589,7 @@ func validateProposedSkillSpec(spec *ProposedSkillSpec) error {
 
 	triggers := make([]string, 0, len(spec.Triggers))
 	for _, raw := range spec.Triggers {
-		t := strings.TrimSpace(raw)
+		t := strings.TrimSpace(RedactSecrets(raw))
 		if t == "" {
 			continue
 		}
@@ -569,7 +608,7 @@ func validateProposedSkillSpec(spec *ProposedSkillSpec) error {
 
 	tags := make([]string, 0, len(spec.Tags))
 	for _, raw := range spec.Tags {
-		tg := strings.TrimSpace(raw)
+		tg := strings.TrimSpace(RedactSecrets(raw))
 		if tg == "" {
 			continue
 		}
@@ -586,7 +625,7 @@ func validateProposedSkillSpec(spec *ProposedSkillSpec) error {
 	}
 	spec.Tags = tags
 
-	instr := strings.TrimSpace(spec.InstructionsMarkdown)
+	instr := strings.TrimSpace(RedactSecrets(spec.InstructionsMarkdown))
 	if instr == "" {
 		return errors.New("skill instructions_markdown cannot be empty")
 	}

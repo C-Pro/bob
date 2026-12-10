@@ -80,6 +80,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		autoToolchainsVal bool
 		sleepVal          bool
 		dryRunVal         bool
+		retryFailedVal    bool
 		skillVal          bool
 		memoryVal         bool
 	)
@@ -110,6 +111,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	fs.BoolVar(&autoToolchainsVal, "discover-toolchains", false, "Alias for --auto-toolchains")
 	fs.BoolVar(&sleepVal, "sleep", false, "Run Phase 2 non-parametric sleep consolidation and maintenance on local dm_cli.db and exit")
 	fs.BoolVar(&dryRunVal, "dry-run", false, "With --sleep, inspect local dm_cli.db read-only without writing or calling an LLM")
+	fs.BoolVar(&retryFailedVal, "retry-failed", false, "With --sleep, reset failed consolidation trajectories for retry")
 	fs.BoolVar(&skillVal, "skill", false, "Manage local CLI skills in dm_cli.db (list|show|approve|reject|disable|enable|archive|delete)")
 	fs.BoolVar(&memoryVal, "memory", false, "Manage local CLI memories in dm_cli.db (list|show|approve|reject|forget)")
 
@@ -159,6 +161,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			visited["sleep"] = true
 		case "dry-run":
 			visited["dry-run"] = true
+		case "retry-failed":
+			visited["retry-failed"] = true
 		case "skill":
 			visited["skill"] = true
 		case "memory":
@@ -200,6 +204,10 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		_, _ = fmt.Fprintln(stderr, "Error: --dry-run can only be used with --sleep")
 		return 2
 	}
+	if visited["retry-failed"] && retryFailedVal && !sleepMode {
+		_, _ = fmt.Fprintln(stderr, "Error: --retry-failed can only be used with --sleep")
+		return 2
+	}
 
 	modeCount := 0
 	for _, active := range []bool{sleepMode, skillMode, memoryMode, visited["prompt"]} {
@@ -227,7 +235,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			_, _ = fmt.Fprintln(stderr, "Error: --timeout must be greater than 0")
 			return 2
 		}
-		return runLocalManagementMode(configVal, visited["config"], verboseVal, timeoutVal, sleepMode, dryRunVal, skillMode, fs.Args(), stdout, stderr)
+		return runLocalManagementMode(configVal, visited["config"], verboseVal, timeoutVal, sleepMode, dryRunVal, retryFailedVal, skillMode, fs.Args(), stdout, stderr)
 	}
 
 	if len(fs.Args()) > 0 {
@@ -589,6 +597,7 @@ func runLocalManagementMode(
 	timeout time.Duration,
 	sleepMode bool,
 	dryRun bool,
+	retryFailed bool,
 	skillMode bool,
 	posArgs []string,
 	stdout io.Writer,
@@ -673,6 +682,11 @@ func runLocalManagementMode(
 				return 2
 			}
 			proposer = llmProposer
+			if cfg.SleepCrossOriginPrivateBlocked() {
+				slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+					"proposer_origin", cfg.SleepProposerOrigin(),
+				)
+			}
 		}
 
 		adapter := bootstrap.NewSleepTargetAdapter(sp)
@@ -691,9 +705,10 @@ func runLocalManagementMode(
 			defer cancelRun()
 		}
 		rep, runErr := engine.RunChat(runCtx, target, sleep.RunOptions{
-			Trigger: sleep.TriggerCLI,
-			ActorID: "local",
-			DryRun:  dryRun,
+			Trigger:     sleep.TriggerCLI,
+			ActorID:     "local",
+			DryRun:      dryRun,
+			RetryFailed: retryFailed,
 		})
 		if runErr != nil {
 			_, _ = fmt.Fprintf(stderr, "Error running sleep: %v\n", runErr)

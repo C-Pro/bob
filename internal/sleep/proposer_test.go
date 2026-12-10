@@ -3,6 +3,7 @@ package sleep
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 
 	"bob/internal/config"
 	"bob/internal/knowledge"
+	"bob/internal/llm"
 	"bob/internal/trajectory"
 
+	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -330,4 +333,59 @@ func TestBuildProposerPrompt_GatesReviseSkillByGroupTarget(t *testing.T) {
 	wrongTarget := `{"action":"revise_skill","rationale":"revise catalog skill","revises_skill_id":"skill_other","skill":{"name":"other_catalog_skill","description":"d","triggers":["t"],"tags":["g"],"instructions_markdown":"steps"}}`
 	_, err := ParseAndValidateProposerResponse(wrongTarget, curInput)
 	require.ErrorContains(t, err, "does not match group skill")
+}
+
+func TestParseAndValidateProposerResponse_RedactsProposedSkillSecrets(t *testing.T) {
+	raw := `{
+		"action": "create_skill",
+		"rationale": "connect with postgres://u:ratsecret@host/db",
+		"skill": {
+			"name": "db_connect",
+			"description": "Use postgres://u:descsecret@host/db cleanly",
+			"triggers": ["PASSWORD=trigsecret", "db connection"],
+			"tags": ["postgres", "X-Api-Key: tagsecret123"],
+			"instructions_markdown": "Never pass --password bodysecret; use env PASSWORD=bodyenvsecret or xoxb-123456789012-1234567890123-slacksecret"
+		}
+	}`
+	out, err := ParseAndValidateProposerResponse(raw, ProposerInput{})
+	require.NoError(t, err)
+	assert.NotContains(t, out.Rationale, "ratsecret")
+	assert.NotContains(t, out.Skill.Description, "descsecret")
+	assert.NotContains(t, strings.Join(out.Skill.Triggers, ","), "trigsecret")
+	assert.NotContains(t, strings.Join(out.Skill.Tags, ","), "tagsecret123")
+	assert.NotContains(t, out.Skill.InstructionsMarkdown, "bodysecret")
+	assert.NotContains(t, out.Skill.InstructionsMarkdown, "bodyenvsecret")
+	assert.NotContains(t, out.Skill.InstructionsMarkdown, "slacksecret")
+
+	// Secret-shaped skill name becomes redacted and fails skill name validation.
+	secretName := `{"action":"create_skill","rationale":"r","skill":{"name":"ghp_1234567890abcdef1234567890abcdef","description":"d","triggers":["t"],"tags":["g"],"instructions_markdown":"steps"}}`
+	_, err = ParseAndValidateProposerResponse(secretName, ProposerInput{})
+	require.ErrorContains(t, err, "invalid skill name")
+}
+
+type mockNetError struct{}
+
+func (mockNetError) Error() string   { return "connection reset by peer" }
+func (mockNetError) Timeout() bool   { return true }
+func (mockNetError) Temporary() bool { return true }
+
+func TestIsTransientProposerError(t *testing.T) {
+	assert.True(t, isTransientProposerError(fmt.Errorf("wrapped: %w", ErrTransientProposer)))
+	assert.True(t, isTransientProposerError(context.DeadlineExceeded))
+	assert.True(t, isTransientProposerError(context.Canceled))
+	assert.True(t, isTransientProposerError(&llm.TimeoutError{Kind: llm.TimeoutKindRequest}))
+	assert.True(t, isTransientProposerError(fmt.Errorf("call failed: %w", &openai.APIError{HTTPStatusCode: http.StatusTooManyRequests, Message: "rate limit"})))
+	assert.True(t, isTransientProposerError(fmt.Errorf("call failed: %w", &openai.APIError{HTTPStatusCode: http.StatusServiceUnavailable, Message: "unavailable"})))
+	assert.True(t, isTransientProposerError(&openai.APIError{HTTPStatusCode: http.StatusRequestTimeout, Message: "timeout"}))
+	assert.True(t, isTransientProposerError(&openai.RequestError{HTTPStatusCode: http.StatusBadGateway, Err: errors.New("bad gw")}))
+	assert.True(t, isTransientProposerError(&openai.RequestError{HTTPStatusCode: 0, Err: errors.New("dial tcp failed")}))
+	assert.True(t, isTransientProposerError(mockNetError{}))
+	assert.True(t, isTransientProposerError(io.EOF))
+	assert.True(t, isTransientProposerError(io.ErrUnexpectedEOF))
+
+	assert.False(t, isTransientProposerError(nil))
+	assert.False(t, isTransientProposerError(ErrCrossOriginPrivacyDenied))
+	assert.False(t, isTransientProposerError(&openai.APIError{HTTPStatusCode: http.StatusBadRequest, Message: "bad request"}))
+	assert.False(t, isTransientProposerError(&openai.APIError{HTTPStatusCode: http.StatusUnauthorized, Message: "unauthorized"}))
+	assert.False(t, isTransientProposerError(errors.New("failed to parse proposer JSON")))
 }

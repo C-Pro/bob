@@ -3,6 +3,9 @@ package sleep
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -10,10 +13,12 @@ import (
 
 	"bob/internal/config"
 	"bob/internal/knowledge"
+	"bob/internal/llm"
 	"bob/internal/memory"
 	"bob/internal/trajectory"
 
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
+	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -765,4 +770,514 @@ func TestEngine_NonTransientStagingErrorDoesNotCrashPass(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusPartial, rep.Status)
 	assert.NotEmpty(t, rep.Summary.Errors)
+}
+
+func TestEngine_ProposedSkillBodyRedactedBeforePersistence(t *testing.T) {
+	ctx := context.Background()
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+
+	tStore, err := prov.GetTrajectoryStore(ctx, "dm_redact", true)
+	require.NoError(t, err)
+	kStore, err := prov.GetKnowledgeStore(ctx, "dm_redact", true)
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+		ID: "t-redact-1", RunID: "r-redact", FrontendID: "besedka", SessionID: "dm_redact", ScopeID: "dm_redact", ActorID: "u1",
+		CreatedAt: now, CompletedAt: now, Breakdown: trajectory.EvalBreakdown{FSMFailed: true},
+	}, 0))
+
+	prop := &mockProposer{
+		fn: func(context.Context, ProposerInput) (*ProposerOutput, error) {
+			return &ProposerOutput{
+				Action:    ActionCreateSkill,
+				Rationale: "Saw PASSWORD=ratpass and postgres://u:ratdb@host/db",
+				Skill: &ProposedSkillSpec{
+					Name:                 "safe_db_connect",
+					Description:          "Use postgres://app:descpass@db.internal/app",
+					Triggers:             []string{"PASSWORD=trigpass", "connect db"},
+					Tags:                 []string{"X-Api-Key: tagsecret"},
+					InstructionsMarkdown: "Run `--password clipass` not xoxb-123456789012-1234567890123-slacktok\ncurl -H 'Authorization: Digest username=\"alice\", nonce=\"n1\", response=\"digestsec\"'\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIA1/1, SignedHeaders=host;x-amz-date, Signature=aws4sec\n{'password': 'pysecret', \"client_secret\": 'mixsecret'}",
+				},
+			}, nil
+		},
+	}
+
+	eng := NewEngine(cfg, prov, prop)
+	rep, err := eng.RunChat(ctx, ChatTarget{FrontendID: "besedka", ChatID: "dm_redact", IsDM: true, DBPath: prov.dbPath("dm_redact", true)}, RunOptions{ActorID: "u1"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, rep.SkillsProposed)
+
+	items, err := kStore.ListItems(ctx, "dm_redact", knowledge.KindSkill, "pending")
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	rawDB, err := prov.GetRawDB(ctx, "dm_redact", true)
+	require.NoError(t, err)
+	var verID string
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT id FROM skill_versions WHERE item_id = ? LIMIT 1", items[0].ID).Scan(&verID))
+	ver, err := kStore.GetSkillVersion(ctx, verID)
+	require.NoError(t, err)
+
+	combined := ver.Description + "\n" + fmt.Sprint(ver.Triggers) + "\n" + fmt.Sprint(ver.Tags) + "\n" + ver.InstructionsMarkdown
+	for _, secret := range []string{"descpass", "trigpass", "tagsecret", "clipass", "slacktok", "digestsec", "aws4sec", "pysecret", "mixsecret"} {
+		assert.NotContains(t, combined, secret)
+	}
+}
+
+func TestEngine_PendingCapSkipsProposerBeforeCalling(t *testing.T) {
+	ctx := context.Background()
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+	cfg.SleepMaxPendingProposalsPerChat = 1
+
+	tStore, err := prov.GetTrajectoryStore(ctx, "dm_precap", true)
+	require.NoError(t, err)
+	kStore, err := prov.GetKnowledgeStore(ctx, "dm_precap", true)
+	require.NoError(t, err)
+
+	// Pre-populate pending proposal cap (1/1).
+	_, _, err = kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{
+		ChatID: "dm_precap", UserID: "u1",
+	}, &knowledge.SkillVersion{
+		Name: "existing_pending", Description: "d", Triggers: []string{"t"}, Tags: []string{"ops"}, InstructionsMarkdown: "steps",
+	})
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	for _, spec := range []struct{ id, tool string }{{"t-pre-1", "bash"}, {"t-pre-2", "web_search"}} {
+		require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+			ID: spec.id, RunID: "r-" + spec.id, FrontendID: "besedka", SessionID: "dm_precap", ScopeID: "dm_precap", ActorID: "u1",
+			CreatedAt: now, CompletedAt: now,
+			Steps:     []trajectory.Step{{Index: 0, Action: spec.tool, Observation: "err"}},
+			Breakdown: trajectory.EvalBreakdown{FSMFailed: true, TotalToolCalls: 1, FailedToolCalls: 1},
+		}, 0))
+	}
+
+	prop := &mockProposer{}
+	eng := NewEngine(cfg, prov, prop)
+	target := ChatTarget{FrontendID: "besedka", ChatID: "dm_precap", IsDM: true, DBPath: prov.dbPath("dm_precap", true)}
+
+	// With cap already reached, ZERO proposer calls should be made.
+	rep, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), prop.calls.Load())
+	assert.Equal(t, 0, rep.ProposerCalls)
+	assert.NotEmpty(t, rep.Summary.Notes)
+
+	// Raise cap to 2 (1 slot free) -> only ONE proposer call for the two groups!
+	cfg.SleepMaxPendingProposalsPerChat = 2
+	prop = &mockProposer{
+		fn: func(_ context.Context, input ProposerInput) (*ProposerOutput, error) {
+			return &ProposerOutput{
+				Action:    ActionCreateSkill,
+				Rationale: "new skill",
+				Skill: &ProposedSkillSpec{
+					Name: "skill_" + input.Trajectories[0].Steps[0].Action, Description: "d", Triggers: []string{"t"}, Tags: []string{"ops"}, InstructionsMarkdown: "steps",
+				},
+			}, nil
+		},
+	}
+	eng = NewEngine(cfg, prov, prop)
+	rep2, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), prop.calls.Load())
+	assert.Equal(t, 1, rep2.SkillsProposed)
+}
+
+func TestEngine_TransientErrorLeavesPendingAndRetryFailedResets(t *testing.T) {
+	ctx := context.Background()
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+
+	tStore, err := prov.GetTrajectoryStore(ctx, "dm_trans", true)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	for _, id := range []string{"t-tr-1", "t-tr-2"} {
+		tool := "bash"
+		if id == "t-tr-2" {
+			tool = "web_search"
+		}
+		require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+			ID: id, RunID: "r-" + id, FrontendID: "besedka", SessionID: "dm_trans", ScopeID: "dm_trans", ActorID: "u1",
+			CreatedAt: now, CompletedAt: now,
+			Steps:     []trajectory.Step{{Index: 0, Action: tool, Observation: "err"}},
+			Breakdown: trajectory.EvalBreakdown{FSMFailed: true, TotalToolCalls: 1, FailedToolCalls: 1},
+		}, 0))
+	}
+
+	// 1. Transient errors (429 / TimeoutError / ErrTransientProposer) across 4 runs never increment attempts, and defer subsequent groups.
+	transientErrors := []error{
+		fmt.Errorf("rate limited: %w", &openai.APIError{HTTPStatusCode: http.StatusTooManyRequests, Message: "429"}),
+		&llm.TimeoutError{Kind: llm.TimeoutKindRequest, Limit: time.Second},
+		fmt.Errorf("upstream down: %w", ErrTransientProposer),
+		fmt.Errorf("server 503: %w", &openai.APIError{HTTPStatusCode: http.StatusServiceUnavailable, Message: "503"}),
+	}
+	target := ChatTarget{FrontendID: "besedka", ChatID: "dm_trans", IsDM: true, DBPath: prov.dbPath("dm_trans", true)}
+	for _, tErr := range transientErrors {
+		curErr := tErr
+		prop := &mockProposer{
+			fn: func(context.Context, ProposerInput) (*ProposerOutput, error) {
+				return nil, curErr
+			},
+		}
+		rep, err := NewEngine(cfg, prov, prop).RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.Equal(t, RunStatusPartial, rep.Status)
+		assert.Equal(t, int32(1), prop.calls.Load(), "transient error should stop calling remaining groups in pass")
+	}
+
+	rawDB, err := prov.GetRawDB(ctx, "dm_trans", true)
+	require.NoError(t, err)
+	for _, id := range []string{"t-tr-1", "t-tr-2"} {
+		var attempts int
+		var status string
+		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT consolidation_attempts, consolidation_status FROM agent_trajectories WHERE id = ?", id).Scan(&attempts, &status))
+		assert.Equal(t, 0, attempts)
+		assert.Equal(t, "pending", status)
+	}
+
+	// 2. Permanent non-transient errors dead-letter after 3 attempts, surfaced via Status.FailedCount, and reset via RetryFailed.
+	permProp := &mockProposer{
+		fn: func(context.Context, ProposerInput) (*ProposerOutput, error) {
+			return nil, errors.New("malformed JSON payload")
+		},
+	}
+	eng := NewEngine(cfg, prov, permProp)
+	for i := 0; i < 3; i++ {
+		_, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+	}
+
+	st, err := eng.Status(ctx, target, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, 0, st.UnconsolidatedCount)
+	assert.Equal(t, 2, st.FailedCount)
+
+	// RetryFailed resets failed trajectories so a healthy proposer consolidates them.
+	healthyProp := &mockProposer{
+		fn: func(context.Context, ProposerInput) (*ProposerOutput, error) {
+			return &ProposerOutput{Action: ActionNone, Rationale: "transient user mistake"}, nil
+		},
+	}
+	repRetry, err := NewEngine(cfg, prov, healthyProp).RunChat(ctx, target, RunOptions{ActorID: "u1", RetryFailed: true})
+	require.NoError(t, err)
+	assert.Equal(t, 2, repRetry.TrajectoriesConsol)
+
+	stAfter, err := eng.Status(ctx, target, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, 0, stAfter.FailedCount)
+	assert.Equal(t, 0, stAfter.UnconsolidatedCount)
+}
+
+func TestEngine_LowSignalNotStarvedByBlockedHighSignal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	seedBacklog := func(t *testing.T, prov *testTargetProvider, chatID string, highCount, lowCount int) {
+		t.Helper()
+		tStore, err := prov.GetTrajectoryStore(ctx, chatID, true)
+		require.NoError(t, err)
+		for i := 0; i < highCount; i++ {
+			require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+				ID: fmt.Sprintf("hi-%s-%d", chatID, i), RunID: fmt.Sprintf("rh-%d", i),
+				FrontendID: "besedka", SessionID: chatID, ScopeID: chatID, ActorID: "u1", PrivacyLevel: "private",
+				CreatedAt: now.Add(-time.Duration(i) * time.Second), CompletedAt: now.Add(-time.Duration(i) * time.Second),
+				Breakdown: trajectory.EvalBreakdown{FSMFailed: true},
+			}, 0))
+		}
+		for i := 0; i < lowCount; i++ {
+			require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+				ID: fmt.Sprintf("lo-%s-%d", chatID, i), RunID: fmt.Sprintf("rl-%d", i),
+				FrontendID: "besedka", SessionID: chatID, ScopeID: chatID, ActorID: "u1", PrivacyLevel: "private",
+				CreatedAt: now.Add(-time.Duration(i) * time.Second), CompletedAt: now.Add(-time.Duration(i) * time.Second),
+				Breakdown: trajectory.EvalBreakdown{TotalToolCalls: 0},
+			}, 0))
+		}
+	}
+
+	t.Run("nil_proposer_rescues_low_signal", func(t *testing.T) {
+		prov := newTestTargetProvider(t)
+		seedBacklog(t, prov, "dm_starve_nil", 25, 5)
+		cfg := config.Defaults()
+		cfg.SleepMaxTrajectoriesPerChat = 20
+		target := ChatTarget{FrontendID: "besedka", ChatID: "dm_starve_nil", IsDM: true, DBPath: prov.dbPath("dm_starve_nil", true)}
+
+		rep, err := NewEngine(cfg, prov, nil).RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, rep.TrajectoriesScanned, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 20, rep.TrajectoriesScanned)
+		assert.Equal(t, 5, rep.TrajectoriesSkipped)
+
+		st, err := NewEngine(cfg, prov, nil).Status(ctx, target, "u1")
+		require.NoError(t, err)
+		assert.Equal(t, 25, st.UnconsolidatedCount)
+	})
+
+	t.Run("cross_origin_denied_rescues_low_signal_and_warns_status", func(t *testing.T) {
+		prov := newTestTargetProvider(t)
+		seedBacklog(t, prov, "dm_starve_xo", 25, 5)
+		cfg := config.Defaults()
+		cfg.OpenAIBaseURL = "https://primary.example.com/v1/"
+		cfg.OpenAIAPIKey = "primary-key"
+		cfg.SleepProposerBaseURL = "http://127.0.0.1:8099/v1"
+		cfg.SleepProposerAllowUnauthenticated = true
+		cfg.SleepProposerAllowCrossOriginPrivate = false
+		cfg.SleepProposerModel = "local-proposer"
+		cfg.SleepMaxTrajectoriesPerChat = 20
+
+		prop, err := NewLLMProposer(cfg, nil)
+		require.NoError(t, err)
+		eng := NewEngine(cfg, prov, prop)
+		target := ChatTarget{FrontendID: "besedka", ChatID: "dm_starve_xo", IsDM: true, DBPath: prov.dbPath("dm_starve_xo", true)}
+
+		rep, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, rep.TrajectoriesScanned, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 20, rep.TrajectoriesScanned)
+		assert.Equal(t, 5, rep.TrajectoriesSkipped)
+
+		st, err := eng.Status(ctx, target, "u1")
+		require.NoError(t, err)
+		assert.NotEmpty(t, st.Warnings)
+		assert.Equal(t, 25, st.UnconsolidatedCount)
+	})
+
+	t.Run("pending_cap_full_rescues_low_signal", func(t *testing.T) {
+		prov := newTestTargetProvider(t)
+		seedBacklog(t, prov, "dm_starve_cap", 25, 5)
+		kStore, err := prov.GetKnowledgeStore(ctx, "dm_starve_cap", true)
+		require.NoError(t, err)
+		_, _, err = kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{ChatID: "dm_starve_cap", UserID: "u1"}, &knowledge.SkillVersion{
+			Name: "cap_skill", Description: "d", Triggers: []string{"t"}, Tags: []string{"ops"}, InstructionsMarkdown: "steps",
+		})
+		require.NoError(t, err)
+
+		cfg := config.Defaults()
+		cfg.SleepMaxTrajectoriesPerChat = 20
+		cfg.SleepMaxPendingProposalsPerChat = 1
+		prop := &mockProposer{}
+		target := ChatTarget{FrontendID: "besedka", ChatID: "dm_starve_cap", IsDM: true, DBPath: prov.dbPath("dm_starve_cap", true)}
+
+		rep, err := NewEngine(cfg, prov, prop).RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), prop.calls.Load())
+		assert.LessOrEqual(t, rep.TrajectoriesScanned, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 20, rep.TrajectoriesScanned)
+		assert.Equal(t, 5, rep.TrajectoriesSkipped)
+	})
+
+	t.Run("progressing_high_signal_backlog_still_drains_low_signal_within_budget", func(t *testing.T) {
+		prov := newTestTargetProvider(t)
+		tStore, err := prov.GetTrajectoryStore(ctx, "dm_starve_prog", true)
+		require.NoError(t, err)
+		for i := 0; i < 25; i++ {
+			require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+				ID: fmt.Sprintf("hi-prog-%d", i), RunID: fmt.Sprintf("rhp-%d", i),
+				FrontendID: "besedka", SessionID: "dm_starve_prog", ScopeID: "dm_starve_prog", ActorID: "u1", PrivacyLevel: "private",
+				CreatedAt: now.Add(-time.Duration(i) * time.Second), CompletedAt: now.Add(-time.Duration(i) * time.Second),
+				Steps:     []trajectory.Step{{Index: 0, Action: fmt.Sprintf("tool_%02d", i), Observation: "err"}},
+				Breakdown: trajectory.EvalBreakdown{FSMFailed: true, TotalToolCalls: 1, FailedToolCalls: 1},
+			}, 0))
+		}
+		for i := 0; i < 10; i++ {
+			require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+				ID: fmt.Sprintf("lo-prog-%d", i), RunID: fmt.Sprintf("rlp-%d", i),
+				FrontendID: "besedka", SessionID: "dm_starve_prog", ScopeID: "dm_starve_prog", ActorID: "u1", PrivacyLevel: "private",
+				CreatedAt: now.Add(-time.Duration(i) * time.Second), CompletedAt: now.Add(-time.Duration(i) * time.Second),
+				Breakdown: trajectory.EvalBreakdown{TotalToolCalls: 0},
+			}, 0))
+		}
+
+		cfg := config.Defaults()
+		cfg.SleepMaxTrajectoriesPerChat = 20
+		cfg.SleepMaxProposerCallsPerPass = 1
+		prop := &mockProposer{}
+		eng := NewEngine(cfg, prov, prop)
+		target := ChatTarget{FrontendID: "besedka", ChatID: "dm_starve_prog", IsDM: true, DBPath: prov.dbPath("dm_starve_prog", true)}
+
+		dryRep, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1", DryRun: true})
+		require.NoError(t, err)
+		assert.Equal(t, 20, dryRep.TrajectoriesScanned)
+		assert.Equal(t, 5, dryRep.TrajectoriesSkipped)
+
+		rep1, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, rep1.TrajectoriesScanned, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 20, rep1.TrajectoriesScanned)
+		assert.Equal(t, 5, rep1.TrajectoriesSkipped)
+		assert.Equal(t, 1, rep1.TrajectoriesConsol)
+
+		// Replenish high-signal work so high-signal queue stays >= 25 on pass 2.
+		require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+			ID: "hi-prog-replenish", RunID: "rhp-repl",
+			FrontendID: "besedka", SessionID: "dm_starve_prog", ScopeID: "dm_starve_prog", ActorID: "u1", PrivacyLevel: "private",
+			CreatedAt: now.Add(time.Second), CompletedAt: now.Add(time.Second),
+			Steps:     []trajectory.Step{{Index: 0, Action: "tool_replenish", Observation: "err"}},
+			Breakdown: trajectory.EvalBreakdown{FSMFailed: true, TotalToolCalls: 1, FailedToolCalls: 1},
+		}, 0))
+
+		rep2, err := eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, rep2.TrajectoriesScanned, cfg.SleepMaxTrajectoriesPerChat)
+		assert.Equal(t, 20, rep2.TrajectoriesScanned)
+		assert.Equal(t, 5, rep2.TrajectoriesSkipped)
+		assert.Equal(t, 1, rep2.TrajectoriesConsol)
+
+		// All 10 low-signal trajectories should now be drained without starving behind high-signal work.
+		remLow, err := tStore.ListUnconsolidated(ctx, trajectory.ListUnconsolidatedOptions{
+			FrontendID: "besedka", ScopeID: "dm_starve_prog", ActorID: "u1", OnlyLowSignal: true, Limit: 20,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, remLow)
+	})
+}
+
+func TestEngine_ReapsStaleRunningRunsAndStatusDetectsOrphan(t *testing.T) {
+	ctx := context.Background()
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+
+	rawDB, err := prov.GetRawDB(ctx, "dm_orphan", true)
+	require.NoError(t, err)
+	require.NoError(t, EnsureSleepSchema(ctx, rawDB))
+
+	fixed := time.Unix(1770001000, 0).UTC()
+	_, err = rawDB.ExecContext(ctx, `
+		INSERT INTO sleep_runs (id, frontend_id, chat_id, actor_id, trigger, status, started_at)
+		VALUES ('run_orphan_1', 'besedka', 'dm_orphan', 'u1', 'scheduled', 'running', ?)
+	`, fixed.Unix()-600)
+	require.NoError(t, err)
+
+	eng := NewEngine(cfg, prov, &mockProposer{})
+	eng.SetNow(func() time.Time { return fixed })
+	target := ChatTarget{FrontendID: "besedka", ChatID: "dm_orphan", IsDM: true, DBPath: prov.dbPath("dm_orphan", true)}
+
+	// With active unexpired lease, Status still reports running.
+	chatKey := ChatLeaseKey("besedka", "dm_orphan", true)
+	acq, err := AcquireClaim(ctx, rawDB, chatKey, "active_worker", 5*time.Minute, fixed.Unix())
+	require.NoError(t, err)
+	require.True(t, acq)
+
+	stActive, err := eng.Status(ctx, target, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusRunning, stActive.LastRunStatus)
+
+	// After lease expires, Status reports failed immediately without waiting for another run.
+	eng.SetNow(func() time.Time { return fixed.Add(10 * time.Minute) })
+	stExpired, err := eng.Status(ctx, target, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusFailed, stExpired.LastRunStatus)
+	assert.Equal(t, "interrupted or lease lost", stExpired.LastRunError)
+
+	// Next RunChat reaps the stale running row permanently in SQLite.
+	_, err = eng.RunChat(ctx, target, RunOptions{ActorID: "u1"})
+	require.NoError(t, err)
+
+	var dbStatus, dbErr string
+	var finishedAt int64
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT status, COALESCE(finished_at, 0), error FROM sleep_runs WHERE id = 'run_orphan_1'").Scan(&dbStatus, &finishedAt, &dbErr))
+	assert.Equal(t, RunStatusFailed, dbStatus)
+	assert.Equal(t, fixed.Add(10*time.Minute).Unix(), finishedAt)
+	assert.Equal(t, "interrupted or lease lost", dbErr)
+}
+
+func TestEngine_HistoryRetentionPrunesExpiredWithoutBreakingActiveProvenance(t *testing.T) {
+	ctx := context.Background()
+	prov := newTestTargetProvider(t)
+	cfg := config.Defaults()
+	cfg.SleepHistoryRetentionDays = 30
+
+	rawDB, err := prov.GetRawDB(ctx, "dm_hist_prune", true)
+	require.NoError(t, err)
+	require.NoError(t, EnsureSleepSchema(ctx, rawDB))
+	kStore, err := prov.GetKnowledgeStore(ctx, "dm_hist_prune", true)
+	require.NoError(t, err)
+	tStore, err := prov.GetTrajectoryStore(ctx, "dm_hist_prune", true)
+	require.NoError(t, err)
+
+	now := time.Unix(1775000000, 0).UTC()
+	oldUnix := now.AddDate(0, 0, -45).Unix()
+
+	// Seed consolidated and unconsolidated trajectories.
+	for _, id := range []string{"t-old-done", "t-old-rej", "t-old-unmarked"} {
+		require.NoError(t, tStore.InsertStaged(ctx, &trajectory.Trajectory{
+			ID: id, RunID: "r-" + id, FrontendID: "besedka", SessionID: "dm_hist_prune", ScopeID: "dm_hist_prune", ActorID: "u1",
+			CreatedAt: now, CompletedAt: now, Breakdown: trajectory.EvalBreakdown{FSMFailed: true},
+		}, 0))
+	}
+	require.NoError(t, tStore.MarkConsolidated(ctx, "t-old-done", 1, trajectory.ConsolidationStatusConsolidated, now))
+	require.NoError(t, tStore.MarkConsolidated(ctx, "t-old-rej", 1, trajectory.ConsolidationStatusConsolidated, now))
+
+	// Create one rejected skill and one approved (active) skill.
+	_, rejVer, err := kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{ChatID: "dm_hist_prune", UserID: "u1"}, &knowledge.SkillVersion{
+		Name: "rejected_old_skill", Description: "d", Triggers: []string{"t"}, Tags: []string{"ops"}, InstructionsMarkdown: "s",
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.RejectVersion(ctx, rejVer.ID, "u1"))
+
+	_, appVer, err := kStore.ProposeSkill(ctx, &knowledge.KnowledgeItem{ChatID: "dm_hist_prune", UserID: "u1"}, &knowledge.SkillVersion{
+		Name: "active_old_skill", Description: "d", Triggers: []string{"t"}, Tags: []string{"ops"}, InstructionsMarkdown: "s",
+	})
+	require.NoError(t, err)
+	require.NoError(t, kStore.ApproveVersion(ctx, appVer.ID, "u1"))
+
+	// Insert 4 old runs and matching old proposals.
+	for _, r := range []struct {
+		runID, propID, opKey, itemID, verID, action, trajID string
+	}{
+		{"srun_none", "sprop_none", "op_none", "", "", ActionNone, "t-old-done"},
+		{"srun_rej", "sprop_rej", "op_rej", rejVer.ItemID, rejVer.ID, ActionCreateSkill, "t-old-rej"},
+		{"srun_app", "sprop_app", "op_app", appVer.ItemID, appVer.ID, ActionCreateSkill, "t-old-done"},
+		{"srun_unmarked", "sprop_unmarked", "op_unmarked", "", "", ActionNone, "t-old-unmarked"},
+	} {
+		_, err = rawDB.ExecContext(ctx, `
+			INSERT INTO sleep_runs (id, frontend_id, chat_id, actor_id, trigger, status, started_at, finished_at)
+			VALUES (?, 'besedka', 'dm_hist_prune', 'u1', 'scheduled', 'completed', ?, ?)
+		`, r.runID, oldUnix, oldUnix+10)
+		require.NoError(t, err)
+		_, err = rawDB.ExecContext(ctx, `
+			INSERT INTO sleep_proposals (id, op_key, sleep_run_id, frontend_id, chat_id, actor_id, kind, item_id, version_id, action, source_trajectories_json, composite_hash, rationale, created_at)
+			VALUES (?, ?, ?, 'besedka', 'dm_hist_prune', 'u1', 'skill', ?, ?, ?, '[]', '', 'old', ?)
+		`, r.propID, r.opKey, r.runID, r.itemID, r.verID, r.action, oldUnix)
+		require.NoError(t, err)
+	}
+	// Note sleep_proposal_sources PK is (trajectory_id, revision), so use distinct sources.
+	for _, s := range []struct{ propID, trajID string }{
+		{"sprop_none", "t-old-done"},
+		{"sprop_rej", "t-old-rej"},
+		{"sprop_unmarked", "t-old-unmarked"},
+	} {
+		_, err = rawDB.ExecContext(ctx, `
+			INSERT INTO sleep_proposal_sources (proposal_id, trajectory_id, revision)
+			VALUES (?, ?, 1)
+		`, s.propID, s.trajID)
+		require.NoError(t, err)
+	}
+
+	eng := NewEngine(cfg, prov, &mockProposer{})
+	eng.SetNow(func() time.Time { return now })
+	rep, err := eng.RunChat(ctx, ChatTarget{
+		FrontendID: "besedka", ChatID: "dm_hist_prune", IsDM: true,
+		DBPath: prov.dbPath("dm_hist_prune", true), KnownActors: []string{"u1"},
+	}, RunOptions{ActorID: "u1"})
+	require.NoError(t, err)
+	assert.Equal(t, 2, rep.Summary.ProposalsPruned)
+	assert.Equal(t, 2, rep.Summary.RunsPruned)
+	assert.Equal(t, 1, rep.TrajectoriesConsol, "unmarked proposal source must be protected from pre-pruning and recovered")
+
+	// Rejected & old action=none proposals + runs are gone.
+	var cnt int
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sleep_proposals WHERE id IN ('sprop_none', 'sprop_rej')").Scan(&cnt))
+	assert.Equal(t, 0, cnt)
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sleep_runs WHERE id IN ('srun_none', 'srun_rej')").Scan(&cnt))
+	assert.Equal(t, 0, cnt)
+
+	// Active skill provenance & its parent run remain intact for /skill show.
+	provInfo, ok, err := LookupProposalProvenance(ctx, rawDB, appVer.ID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "sprop_app", provInfo.ProposalID)
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sleep_runs WHERE id = 'srun_app'").Scan(&cnt))
+	assert.Equal(t, 1, cnt)
 }

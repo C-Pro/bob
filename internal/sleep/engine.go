@@ -49,6 +49,20 @@ func (e *Engine) leaseTTL() time.Duration {
 	return ttl
 }
 
+func (e *Engine) nowTime() time.Time {
+	if e != nil && e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+func (e *Engine) historyRetentionDays() int {
+	if e != nil && e.cfg != nil {
+		return e.cfg.SleepHistoryRetentionDays
+	}
+	return config.DefaultSleepHistoryRetentionDays
+}
+
 // RunChat executes (or dry-runs) a sleep consolidation and maintenance pass for a single chat target.
 func (e *Engine) RunChat(ctx context.Context, target ChatTarget, opts RunOptions) (*RunReport, error) {
 	if e == nil || e.provider == nil {
@@ -106,9 +120,13 @@ func (e *Engine) RunChat(ctx context.Context, target ChatTarget, opts RunOptions
 		chatKey:   chatKey,
 		ownerID:   ownerID,
 		ttl:       ttl,
-		lastAt:    e.now(),
-		nowFn:     e.now,
+		lastAt:    e.nowTime(),
+		nowFn:     e.nowTime,
 		expiresAt: nowUnix + int64(ttl.Seconds()),
+	}
+
+	if err := reapStaleRunningRunsClaimed(ctx, rawDB, lease, target.ChatID); err != nil {
+		return nil, err
 	}
 
 	if !target.IsDM {
@@ -141,14 +159,11 @@ func (e *Engine) runTownhallPass(ctx context.Context, rawDB *sql.DB, lease *leas
 		retentionDays = e.cfg.SleepEpisodeRetentionDays
 	}
 
-	epReport, epErr := e.provider.PruneStaleEpisodes(ctx, "townhall", false, EpisodePruneOptions{
-		RetentionDays: retentionDays,
-		Now:           e.now(),
-	})
-	if epErr != nil {
-		report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune townhall episodes: %s", SanitizeError(epErr, 256)))
-	} else if epReport != nil {
-		report.EpisodesPruned += epReport.DuplicatesPruned + epReport.ExpiredPruned
+	if err := e.runTownhallMaintenance(ctx, rawDB, lease, target, retentionDays, report); err != nil {
+		if errors.Is(err, ErrLeaseLost) {
+			_ = failRunBestEffort(ctx, rawDB, lease, runID, report, err)
+			return report, err
+		}
 	}
 
 	// Mark Townhall unconsolidated trajectories 'skipped' at their current revision without calling proposer.
@@ -233,7 +248,7 @@ func (e *Engine) runDMPass(ctx context.Context, rawDB *sql.DB, lease *leaseConte
 		report.Summary.Notes = append(report.Summary.Notes, "canonical DM identity empty or ambiguous; ran episode maintenance only")
 		epReport, epErr := e.provider.PruneStaleEpisodes(ctx, target.ChatID, true, EpisodePruneOptions{
 			RetentionDays: retentionDays,
-			Now:           e.now(),
+			Now:           e.nowTime(),
 		})
 		if epErr != nil {
 			report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune episodes: %s", SanitizeError(epErr, 256)))
@@ -243,6 +258,17 @@ func (e *Engine) runDMPass(ctx context.Context, rawDB *sql.DB, lease *leaseConte
 				report.EpisodesPruned = epReport.DuplicatesPruned + epReport.ExpiredPruned
 			}
 			report.Status = RunStatusCompleted
+		}
+		if runsPruned, propsPruned, histErr := pruneSleepHistoryClaimed(ctx, rawDB, lease, target.ChatID, e.historyRetentionDays()); histErr != nil {
+			if errors.Is(histErr, ErrLeaseLost) {
+				_ = failRunBestEffort(ctx, rawDB, lease, runID, report, histErr)
+				return report, histErr
+			}
+			report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune sleep history: %s", SanitizeError(histErr, 256)))
+			report.Status = RunStatusPartial
+		} else {
+			report.Summary.RunsPruned += runsPruned
+			report.Summary.ProposalsPruned += propsPruned
 		}
 		if err := completeRunClaimed(ctx, rawDB, lease, runID, report, ""); err != nil {
 			return report, err
@@ -266,7 +292,7 @@ func (e *Engine) runDMPass(ctx context.Context, rawDB *sql.DB, lease *leaseConte
 	// Run shared per-DB Phase 2.3 maintenance once before per-actor reflection passes.
 	if err := runDMKnowledgeMaintenance(
 		ctx, e.provider, rawDB, kStore, lease,
-		target.ChatID, retentionDays, overall,
+		target.ChatID, retentionDays, e.historyRetentionDays(), overall,
 	); err != nil {
 		return overall, err
 	}
@@ -311,6 +337,8 @@ func (e *Engine) runDMPass(ctx context.Context, rawDB *sql.DB, lease *leaseConte
 			actorReport.Summary.ReconciledIndex = overall.Summary.ReconciledIndex
 			actorReport.Summary.OrphanCursor = overall.Summary.OrphanCursor
 			actorReport.Summary.OrphanSweepEOF = overall.Summary.OrphanSweepEOF
+			actorReport.Summary.RunsPruned = overall.Summary.RunsPruned
+			actorReport.Summary.ProposalsPruned = overall.Summary.ProposalsPruned
 			actorReport.Summary.Errors = append(actorReport.Summary.Errors, overall.Summary.Errors...)
 		}
 
@@ -321,7 +349,7 @@ func (e *Engine) runDMPass(ctx context.Context, rawDB *sql.DB, lease *leaseConte
 		reflErr := runDMReflection(
 			ctx, rawDB, tStore, kStore, e.proposer, lease,
 			runID, target.FrontendID, target.ChatID, actorID,
-			remainingTraj, remainingCalls, maxPending, actorReport,
+			remainingTraj, remainingCalls, maxPending, opts.RetryFailed, actorReport,
 		)
 		if reflErr != nil {
 			_ = failRunBestEffort(ctx, rawDB, lease, runID, actorReport, reflErr)
@@ -387,6 +415,10 @@ func (e *Engine) Status(ctx context.Context, target ChatTarget, actorID string) 
 		IsDM:    target.IsDM,
 	}
 
+	if e != nil && e.cfg != nil && e.cfg.SleepCrossOriginPrivateBlocked() {
+		res.Warnings = append(res.Warnings, "cross-origin sleep proposer is configured without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied")
+	}
+
 	dbPath := target.DBPath
 	if dbPath == "" {
 		return res, nil
@@ -428,6 +460,26 @@ func (e *Engine) Status(ctx context.Context, target ChatTarget, actorID string) 
 		}
 		if err := roDB.QueryRowContext(ctx, q, args...).Scan(&res.UnconsolidatedCount); err != nil {
 			return nil, fmt.Errorf("query unconsolidated trajectory count: %w", err)
+		}
+
+		if hasConsCol {
+			fq := "SELECT COUNT(*) FROM agent_trajectories WHERE consolidated_revision < revision AND (consolidation_attempts >= 3 OR consolidation_status = 'failed')"
+			var fArgs []any
+			if target.FrontendID != "" {
+				fq += " AND frontend_id = ?"
+				fArgs = append(fArgs, target.FrontendID)
+			}
+			if target.ChatID != "" {
+				fq += " AND scope_id = ?"
+				fArgs = append(fArgs, target.ChatID)
+			}
+			if actorID != "" {
+				fq += " AND actor_id = ?"
+				fArgs = append(fArgs, actorID)
+			}
+			if err := roDB.QueryRowContext(ctx, fq, fArgs...).Scan(&res.FailedCount); err != nil {
+				return nil, fmt.Errorf("query failed trajectory count: %w", err)
+			}
 		}
 	}
 
@@ -476,6 +528,29 @@ func (e *Engine) Status(ctx context.Context, target ChatTarget, actorID string) 
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("query last sleep run: %w", err)
 		}
+		if res.LastRunStatus == RunStatusRunning {
+			activeLease := false
+			if hasClaims, cErr := tableExists(ctx, roDB, "sleep_claims"); cErr != nil {
+				return nil, cErr
+			} else if hasClaims {
+				var ok int
+				claimErr := roDB.QueryRowContext(ctx, `
+					SELECT 1 FROM sleep_claims
+					WHERE chat_key = ? AND expires_at > ?
+				`, ChatLeaseKey(target.FrontendID, target.ChatID, target.IsDM), e.nowTime().Unix()).Scan(&ok)
+				if claimErr == nil {
+					activeLease = true
+				} else if !errors.Is(claimErr, sql.ErrNoRows) {
+					return nil, fmt.Errorf("query sleep claim state: %w", claimErr)
+				}
+			}
+			if !activeLease {
+				res.LastRunStatus = RunStatusFailed
+				if res.LastRunError == "" {
+					res.LastRunError = "interrupted or lease lost"
+				}
+			}
+		}
 	}
 
 	return res, nil
@@ -513,7 +588,12 @@ func (e *Engine) dryRunChat(ctx context.Context, target ChatTarget, opts RunOpti
 		var q string
 		var args []any
 		if hasConsCol {
-			q = "SELECT payload FROM agent_trajectories WHERE consolidated_revision < revision AND consolidation_attempts < 3 AND consolidation_status != 'failed'"
+			if opts.RetryFailed {
+				q = "SELECT payload FROM agent_trajectories WHERE consolidated_revision < revision"
+				report.Summary.Notes = append(report.Summary.Notes, "dry-run includes failed trajectories (--retry-failed)")
+			} else {
+				q = "SELECT payload FROM agent_trajectories WHERE consolidated_revision < revision AND consolidation_attempts < 3 AND consolidation_status != 'failed'"
+			}
 		} else {
 			q = "SELECT payload FROM agent_trajectories WHERE 1=1"
 		}
@@ -568,14 +648,24 @@ func (e *Engine) dryRunChat(ctx context.Context, target ChatTarget, opts RunOpti
 		if e.cfg != nil && e.cfg.SleepMaxTrajectoriesPerChat > 0 {
 			limit = e.cfg.SleepMaxTrajectoriesPerChat
 		}
-		if target.IsDM && len(eligible) > limit {
-			eligible = eligible[:limit]
-		}
-		for _, traj := range eligible {
-			report.TrajectoriesScanned++
-			if !target.IsDM || trajectory.ConsolidationTier(traj) >= 4 {
-				report.TrajectoriesSkipped++
+		if !target.IsDM {
+			report.TrajectoriesScanned += len(eligible)
+			report.TrajectoriesSkipped += len(eligible)
+		} else if len(eligible) > 0 && limit > 0 {
+			var highCount, lowCount int
+			for _, traj := range eligible {
+				if trajectory.ConsolidationTier(traj) >= 4 {
+					lowCount++
+				} else {
+					highCount++
+				}
 			}
+			lowReserve := lowSignalReserveBudget(limit)
+			takeLow := min(lowCount, lowReserve)
+			takeHigh := min(highCount, limit-takeLow)
+			extraLow := min(lowCount-takeLow, limit-takeLow-takeHigh)
+			report.TrajectoriesScanned += takeLow + extraLow + takeHigh
+			report.TrajectoriesSkipped += takeLow + extraLow
 		}
 	}
 
@@ -614,7 +704,59 @@ func (e *Engine) dryRunChat(ctx context.Context, target ChatTarget, opts RunOpti
 	}
 
 	report.Summary.Notes = append(report.Summary.Notes, "dry-run completed read-only; zero writes, embeddings, or proposer calls executed")
+	if e != nil && e.cfg != nil && e.cfg.SleepCrossOriginPrivateBlocked() {
+		report.Summary.Notes = append(report.Summary.Notes, "warning: cross-origin sleep proposer is configured without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied")
+	}
 	return report, nil
+}
+
+func (e *Engine) runTownhallMaintenance(ctx context.Context, rawDB *sql.DB, lease *leaseContext, _ ChatTarget, retentionDays int, report *RunReport) error {
+	epReport, epErr := e.provider.PruneStaleEpisodes(ctx, "townhall", false, EpisodePruneOptions{
+		RetentionDays: retentionDays,
+		Now:           e.nowTime(),
+	})
+	if epErr != nil {
+		report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune townhall episodes: %s", SanitizeError(epErr, 256)))
+	} else if epReport != nil {
+		report.EpisodesPruned += epReport.DuplicatesPruned + epReport.ExpiredPruned
+	}
+
+	runsPruned, propsPruned, histErr := pruneSleepHistoryClaimed(ctx, rawDB, lease, "townhall", e.historyRetentionDays())
+	if histErr != nil {
+		if errors.Is(histErr, ErrLeaseLost) {
+			return ErrLeaseLost
+		}
+		report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("prune townhall sleep history: %s", SanitizeError(histErr, 256)))
+	} else {
+		report.Summary.RunsPruned += runsPruned
+		report.Summary.ProposalsPruned += propsPruned
+	}
+	return nil
+}
+
+func reapStaleRunningRunsClaimed(ctx context.Context, rawDB *sql.DB, lease *leaseContext, chatID string) error {
+	if rawDB == nil || lease == nil {
+		return nil
+	}
+	return withRetryTx(ctx, rawDB, func(tx *sql.Tx) error {
+		nowUnix := lease.nowFn().Unix()
+		if err := VerifyClaimTx(ctx, tx, lease.chatKey, lease.ownerID, nowUnix); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE sleep_runs
+			SET status = ?,
+			    finished_at = ?,
+			    error = CASE WHEN error = '' THEN 'interrupted or lease lost' ELSE error END
+			WHERE chat_id = ?
+			  AND status = ?
+			  AND EXISTS (
+			      SELECT 1 FROM sleep_claims
+			      WHERE chat_key = ? AND owner_id = ? AND expires_at > ?
+			  )
+		`, RunStatusFailed, nowUnix, chatID, RunStatusRunning, lease.chatKey, lease.ownerID, nowUnix)
+		return err
+	})
 }
 
 func resolveTargetActors(ctx context.Context, rawDB *sql.DB, target ChatTarget, explicitActor string) []string {
@@ -698,12 +840,18 @@ func completeRunClaimed(ctx context.Context, rawDB *sql.DB, lease *leaseContext,
 	if err != nil {
 		summaryBytes = []byte("{}")
 	}
-	return withRetryTx(ctx, rawDB, func(tx *sql.Tx) error {
+	writeCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	return withRetryTx(writeCtx, rawDB, func(tx *sql.Tx) error {
 		nowUnix := lease.nowFn().Unix()
-		if err := VerifyClaimTx(ctx, tx, lease.chatKey, lease.ownerID, nowUnix); err != nil {
+		if err := VerifyClaimTx(writeCtx, tx, lease.chatKey, lease.ownerID, nowUnix); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(writeCtx, `
 			UPDATE sleep_runs
 			SET finished_at = ?,
 			    status = ?,

@@ -14,7 +14,7 @@ import (
 type spySleepRunner struct {
 	lastChatID string
 	lastActor  string
-	lastDryRun bool
+	lastOpts   SleepRunOptions
 	statusRep  *SleepStatusReport
 	statusErr  error
 	runRep     *SleepRunReport
@@ -27,10 +27,10 @@ func (s *spySleepRunner) Status(_ context.Context, chatID, actorID string) (*Sle
 	return s.statusRep, s.statusErr
 }
 
-func (s *spySleepRunner) Run(_ context.Context, chatID, actorID string, dryRun bool) (*SleepRunReport, error) {
+func (s *spySleepRunner) Run(_ context.Context, chatID, actorID string, opts SleepRunOptions) (*SleepRunReport, error) {
 	s.lastChatID = chatID
 	s.lastActor = actorID
-	s.lastDryRun = dryRun
+	s.lastOpts = opts
 	return s.runRep, s.runErr
 }
 
@@ -87,11 +87,13 @@ func TestSleepHandler_StatusAndRun(t *testing.T) {
 			ChatID:                "dm_alice",
 			ActorID:               "alice",
 			UnconsolidatedCount:   4,
+			FailedCount:           2,
 			PendingSkillProposals: 2,
 			LastRunID:             "sleep_1",
 			LastRunStatus:         "completed",
 			LastRunFinishedAt:     1700000000,
 			LastRunSkillsProposed: 1,
+			Warnings:              []string{"cross-origin sleep proposer blocked"},
 		},
 		runRep: &SleepRunReport{
 			RunID:                    "sleep_2",
@@ -121,6 +123,7 @@ func TestSleepHandler_StatusAndRun(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, res.Reply, "/sleep status")
 	assert.Contains(t, res.Reply, "/sleep run [--dry-run]")
+	assert.Contains(t, res.Reply, "--retry-failed")
 
 	// Status
 	reqStatus := baseReq
@@ -130,7 +133,10 @@ func TestSleepHandler_StatusAndRun(t *testing.T) {
 	assert.Equal(t, "dm_alice", runner.lastChatID)
 	assert.Equal(t, "alice", runner.lastActor)
 	assert.Contains(t, res.Reply, "Unconsolidated Trajectories:** 4")
+	assert.Contains(t, res.Reply, "Failed Trajectories:** 2")
+	assert.Contains(t, res.Reply, "--retry-failed")
 	assert.Contains(t, res.Reply, "Pending Skill Proposals:** 2")
+	assert.Contains(t, res.Reply, "cross-origin sleep proposer blocked")
 
 	// Run --dry-run
 	reqDry := baseReq
@@ -138,18 +144,21 @@ func TestSleepHandler_StatusAndRun(t *testing.T) {
 	reqDry.Args = []string{"--dry-run"}
 	res, err = h.Handle(ctx, reqDry)
 	require.NoError(t, err)
-	assert.True(t, runner.lastDryRun)
+	assert.True(t, runner.lastOpts.DryRun)
+	assert.False(t, runner.lastOpts.RetryFailed)
 	assert.Contains(t, res.Reply, "Sleep Dry-Run Summary")
 	assert.Contains(t, res.Reply, "dry-run preview")
 
-	// Run actionable
+	// Run actionable with --retry-failed
 	runner.runRep.DryRun = false
 	runner.runRep.SkillsProposed = 1
 	reqRun := baseReq
 	reqRun.Subcommand = "run"
+	reqRun.Args = []string{"--retry-failed"}
 	res, err = h.Handle(ctx, reqRun)
 	require.NoError(t, err)
-	assert.False(t, runner.lastDryRun)
+	assert.False(t, runner.lastOpts.DryRun)
+	assert.True(t, runner.lastOpts.RetryFailed)
 	assert.Contains(t, res.Reply, "Sleep Run Summary")
 	assert.Contains(t, res.Reply, "/skill list pending")
 

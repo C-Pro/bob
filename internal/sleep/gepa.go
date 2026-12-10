@@ -26,12 +26,12 @@ type trajectoryGroup struct {
 }
 
 type leaseContext struct {
-	db       *sql.DB
-	chatKey  string
-	ownerID  string
-	ttl      time.Duration
-	lastAt   time.Time
-	nowFn    func() time.Time
+	db        *sql.DB
+	chatKey   string
+	ownerID   string
+	ttl       time.Duration
+	lastAt    time.Time
+	nowFn     func() time.Time
 	expiresAt int64
 }
 
@@ -60,6 +60,7 @@ func runDMReflection(
 	runID string,
 	frontendID, chatID, actorID string,
 	maxTrajectories, maxProposerCalls, maxPendingProposals int,
+	retryFailed bool,
 	report *RunReport,
 ) error {
 	if rawDB == nil || tStore == nil || kStore == nil {
@@ -75,52 +76,59 @@ func runDMReflection(
 		maxPendingProposals = 5
 	}
 
+	if retryFailed {
+		resetCnt, resetErr := resetFailedConsolidationsClaimed(ctx, rawDB, lease, frontendID, chatID, actorID)
+		if resetErr != nil {
+			return resetErr
+		}
+		if resetCnt > 0 {
+			report.Summary.Notes = append(report.Summary.Notes, fmt.Sprintf("reset %d failed trajectory(ies) for retry", resetCnt))
+		}
+	}
+
 	// 1. Pre-grouping crash recovery for any committed proposal_sources whose trajectories were not yet marked consolidated.
 	if err := recoverUnmarkedProposalSources(ctx, rawDB, lease, frontendID, chatID, actorID, report); err != nil {
 		return err
 	}
 
-	// 2. Query owner-scoped unconsolidated trajectories ordered by surprise tier.
-	trajs, err := tStore.ListUnconsolidated(ctx, trajectory.ListUnconsolidatedOptions{
-		FrontendID:  frontendID,
-		ScopeID:     chatID,
-		ActorID:     actorID,
-		Limit:       maxTrajectories,
-		MaxAttempts: 3,
-	})
+	// 2. Reserve a bounded share of the per-pass budget for Tiers 4-5 so active/blocked high-signal work
+	// never starves low-signal cleanup, while reclaiming any unused low-signal slots for Tiers 1-3.
+	lowReserve := lowSignalReserveBudget(maxTrajectories)
+	lowCount, err := skipLowSignalBatchClaimed(ctx, rawDB, tStore, lease, frontendID, chatID, actorID, lowReserve, report)
 	if err != nil {
-		return fmt.Errorf("list unconsolidated trajectories: %w", err)
+		return err
 	}
-	report.TrajectoriesScanned += len(trajs)
-	if len(trajs) == 0 {
-		return nil
+	scanned := lowCount
+
+	var highSignal []*trajectory.Trajectory
+	if highLimit := maxTrajectories - scanned; highLimit > 0 {
+		highSignal, err = tStore.ListUnconsolidated(ctx, trajectory.ListUnconsolidatedOptions{
+			FrontendID:     frontendID,
+			ScopeID:        chatID,
+			ActorID:        actorID,
+			Limit:          highLimit,
+			MaxAttempts:    3,
+			OnlyHighSignal: true,
+		})
+		if err != nil {
+			return fmt.Errorf("list high-signal unconsolidated trajectories: %w", err)
+		}
+		report.TrajectoriesScanned += len(highSignal)
+		scanned += len(highSignal)
 	}
 
-	// 3. Separate Tiers 4-5 (clean/trivial -> mark 'skipped') from Tiers 1-3 (high-signal).
-	var highSignal []*trajectory.Trajectory
-	for _, traj := range trajs {
-		tier := trajectory.ConsolidationTier(traj)
-		if tier >= 4 {
-			if err := lease.maybeRenew(ctx); err != nil {
-				return err
-			}
-			changed, err := markConsolidatedClaimed(ctx, rawDB, lease, traj.ID, traj.Revision, trajectory.ConsolidationStatusSkipped, lease.nowFn().UTC())
-			if err != nil {
-				return err
-			}
-			if changed {
-				report.TrajectoriesSkipped++
-			}
-			continue
+	// Reclaim unused high-signal capacity within the same maxTrajectories ceiling for any remaining Tiers 4-5 rows.
+	if remaining := maxTrajectories - scanned; remaining > 0 && (lowReserve == 0 || lowCount == lowReserve) {
+		if _, err := skipLowSignalBatchClaimed(ctx, rawDB, tStore, lease, frontendID, chatID, actorID, remaining, report); err != nil {
+			return err
 		}
-		highSignal = append(highSignal, traj)
 	}
 
 	if len(highSignal) == 0 {
 		return nil
 	}
 
-	// 4. Group high-signal trajectories strictly within (frontendID, chatID, actorID).
+	// 3. Group high-signal trajectories strictly within (frontendID, chatID, actorID).
 	groups := groupHighSignalTrajectories(ctx, kStore, chatID, actorID, highSignal)
 
 	// Load existing active skill names strictly for (chatID, actorID).
@@ -159,6 +167,15 @@ func runDMReflection(
 			break
 		}
 
+		pendingCnt, err := countPendingProposalsReadWrite(ctx, rawDB, chatID, actorID)
+		if err != nil {
+			return fmt.Errorf("count pending skill proposals: %w", err)
+		}
+		if pendingCnt >= maxPendingProposals {
+			report.Summary.Notes = append(report.Summary.Notes, fmt.Sprintf("pending skill cap (%d) reached; remaining proposals deferred", maxPendingProposals))
+			break
+		}
+
 		var histSkill, curSkill *knowledge.SkillVersion
 		if grp.baseSkillItemID != "" {
 			histSkill, curSkill = loadSkillHistoryForOwner(ctx, kStore, chatID, actorID, grp.baseSkillItemID, grp.histVersionID)
@@ -174,6 +191,9 @@ func runDMReflection(
 			ExistingSkillNames: existingSkillNames,
 		})
 		if propErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			errStr := SanitizeError(propErr, 512)
 			report.Summary.Errors = append(report.Summary.Errors, fmt.Sprintf("group %s proposer error: %s", grp.key, errStr))
 			// Local cross-origin privacy policy refusal must leave trajectories pending without burning retry budget or call quota.
@@ -182,6 +202,11 @@ func runDMReflection(
 			}
 			proposerCalls++
 			report.ProposerCalls++
+			// Transient provider errors (429, 5xx, timeout, network) leave trajectories pending for a later pass.
+			if isTransientProposerError(propErr) {
+				report.Summary.Notes = append(report.Summary.Notes, "transient proposer error; deferring remaining groups without incrementing failure counters")
+				break
+			}
 			for _, src := range sources {
 				if recErr := recordConsolidationFailureClaimed(ctx, rawDB, lease, src.ID, src.Revision, errStr, 3); recErr != nil {
 					return recErr
@@ -231,6 +256,106 @@ func runDMReflection(
 	}
 
 	return nil
+}
+
+func lowSignalReserveBudget(maxTrajectories int) int {
+	if maxTrajectories < 2 {
+		return 0
+	}
+	return max(1, maxTrajectories/4)
+}
+
+func skipLowSignalBatchClaimed(
+	ctx context.Context,
+	rawDB *sql.DB,
+	tStore *trajectory.SQLiteStore,
+	lease *leaseContext,
+	frontendID, chatID, actorID string,
+	limit int,
+	report *RunReport,
+) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	lowTrajs, err := tStore.ListUnconsolidated(ctx, trajectory.ListUnconsolidatedOptions{
+		FrontendID:    frontendID,
+		ScopeID:       chatID,
+		ActorID:       actorID,
+		Limit:         limit,
+		MaxAttempts:   3,
+		OnlyLowSignal: true,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("list low-signal unconsolidated trajectories: %w", err)
+	}
+	report.TrajectoriesScanned += len(lowTrajs)
+	for _, traj := range lowTrajs {
+		if err := lease.maybeRenew(ctx); err != nil {
+			return 0, err
+		}
+		changed, markErr := markConsolidatedClaimed(ctx, rawDB, lease, traj.ID, traj.Revision, trajectory.ConsolidationStatusSkipped, lease.nowFn().UTC())
+		if markErr != nil {
+			return 0, markErr
+		}
+		if changed {
+			report.TrajectoriesSkipped++
+		}
+	}
+	return len(lowTrajs), nil
+}
+
+func resetFailedConsolidationsClaimed(
+	ctx context.Context,
+	rawDB *sql.DB,
+	lease *leaseContext,
+	frontendID, chatID, actorID string,
+) (int64, error) {
+	var updated int64
+	err := withRetryTx(ctx, rawDB, func(tx *sql.Tx) error {
+		nowUnix := lease.nowFn().Unix()
+		if err := VerifyClaimTx(ctx, tx, lease.chatKey, lease.ownerID, nowUnix); err != nil {
+			return err
+		}
+		var qb strings.Builder
+		qb.WriteString(`
+			UPDATE agent_trajectories
+			SET consolidation_status = 'pending',
+			    consolidation_attempts = 0,
+			    consolidation_last_error = ''
+			WHERE consolidated_revision < revision
+			  AND (consolidation_status = 'failed' OR consolidation_attempts >= 3)`)
+		var args []any
+		if fe := strings.TrimSpace(frontendID); fe != "" {
+			qb.WriteString(" AND frontend_id = ?")
+			args = append(args, fe)
+		}
+		if sc := strings.TrimSpace(chatID); sc != "" {
+			qb.WriteString(" AND scope_id = ?")
+			args = append(args, sc)
+		}
+		if ac := strings.TrimSpace(actorID); ac != "" {
+			qb.WriteString(" AND actor_id = ?")
+			args = append(args, ac)
+		}
+		qb.WriteString(`
+			  AND EXISTS (
+			      SELECT 1 FROM sleep_claims
+			      WHERE chat_key = ? AND owner_id = ? AND expires_at > ?
+			  )`)
+		args = append(args, lease.chatKey, lease.ownerID, nowUnix)
+
+		res, err := tx.ExecContext(ctx, qb.String(), args...)
+		if err != nil {
+			return fmt.Errorf("reset failed consolidations: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		updated = n
+		return nil
+	})
+	return updated, err
 }
 
 func recoverUnmarkedProposalSources(
@@ -580,6 +705,11 @@ func commitGroupProposalTx(
 		rationale := SanitizeRationale(out.Rationale, defaultMaxRationaleBytes)
 
 		if action == ActionCreateSkill || action == ActionReviseSkill {
+			skillSpec := SanitizeProposedSkillSpec(out.Skill)
+			if err := validateProposedSkillSpec(skillSpec); err != nil {
+				return fmt.Errorf("invalid proposed skill spec: %w", err)
+			}
+
 			pendingCnt, err := kStore.CountPendingVersionsTx(ctx, tx, chatID, actorID, knowledge.KindSkill)
 			if err != nil {
 				return err
@@ -589,11 +719,11 @@ func commitGroupProposalTx(
 			}
 
 			compHash = knowledge.ComputeSkillCompositeHash(
-				out.Skill.Name,
-				out.Skill.Description,
-				out.Skill.Triggers,
-				out.Skill.Tags,
-				out.Skill.InstructionsMarkdown,
+				skillSpec.Name,
+				skillSpec.Description,
+				skillSpec.Triggers,
+				skillSpec.Tags,
+				skillSpec.InstructionsMarkdown,
 			)
 			dup, err := kStore.HasMatchingCompositeSkillTx(ctx, tx, chatID, actorID, compHash)
 			if err != nil {
@@ -619,11 +749,11 @@ func commitGroupProposalTx(
 				}
 				ver := &knowledge.SkillVersion{
 					ItemID:               targetItemID,
-					Name:                 out.Skill.Name,
-					Description:          out.Skill.Description,
-					Triggers:             out.Skill.Triggers,
-					Tags:                 out.Skill.Tags,
-					InstructionsMarkdown: out.Skill.InstructionsMarkdown,
+					Name:                 skillSpec.Name,
+					Description:          skillSpec.Description,
+					Triggers:             skillSpec.Triggers,
+					Tags:                 skillSpec.Tags,
+					InstructionsMarkdown: skillSpec.InstructionsMarkdown,
 					Provenance: knowledge.Provenance{
 						ChatID:    chatID,
 						UserID:    actorID,

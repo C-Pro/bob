@@ -313,6 +313,11 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 			slog.Debug("sleep proposer unconfigured; sleep engine initialized without proposer", "error", propErr)
 		} else {
 			proposer = llmProposer
+			if cfg.SleepCrossOriginPrivateBlocked() {
+				slog.Warn("sleep proposer uses a distinct origin without sleep.proposer_allow_cross_origin_private; DM reflection groups will be denied by privacy policy",
+					"proposer_origin", cfg.SleepProposerOrigin(),
+				)
+			}
 		}
 		sleepEngine = sleep.NewEngine(cfg, sleepAdapter, proposer)
 	}

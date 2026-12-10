@@ -53,6 +53,7 @@ const (
 	DefaultSleepMaxProposerCallsPerPass    = 5
 	DefaultSleepMaxPendingProposalsPerChat = 5
 	DefaultSleepEpisodeRetentionDays       = 90
+	DefaultSleepHistoryRetentionDays       = 90
 	DefaultSleepChatTimeout                = 3 * time.Minute
 )
 
@@ -177,15 +178,17 @@ type Config struct {
 	SleepMaxProposerCallsPerPass         int
 	SleepMaxPendingProposalsPerChat      int
 	SleepEpisodeRetentionDays            int
+	SleepHistoryRetentionDays            int
 	SleepNotifyDM                        bool
 	SleepChatTimeout                     time.Duration
 
-	sleepCronExplicitInvalid               bool
-	sleepMaxTrajectoriesExplicitInvalid    bool
-	sleepMaxProposerCallsExplicitInvalid   bool
-	sleepMaxPendingExplicitInvalid         bool
-	sleepEpisodeRetentionExplicitInvalid   bool
-	sleepChatTimeoutExplicitInvalid        bool
+	sleepCronExplicitInvalid             bool
+	sleepMaxTrajectoriesExplicitInvalid  bool
+	sleepMaxProposerCallsExplicitInvalid bool
+	sleepMaxPendingExplicitInvalid       bool
+	sleepEpisodeRetentionExplicitInvalid bool
+	sleepHistoryRetentionExplicitInvalid bool
+	sleepChatTimeoutExplicitInvalid      bool
 }
 
 // DefaultSandboxAllowedImages defines standard safe container images.
@@ -368,6 +371,7 @@ func Defaults() *Config {
 		SleepMaxProposerCallsPerPass:      DefaultSleepMaxProposerCallsPerPass,
 		SleepMaxPendingProposalsPerChat:   DefaultSleepMaxPendingProposalsPerChat,
 		SleepEpisodeRetentionDays:         DefaultSleepEpisodeRetentionDays,
+		SleepHistoryRetentionDays:         DefaultSleepHistoryRetentionDays,
 		SleepNotifyDM:                     true,
 		SleepChatTimeout:                  DefaultSleepChatTimeout,
 	}
@@ -747,6 +751,12 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.SleepEpisodeRetentionDays = sleepRetention
+
+	sleepHistoryRetention, err := getEnvNonNegIntStrict("SLEEP_HISTORY_RETENTION_DAYS", cfg.SleepHistoryRetentionDays)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SleepHistoryRetentionDays = sleepHistoryRetention
 
 	sleepNotifyDM, err := getEnvBoolOrDefault("SLEEP_NOTIFY_DM", cfg.SleepNotifyDM)
 	if err != nil {
@@ -1193,6 +1203,10 @@ func (c *Config) ValidateSleep() error {
 		return fmt.Errorf("invalid sleep.episode_retention_days: must be >= 0, got %d", c.SleepEpisodeRetentionDays)
 	}
 
+	if c.sleepHistoryRetentionExplicitInvalid || c.SleepHistoryRetentionDays < 0 {
+		return fmt.Errorf("invalid sleep.history_retention_days: must be >= 0, got %d", c.SleepHistoryRetentionDays)
+	}
+
 	if c.sleepChatTimeoutExplicitInvalid || c.SleepChatTimeout < 0 {
 		return fmt.Errorf("invalid sleep.chat_timeout: must be positive, got %v", c.SleepChatTimeout)
 	}
@@ -1222,6 +1236,41 @@ func (c *Config) ValidateSleep() error {
 	}
 
 	return nil
+}
+
+// SleepProposerOrigin returns the scheme://host:port origin of SleepProposerBaseURL
+// without userinfo, path, or query parameters, suitable for safe logging.
+func (c *Config) SleepProposerOrigin() string {
+	if c == nil {
+		return ""
+	}
+	proposerBaseURL := strings.TrimSpace(c.SleepProposerBaseURL)
+	if proposerBaseURL == "" {
+		return ""
+	}
+	origin, err := NormalizeOrigin(proposerBaseURL)
+	if err != nil {
+		return "[invalid-url]"
+	}
+	return origin
+}
+
+// SleepCrossOriginPrivateBlocked reports whether sleep.proposer_base_url uses a distinct origin
+// from the primary LLM endpoint while sleep.proposer_allow_cross_origin_private is false.
+func (c *Config) SleepCrossOriginPrivateBlocked() bool {
+	if c == nil || c.SleepProposerAllowCrossOriginPrivate {
+		return false
+	}
+	proposerBaseURL := strings.TrimSpace(c.SleepProposerBaseURL)
+	if proposerBaseURL == "" {
+		return false
+	}
+	primaryBaseURL := strings.TrimSpace(c.OpenAIBaseURL)
+	if primaryBaseURL == "" {
+		primaryBaseURL = strings.TrimSpace(c.GeminiBaseURL)
+	}
+	sameOrigin, err := SameOrigin(proposerBaseURL, primaryBaseURL)
+	return err != nil || !sameOrigin
 }
 
 // UsableWebSearchProviders returns the ordered subset of configured WebSearchProviders

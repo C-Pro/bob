@@ -1427,6 +1427,7 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 		assert.Equal(t, DefaultSleepMaxProposerCallsPerPass, cfg.SleepMaxProposerCallsPerPass)
 		assert.Equal(t, DefaultSleepMaxPendingProposalsPerChat, cfg.SleepMaxPendingProposalsPerChat)
 		assert.Equal(t, DefaultSleepEpisodeRetentionDays, cfg.SleepEpisodeRetentionDays)
+		assert.Equal(t, DefaultSleepHistoryRetentionDays, cfg.SleepHistoryRetentionDays)
 		assert.True(t, cfg.SleepNotifyDM)
 		assert.Equal(t, DefaultSleepChatTimeout, cfg.SleepChatTimeout)
 		require.NoError(t, cfg.Validate(false))
@@ -1443,6 +1444,7 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 		t.Setenv("SLEEP_MAX_PROPOSER_CALLS_PER_PASS", "3")
 		t.Setenv("SLEEP_MAX_PENDING_PROPOSALS_PER_CHAT", "4")
 		t.Setenv("SLEEP_EPISODE_RETENTION_DAYS", "0")
+		t.Setenv("SLEEP_HISTORY_RETENTION_DAYS", "30")
 		t.Setenv("SLEEP_NOTIFY_DM", "false")
 		t.Setenv("SLEEP_CHAT_TIMEOUT", "5m")
 
@@ -1459,6 +1461,7 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 		assert.Equal(t, 3, cfg.SleepMaxProposerCallsPerPass)
 		assert.Equal(t, 4, cfg.SleepMaxPendingProposalsPerChat)
 		assert.Equal(t, 0, cfg.SleepEpisodeRetentionDays)
+		assert.Equal(t, 30, cfg.SleepHistoryRetentionDays)
 		assert.False(t, cfg.SleepNotifyDM)
 		assert.Equal(t, 5*time.Minute, cfg.SleepChatTimeout)
 	})
@@ -1486,9 +1489,21 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 		cfgCross.SleepProposerBaseURL = "http://127.0.0.1:8091/v1"
 		assert.ErrorContains(t, cfgCross.ValidateBesedka(true), "sleep.proposer_api_key")
 
-		// Distinct origin succeeds with explicit SleepProposerAPIKey.
+		// Distinct origin succeeds with explicit SleepProposerAPIKey, and SleepCrossOriginPrivateBlocked reflects flag.
 		cfgCross.SleepProposerAPIKey = "proposer-key"
 		require.NoError(t, cfgCross.ValidateBesedka(true))
+		assert.True(t, cfgCross.SleepCrossOriginPrivateBlocked())
+		cfgCross.SleepProposerAllowCrossOriginPrivate = true
+		assert.False(t, cfgCross.SleepCrossOriginPrivateBlocked())
+		assert.False(t, cfgSame.SleepCrossOriginPrivateBlocked())
+
+		// SleepProposerOrigin strips userinfo, path, and query parameters safely for logging.
+		cfgCredURL := Defaults()
+		assert.Equal(t, "", cfgCredURL.SleepProposerOrigin())
+		cfgCredURL.SleepProposerBaseURL = "https://user:secretpass@proposer.example.com:8443/v1?api_key=querysecret"
+		assert.Equal(t, "https://proposer.example.com:8443", cfgCredURL.SleepProposerOrigin())
+		cfgCredURL.SleepProposerBaseURL = "://user:badpass@broken"
+		assert.Equal(t, "[invalid-url]", cfgCredURL.SleepProposerOrigin())
 	})
 
 	t.Run("validation_errors", func(t *testing.T) {
@@ -1516,6 +1531,11 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 				name:   "negative retention days",
 				mutate: func(c *Config) { c.SleepEpisodeRetentionDays = -1 },
 				errSub: "invalid sleep.episode_retention_days",
+			},
+			{
+				name:   "negative history retention days",
+				mutate: func(c *Config) { c.SleepHistoryRetentionDays = -1 },
+				errSub: "invalid sleep.history_retention_days",
 			},
 			{
 				name:   "negative chat timeout",

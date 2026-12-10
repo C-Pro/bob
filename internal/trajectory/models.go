@@ -24,6 +24,7 @@ type ListUnconsolidatedOptions struct {
 	Limit          int
 	MaxAttempts    int
 	OnlyHighSignal bool
+	OnlyLowSignal  bool
 	ExcludeIDs     []string
 }
 
