@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any
 
 CONTRACTS_DIR = Path(__file__).resolve().parent.parent / "contracts"
-DEFAULT_CALIBRATION_PATH = CONTRACTS_DIR / "calibration_profiles.json"
+PACKAGE_DATA_DIR = Path(__file__).resolve().parent / "data"
+DEFAULT_CALIBRATION_PATH = (
+    CONTRACTS_DIR / "calibration_profiles.json"
+    if (CONTRACTS_DIR / "calibration_profiles.json").is_file()
+    else PACKAGE_DATA_DIR / "calibration_profiles.json"
+)
 
 # Canonical built-in task definitions matching eval/jev/model.py QUESTIONS.
 BUILTIN_QUESTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {

@@ -141,7 +141,7 @@ def _prepare_prefix_checked(
 
 def _encode_prefix_prepared(model: Any, prep: _PreparedPrefix, *, effective_max_seq_len: int) -> Any:
     """Compute immutable prefix cache and embeddings once from already prepared tokens."""
-    from eval.jev.model import Prefix
+    from .model import Prefix
 
     input_ids_tensor = torch.tensor([prep.prefix_ids], dtype=torch.long, device=model.device)
     position_ids, next_pos = model._compute_position_ids(input_ids_tensor, prep.image_grid_thw)
@@ -538,7 +538,7 @@ class InferenceWorker:
                 if len(group) == 1 and req.embedding_dimensions is None and group[0][0].scoring_mode == "joint":
                     dec, reserve, prep = group[0]
                     s_ids, ends, q_end = model.question_ids(dec.question, dec.options)
-                    from eval.jev.model import Prompt
+                    from .model import Prompt
 
                     prompt = Prompt(
                         prep.prefix_ids,

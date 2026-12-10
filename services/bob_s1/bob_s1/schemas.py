@@ -19,7 +19,12 @@ from .images import _DATA_URI_RE, decode_data_uri_images_batch
 SUPPORTED_DIMENSIONS = frozenset({128, 256, 384})
 SUPPORTED_ENCODINGS = frozenset({"float", "base64"})
 CONTRACTS_DIR = Path(__file__).resolve().parent.parent / "contracts"
-DECISION_RESPONSE_SCHEMA_PATH = CONTRACTS_DIR / "decision.response.schema.json"
+PACKAGE_DATA_DIR = Path(__file__).resolve().parent / "data"
+DECISION_RESPONSE_SCHEMA_PATH = (
+    CONTRACTS_DIR / "decision.response.schema.json"
+    if (CONTRACTS_DIR / "decision.response.schema.json").is_file()
+    else PACKAGE_DATA_DIR / "decision.response.schema.json"
+)
 
 FORBIDDEN_CHAT_PARAMS = frozenset(
     {
