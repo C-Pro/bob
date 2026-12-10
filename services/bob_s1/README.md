@@ -12,15 +12,17 @@ Self-contained Python library (`bob-s1`) and OpenAI-compatible HTTP inference si
 
 ## Installation
 
-### From Source / Git Subdirectory (`pip` or `uv`)
+### From PyPI (`pip`)
 
 ```bash
 # Install PyTorch for your platform first (CPU, CUDA, or ROCm), e.g.:
-pip install torch>=2.9.1
+pip install "torch>=2.9.1"
 
-# Install bob-s1 directly from GitHub:
-pip install "bob-s1 @ git+https://github.com/C-Pro/bob.git#subdirectory=services/bob_s1"
+# Install bob-s1 from PyPI:
+pip install bob-s1
 ```
+
+Or from GitHub source: `pip install "bob-s1 @ git+https://github.com/C-Pro/bob.git#subdirectory=services/bob_s1"`.
 
 ### Local Monorepo Development (`uv`)
 
