@@ -1,13 +1,15 @@
 ---
 model_name: bob-s1-0.8b
 development_codename: jev
-version: "1.0"
+version: "1.1"
 model_license: apache-2.0
 code_license: mit
 base_model: Qwen/Qwen3.5-0.8B-Base
 base_model_revision: dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68
 adapter_donor: jaredpalmer/kev-0.8b
 adapter_donor_revision: bf75a6a8848ea6960ff2ed108d9ed44c2941174f
+huggingface_repo: SergeyMelekhin/bob-s1-0.8b
+pypi_package: bob-s1
 languages:
   - en
   - ru
@@ -24,11 +26,33 @@ artifacts_path: eval/jev/checkpoints/bob-s1-0.8b/
 
 **Unified 0.8B Multimodal System-1 Decision & Matryoshka Embedding Model for Autonomous Agent Control**
 
-*(Release name: `bob-s1-0.8b`; training codename: `Jev`; final checkpoint: `exp_b_v2_4k_emb_onlymm`)*
+*(Release name: `bob-s1-0.8b`; training codename: `Jev`; current promoted checkpoint: `exp_b_v2_jev114_emb_onlymm` — published on Hugging Face at [`SergeyMelekhin/bob-s1-0.8b`](https://huggingface.co/SergeyMelekhin/bob-s1-0.8b) and PyPI as [`bob-s1`](https://pypi.org/project/bob-s1/); historical `v1.0` baseline `exp_b_v2_4k_emb_onlymm` documented below)*
 
 ---
 
-## Abstract
+## Promoted Release Summary (`v1.1` — `exp_b_v2_jev114_emb_onlymm`)
+
+Following `v1.0` (`exp_b_v2_4k_emb_onlymm`), `[B-001]` (`s1-retraining`) and `[B-002]` (`semantic-loop-gating`) retrained `bob-s1-0.8b` on certified `train_pool` OpenRouter `typesafe/jev-1.14` loop-labeled trajectories (`15,918` real windows, `0%` held-out overlap), integrated the OpenAI-compatible sidecar (`services/bob_s1`) into Bob's Go runtime, bound 4096-context `train_calibration` profiles for all three built-in decisions (`compaction`, `outcome_prefix`, `loop_guard`), and validated end-to-end on locked `heldout_100`:
+
+- **Promoted Checkpoint (`eval/jev/checkpoints/bob-s1-0.8b -> exp_b_v2_jev114_emb_onlymm`):**
+  - `model.pt` (`47,072,335` bytes): SHA-256 `9f0fb08f41fbd54c836f80d7baf9e861143a176387e22907a25c1eda5e957626`
+  - `calibration_profiles.json` (`4,364` bytes): SHA-256 `100d6a50558888b4b162c3fa5876c8ac189ff73b803b40776e8d717ae990ca3` (`bob-s1-0.8b/{compaction,outcome_prefix,loop_guard}/cal_v3_jev114_4k`)
+  - `bob-s1-0.8b-q4_k_m.gguf` (`529,297,184` bytes): SHA-256 `5e987f68c198b4f3c5e000ccbff56dadf3cb350db8dfeee30028d21542e65a6b`
+  - `bob-s1-0.8b-bf16.gguf` (`1,516,744,096` bytes): SHA-256 `0091a8ea2c8c00b9b502919238fb85eb698ceaa66e187a3a3df6a4504292fffa`
+  - `bob-s1-0.8b-mmproj-bf16.gguf` (`207,345,856` bytes): SHA-256 `2e9573f4134941400e8fd6f6fab00dfdc3d4e7c752f879fb212e36bf6489b0ef`
+  - `bob-s1-0.8b-heads.pt` (`3,674,951` bytes): SHA-256 `bc463e05a61fea01884277ad7312dc9d53d703a846c4bc520897b3a3c8ce434a`
+- **Offline `train_acceptance` (`max_seq_len=4096`):**
+  - `compaction`: **0.9447 ROC-AUC**, **0.8991 Calibrated Balanced Acc**, **0.0274 ECE**, **0.8571 coverage** (`selective_policy=true`)
+  - `outcome_prefix`: **0.9500 ROC-AUC**, **0.9000 Macro-F1**
+  - `loop_guard` (`640` real-teacher windows, `T=1.0`, `5%`-FPR cutoff `p_stall >= 0.6562`): **0.6808 ROC-AUC**, **0.6124 PR-AUC**, **0.6914 precision** (`0.0663` FPR, `0.2129` recall); synthetic 3-class macro-F1 **1.0000**
+  - Text, Bilingual & Multimodal Retrieval (`128d`/`384d` R@1): **1.0000 / 1.0000**
+- **End-to-End Locked `heldout_100` (`qwen/qwen3.6-35b-a3b` + pressure-only compaction + `bob-s1-0.8b`, see [full report](results/bob_s1_jev114_heldout_100_report.md)):**
+  - **Default (`loop_guard_mode=hybrid`):** **65/98 (66.3%)** overall (`23/35` FRAMES, `11/18` Bash, `19/20` CTF, `12/25` SWE resolved / `25/25` patched; `101/101` calibrated compaction probes, `0` fallbacks/errors, `$4.09` spend, `87.5m` wall).
+  - **Opt-In Semantic Interception (`loop_guard_mode=enforce`, `p_stall >= 0.6562`):** **60/98 (61.2%)** overall (`19/35` FRAMES, `11/18` Bash, `19/20` CTF, `11/25` SWE resolved / `23/25` patched; `596/596` calibrated loop-guard probes, `63` semantic interceptions, `0` timeouts vs `4`, `$3.34` spend). Default stays `hybrid` while FRAMES web-search loop-guard coverage is expanded (`[B-003]` `domain-scoped-loop-guard`).
+
+---
+
+## Abstract (`v1.0` Technical Report)
 
 `bob-s1-0.8b` is a compact (`853.90M` merged inference parameters; `504.8 MiB` `Q4_K_M` text GGUF + `197.7 MiB` `mmproj` BF16) System-1 control-plane and state-representation model designed for the [Bob autonomous agent](../README.md). Operating alongside a larger System-2 reasoning LLM (such as `Qwen3.6-35B-A3B`), `bob-s1-0.8b` is designed to replace repeated generative control-plane LLM calls and separate embedding APIs with a **single causal prefill pass** that produces two outputs from a shared state prefix:
 
@@ -390,8 +414,8 @@ with torch.no_grad():
 
 ---
 
-## 8. Limitations & Remaining Integration Work
-1. **Go Agent Integration & Held-Out End-to-End Test Pending:** `bob-s1-0.8b` is validated offline on `cal` and `dev`; wiring it into Go (`internal/config`, `internal/llm`, `internal/fsm`, `internal/memory`) and measuring task pass rate & latency on [`eval/tasks/heldout/heldout_100.json`](README.md) remain tracked under [`conductor/tracks/jev-multimodal-decision-embedder_20261114/`](../conductor/tracks/jev-multimodal-decision-embedder_20261114/plan.md) Steps 3–6.
+## 8. Limitations & Follow-Up Work
+1. **Go Agent Integration & Held-Out End-to-End Validation (Completed in `v1.1`):** `bob-s1-0.8b` (`exp_b_v2_jev114_emb_onlymm`) is integrated into Go (`internal/config`, `internal/llm`, `internal/fsm`, `internal/memory`) via `services/bob_s1` and validated on [`eval/tasks/heldout/heldout_100.json`](results/bob_s1_jev114_heldout_100_report.md) (**65/98, 66.3%** under default `hybrid`; **60/98, 61.2%** under opt-in `enforce`). Domain-balanced FRAMES loop-guard data collection and trigger scoping remain tracked as `[B-003]` (`domain-scoped-loop-guard`) in [`../BACKLOG.md`](../BACKLOG.md).
 2. **`outcome_prefix` Within-Domain Weak Signal:** Pooled `outcome_prefix` AUC (`0.8144` `cal`, `0.7941` `dev`) reflects benchmark-level pass-rate differences as much as intra-benchmark discrimination (`cal` within-domain AUC is `0.4327` on FRAMES and `0.6042` on Bash).
 3. **Small Extension Suites & Empirical Calibration:** `generic_decisions` (`n=44`), `emb_pairs_bilingual` (`n=8`, where lexical Jaccard already hits `1.0`), `multimodal_emb_pairs` (`n=12`), `multimodal_decisions` (`n=30`), and `loop_guard` V2 (`n=27` across `3` groups) have small `dev` sample sizes; calibrated `5%`-risk deferral thresholds yielded `0.0742` (`compaction`) and `0.0794` (`outcome_prefix`) selective error on `dev`, confirming they are empirical heuristics rather than distribution-free bounds.
 4. **C++ Multimodal Embedding Path:** GGUF deployment via `llama-server` supports text decisions and text embeddings (`--pooling none`), whereas multimodal (`mmproj`) hidden-state extraction currently requires PyTorch or custom `libmtmd`/`libllama` integration.

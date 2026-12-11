@@ -38,7 +38,7 @@ system1:
   embeddings_enabled: true
   compaction_enabled: true
   compaction_defer_threshold: 0.0
-  loop_guard_mode: "enforce"
+  loop_guard_mode: "hybrid"
   loop_guard_stall_threshold: 0.0
   episodes_enabled: true
   fallback_on_error: true

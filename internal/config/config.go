@@ -31,7 +31,7 @@ const (
 	DefaultSystemOneModel         = "bob-s1-0.8b"
 	DefaultSystemOneTimeout       = 30 * time.Second
 	DefaultSystemOneEmbeddingDims = 384
-	DefaultSystemOneLoopGuardMode = "enforce"
+	DefaultSystemOneLoopGuardMode = "hybrid"
 	MinSystemOneMaxSeqLen         = 256
 	MaxSystemOneMaxSeqLen         = 262144
 

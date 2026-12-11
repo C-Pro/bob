@@ -612,11 +612,12 @@ func (c *SystemOneClient) DecideCompaction(ctx context.Context, state string, ma
 	})
 }
 
-// DecideLoopGuard runs the semantic loop_guard 3-way classification decision at the calibrated 4k budget.
+// DecideLoopGuard runs the semantic loop_guard 3-way classification decision.
+// When max_seq_len is unset on the client (0), MaxSeqLen is omitted so sub-4K sidecars
+// continue scoring at their server budget while 4K sidecars apply calibration automatically.
 func (c *SystemOneClient) DecideLoopGuard(ctx context.Context, state string, images []string) (*DecisionResultEntry, *DecisionResponse, error) {
 	applyCal := true
 	reqCal := false
-	maxSeqLen := SystemOneCalibratedSeqLen
 	return c.decideSingle(ctx, DecisionRequest{
 		Protocol: SystemOneProtocolV1,
 		State:    state,
@@ -632,7 +633,6 @@ func (c *SystemOneClient) DecideLoopGuard(ctx context.Context, state string, ima
 		},
 		PrefixMode: SystemOnePrefixPerQuestion,
 		Truncation: SystemOneTruncationHeadTail,
-		MaxSeqLen:  &maxSeqLen,
 	})
 }
 

@@ -554,14 +554,257 @@ func inSemanticStallCooldown(run *FSMRun, history []FSMStep) bool {
 	return false
 }
 
-func semanticLoopGuardProbeTrigger(run *FSMRun, history []FSMStep, candidates []openai.ToolCall, heuristic LoopVerdict, evidence loopHistoryEvidence, cfg SystemOneControlConfig) string {
+// EvaluateLoopGuard runs deterministic and optional System-1 semantic loop detection
+// according to off/shadow/warn/hybrid/enforce policies.
+func EvaluateLoopGuard(
+	ctx context.Context,
+	run *FSMRun,
+	goal string,
+	history []FSMStep,
+	candidateCalls []openai.ToolCall,
+	cfg LoopGuardConfig,
+	s1Client SystemOneDecisionClient,
+	s1Cfg SystemOneControlConfig,
+) (LoopVerdict, *trajectory.SystemOneDecisionPayload, error) {
+	return EvaluateLoopGuardWithBinding(ctx, run, goal, history, candidateCalls, cfg, s1Client, s1Cfg, nil)
+}
+
+func isShellExecToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "execute", "sandbox_exec", "run_command":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitSimpleShellSegments(cmd string) ([]string, bool) {
+	var segments []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			cur.WriteByte(ch)
+			continue
+		}
+		if inSingle || inDouble {
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '`', '(', ')', '{', '}':
+			return nil, false
+		case '$':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				return nil, false
+			}
+			cur.WriteByte(ch)
+		case '>':
+			// Allow stderr-to-stdout redirection (2>&1) without treating it as a file write.
+			if cur.Len() > 0 && cur.String()[cur.Len()-1] == '2' && i+2 < len(cmd) && cmd[i+1] == '&' && cmd[i+2] == '1' && (i+3 == len(cmd) || cmd[i+3] == ' ' || cmd[i+3] == '\t' || cmd[i+3] == ';' || cmd[i+3] == '|' || cmd[i+3] == '&') {
+				cur.WriteString(">&1")
+				i += 2
+				continue
+			}
+			return nil, false
+		case ';', '\n':
+			segments = append(segments, cur.String())
+			cur.Reset()
+		case '|':
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+			}
+			segments = append(segments, cur.String())
+			cur.Reset()
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				i++
+				segments = append(segments, cur.String())
+				cur.Reset()
+				continue
+			}
+			return nil, false
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if inSingle || inDouble || escaped {
+		return nil, false
+	}
+	segments = append(segments, cur.String())
+	return segments, true
+}
+
+func isEnvAssignmentToken(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownReadOnlyShellSegment(seg string) bool {
+	fields := strings.Fields(strings.TrimSpace(seg))
+	for len(fields) > 0 && isEnvAssignmentToken(fields[0]) {
+		fields = fields[1:]
+	}
+	if len(fields) == 0 {
+		return true
+	}
+	cmd := strings.ToLower(path.Base(strings.Trim(fields[0], `"'`)))
+	args := fields[1:]
+	switch cmd {
+	case "cd", "pwd", "ls", "dir", "cat", "head", "tail", "less", "more", "nl", "wc",
+		"grep", "egrep", "fgrep", "rg", "ag", "ack", "locate", "which", "whereis",
+		"stat", "file", "readlink", "realpath", "basename", "dirname", "id", "whoami",
+		"uname", "env", "printenv", "echo", "printf", "date", "du", "df", "ps", "pgrep",
+		"strings", "nm", "objdump", "readelf", "xxd", "hexdump", "od",
+		"md5sum", "sha1sum", "sha256sum", "cksum", "diff", "cmp", "comm",
+		"uniq", "cut", "tr", "paste", "fold", "column", "jq", "tree", "seq", "true", "false", "test", "[":
+		return true
+	case "sort":
+		for _, a := range args {
+			if a == "-o" || strings.HasPrefix(a, "-o") || strings.HasPrefix(a, "--output") {
+				return false
+			}
+		}
+		return true
+	case "find":
+		for _, a := range args {
+			lower := strings.ToLower(a)
+			switch lower {
+			case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls":
+				return false
+			}
+		}
+		return true
+	case "git":
+		i := 0
+		for i < len(args) {
+			a := args[i]
+			if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				i++
+				continue
+			}
+			break
+		}
+		if i >= len(args) {
+			return true
+		}
+		sub := strings.ToLower(args[i])
+		switch sub {
+		case "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "grep", "blame", "describe", "shortlog", "cat-file", "for-each-ref", "name-rev", "merge-base":
+			for _, a := range args[i+1:] {
+				if a == "-o" || strings.HasPrefix(a, "--output") {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func isKnownReadOnlyShellCommand(argsJSON string) bool {
+	decoded, ok := decodeJSONBounded(strings.TrimSpace(argsJSON))
+	if !ok {
+		return false
+	}
+	obj, ok := decoded.(map[string]any)
+	if !ok {
+		return false
+	}
+	rawCmd, ok := obj["command"].(string)
+	if !ok || strings.TrimSpace(rawCmd) == "" {
+		return false
+	}
+	segments, ok := splitSimpleShellSegments(rawCmd)
+	if !ok {
+		return false
+	}
+	hasCommand := false
+	for _, seg := range segments {
+		if strings.TrimSpace(seg) == "" {
+			continue
+		}
+		hasCommand = true
+		if !isKnownReadOnlyShellSegment(seg) {
+			return false
+		}
+	}
+	return hasCommand
+}
+
+func isCandidateEligibleForSemanticInterception(call openai.ToolCall, binding *ToolBinding) bool {
+	if isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
+		return false
+	}
+	if isShellExecToolName(call.Function.Name) {
+		return isKnownReadOnlyShellCommand(call.Function.Arguments)
+	}
+	if binding != nil {
+		def, ok := binding.Definition(call.Function.Name)
+		return ok && def.ReadOnly
+	}
+	return IsReadOnlyTool(call.Function.Name)
+}
+
+func hasSemanticInterceptableCandidate(candidates []openai.ToolCall, binding *ToolBinding) bool {
+	for _, call := range candidates {
+		if isCandidateEligibleForSemanticInterception(call, binding) {
+			return true
+		}
+	}
+	return false
+}
+
+func semanticLoopGuardProbeTrigger(run *FSMRun, history []FSMStep, candidates []openai.ToolCall, heuristic LoopVerdict, evidence loopHistoryEvidence, cfg SystemOneControlConfig, binding *ToolBinding) string {
 	if heuristic.Action != LoopActionNone || len(evidence.notices) > 0 {
 		return "executed_stall"
 	}
 	if cfg.LoopGuardProbeAlways {
 		return "forced"
 	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.LoopGuardMode))
 	if cfg.LoopGuardStallThreshold < 0 || allCandidatesStateMutating(candidates) || inSemanticStallCooldown(run, history) {
+		return ""
+	}
+	if mode == "enforce" && !hasSemanticInterceptableCandidate(candidates, binding) {
 		return ""
 	}
 	ledger := buildLoopProgressLedger(history)
@@ -601,9 +844,9 @@ func resolveEffectiveLoopStallThreshold(entry *llm.DecisionResultEntry, configur
 	return thr, true
 }
 
-// EvaluateLoopGuard runs deterministic and optional System-1 semantic loop detection
-// according to off/shadow/warn/hybrid/enforce policies.
-func EvaluateLoopGuard(
+// EvaluateLoopGuardWithBinding runs deterministic and optional System-1 semantic loop detection
+// using bound tool read-only metadata where available.
+func EvaluateLoopGuardWithBinding(
 	ctx context.Context,
 	run *FSMRun,
 	goal string,
@@ -612,6 +855,7 @@ func EvaluateLoopGuard(
 	cfg LoopGuardConfig,
 	s1Client SystemOneDecisionClient,
 	s1Cfg SystemOneControlConfig,
+	binding *ToolBinding,
 ) (LoopVerdict, *trajectory.SystemOneDecisionPayload, error) {
 	if !cfg.Enabled || len(candidateCalls) == 0 {
 		return LoopVerdict{Action: LoopActionNone}, nil, nil
@@ -634,7 +878,7 @@ func EvaluateLoopGuard(
 
 	var trigger string
 	if isSemanticMode {
-		trigger = semanticLoopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
+		trigger = semanticLoopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg, binding)
 	} else {
 		trigger = loopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
 	}
@@ -747,7 +991,7 @@ func EvaluateLoopGuard(
 		}
 		notices := make(map[int]string)
 		for index, call := range candidateCalls {
-			if isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
+			if !isCandidateEligibleForSemanticInterception(call, binding) {
 				continue
 			}
 			notices[index] = FormatSemanticStallNotice(call.Function.Name, pStall, threshold)

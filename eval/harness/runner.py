@@ -10,6 +10,7 @@ rigorous state and output verification, and detailed trajectory export for Phase
 import os
 import sys
 import json
+import math
 import time
 import shutil
 import sqlite3
@@ -963,8 +964,8 @@ def resolve_system1_config(
     loop_guard_mode = (
         system1_loop_guard_mode
         if system1_loop_guard_mode is not None
-        else (os.environ.get("BOB_EVAL_SYSTEM1_LOOP_GUARD_MODE") or os.environ.get("SYSTEM1_LOOP_GUARD_MODE") or "enforce")
-    ).strip().lower() or "enforce"
+        else (os.environ.get("BOB_EVAL_SYSTEM1_LOOP_GUARD_MODE") or os.environ.get("SYSTEM1_LOOP_GUARD_MODE") or "hybrid")
+    ).strip().lower() or "hybrid"
     if loop_guard_mode not in VALID_LOOP_GUARD_MODES:
         raise ValueError(
             f"Invalid --system1-loop-guard-mode {loop_guard_mode!r}; expected one of {', '.join(VALID_LOOP_GUARD_MODES)}"
@@ -996,7 +997,7 @@ def resolve_system1_config(
             loop_guard_stall_threshold = float(raw_stall_thr)
         except ValueError as exc:
             raise ValueError(f"Invalid --system1-loop-guard-stall-threshold {raw_stall_thr!r}: must be a number") from exc
-        if loop_guard_stall_threshold != loop_guard_stall_threshold or loop_guard_stall_threshold > 1.0:
+        if not math.isfinite(loop_guard_stall_threshold) or loop_guard_stall_threshold > 1.0:
             raise ValueError(f"Invalid --system1-loop-guard-stall-threshold {raw_stall_thr!r}: must be finite and <= 1.0")
 
     return {
@@ -1108,7 +1109,7 @@ system1:
   base_url: {_yaml_quote(system1_cfg["url"])}
   model: {_yaml_quote(system1_cfg.get("model", "bob-s1-0.8b"))}
   timeout: {_yaml_quote(timeout_val)}
-  loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "enforce"))}
+  loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "hybrid"))}
   loop_guard_stall_threshold: {system1_cfg.get("loop_guard_stall_threshold", 0.0)}
   fallback_on_error: {fallback_literal}
 """

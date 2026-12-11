@@ -1073,6 +1073,54 @@ func TestEvaluateLoopGuard_SemanticStallGating(t *testing.T) {
 		assert.Nil(t, tel)
 		assert.Equal(t, int32(0), s1.lgCalls.Load())
 	})
+
+	t.Run("enforce exempts mutating shell commands like mv and non-ReadOnly bound tools", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_enforce_mutating_exempt",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.15, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		binding, err := NewToolBinding(ctx, &mockCustomToolset{
+			defs: []agentapi.ToolDefinition{
+				{ReadOnly: false, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "sandbox_exec"}}},
+				{ReadOnly: false, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "custom_mutator"}}},
+				{ReadOnly: true, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "web_search"}}},
+			},
+		})
+		require.NoError(t, err)
+
+		// Corrective rename (`mv old new`) and non-ReadOnly custom tool must skip probing and never block.
+		for _, tc := range []openai.ToolCall{
+			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
+			{ID: "tc_py", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"python3 fix.py"}`}},
+			{ID: "tc_redir", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"grep foo a.py > out.txt"}`}},
+			{ID: "tc_mut", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "custom_mutator", Arguments: `{}`}},
+		} {
+			v, tel, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{tc}, cfg, s1, SystemOneControlConfig{
+				LoopGuardMode: "enforce",
+			}, binding)
+			require.NoError(t, err)
+			assert.Equal(t, LoopActionNone, v.Action, "must not block %s %s", tc.Function.Name, tc.Function.Arguments)
+			assert.Nil(t, tel)
+		}
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Mixed batch [read-only search, corrective mv]: only the read-only call is blocked.
+		mixed := []openai.ToolCall{
+			{ID: "tc_ws", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"django bug"}`}},
+			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
+		}
+		vMix, telMix, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, mixed, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		}, binding)
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vMix.Action)
+		assert.Contains(t, vMix.NoticeByCall, 0)
+		assert.NotContains(t, vMix.NoticeByCall, 1)
+		require.NotNil(t, telMix)
+		assert.Equal(t, "intercept", telMix.AppliedAction)
+	})
 }
 
 func TestToolLoopRunner_SemanticLoopWarnAdvisoryPreservesObjective(t *testing.T) {
@@ -1159,4 +1207,47 @@ func TestToolLoopRunner_SemanticLoopWarnAdvisoryPreservesObjective(t *testing.T)
 	assert.Equal(t, openai.ChatMessageRoleTool, rebuilt[len(rebuilt)-2].Role)
 	assert.Equal(t, openai.ChatMessageRoleUser, rebuilt[len(rebuilt)-1].Role)
 	assert.True(t, strings.HasPrefix(rebuilt[len(rebuilt)-1].Content, LoopGuardAdvisoryPrefix))
+	assert.Contains(t, rebuilt[len(rebuilt)-1].Content, "[iter 4]")
+
+	// Once iteration 4 is compacted, the iter-4 advisory must be retired while a newer iter-5 advisory remains.
+	ctxWithIter5 := append(decodedMsgs,
+		openai.ChatCompletionMessage{
+			Role: openai.ChatMessageRoleAssistant,
+			ToolCalls: []openai.ToolCall{{
+				ID:       "tc_warn_5",
+				Type:     openai.ToolTypeFunction,
+				Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"git status"}`},
+			}},
+		},
+		openai.ChatCompletionMessage{
+			Role:    openai.ChatMessageRoleUser,
+			Content: formatLoopGuardAdvisoryForIteration(5, FormatSemanticStallAdvisory(0.75, 0.66)),
+		},
+	)
+	stepsAll := append(append([]FSMStep(nil), prepared...), FSMStep{
+		ID:         "w5",
+		RunID:      run.ID,
+		Iteration:  5,
+		ToolCallID: "tc_warn_5",
+		ToolName:   "run_command",
+		ArgsJSON:   `{"command":"git status"}`,
+		Status:     StepStatusCompleted,
+		ResultJSON: "Exit Code: 0\nclean",
+	})
+	compacted := &CompactedTaskState{
+		Version:           1,
+		CompactedUpToIter: 4,
+		OriginalObjective: origGoal,
+	}
+	afterCompaction := reconstructChatMessages(ctxWithIter5, stepsAll, compacted)
+	var advisoryCount int
+	for _, m := range afterCompaction {
+		if m.Role == openai.ChatMessageRoleUser && strings.HasPrefix(m.Content, LoopGuardAdvisoryPrefix) {
+			advisoryCount++
+			assert.Contains(t, m.Content, "[iter 5]")
+			assert.NotContains(t, m.Content, "[iter 4]")
+		}
+	}
+	assert.Equal(t, 1, advisoryCount)
+	assert.Equal(t, origGoal, extractOriginalObjective(afterCompaction))
 }

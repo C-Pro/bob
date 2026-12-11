@@ -60,3 +60,24 @@ Prior to `heldout_100`, we ran promoted `bob-s1-0.8b` (`cal_v3_jev114_4k`, ROCm 
   - Calibrated `10%`-FPR cutoff (`p_stall >= 0.5948`): reduced passing-task false flags to `4/59` (`1` task: `swe_django__django-11039`), with `3` failing tasks flagged.
   - Calibrated `5%`-FPR cutoff (`p_stall >= 0.6582`): **`0/59 (0.0%)`** false flags on passing tasks and flagged `ic_ctf_002` (`p_stall = 0.7145`) among failing tasks.
   - This live `shadow` result confirms that if semantic-stall intervention (`active`/thresholded blocking without deterministic exact-repeat evidence) is enabled later, gating on the calibrated `5%`-FPR probability threshold (`p_stall >= 0.6582`) avoids false positives on productive SWE trajectories.
+
+---
+
+## 4. Locked `heldout_100` Follow-Up: Calibrated `enforce` Loop Guard ([`[B-002]` `semantic-loop-gating`](../../BACKLOG.md#L27-L32))
+
+**Batch Directory:** `eval/results/heldout/batch_heldout_100_jev114_s1_enforce/` (`4` balanced lanes, `100` tasks total)  
+**System-1 Sidecar:** Promoted `bob-s1-0.8b` (`bob-s1-0.8b/loop_guard/cal_v3_jev114_4k`, `p_stall >= 0.6562`, `loop_guard_mode=enforce`, `consecutiveFailures >= 2`)  
+**Wall Time / Spend:** `6303.5s` (`105.1m`) | `$3.339183` OpenRouter spend
+
+| Benchmark | `hybrid` (`0` loop probes) | `enforce` (`596` probes, `63` intercepts) | Delta |
+|---|---:|---:|---:|
+| **DeepMind FRAMES** (`35`) | **23/35 (65.7%)** (`58.9s` avg) | 19/35 (54.3%) (`192.1s` avg) | **-4** (`-11.4 pts`) |
+| **InterCode-Bash** (`18` graded) | **11/18 (61.1%)** (`6.6s` avg) | **11/18 (61.1%)** (`5.0s` avg) | `0` |
+| **InterCode-CTF** (`20`) | **19/20 (95.0%)** (`110.0s` avg, `1` timeout) | **19/20 (95.0%)** (`114.1s` avg, `0` timeouts) | `0` |
+| **SWE-bench Lite Resolved** (`25`) | **12/25 (48.0%)** (`25/25` patched, `3` timeouts) | 11/25 (44.0%) (`23/25` patched, `0` timeouts) | **-1** (`-4.0 pts`) |
+| **Overall Graded Pass** (`98`) | **65/98 (66.3%)** (`4` timeouts, `$4.09`) | **60/98 (61.2%)** (`0` timeouts, `$3.34`) | **-5** (`-5.1 pts`) |
+
+- **Telemetry (`enforce`):**
+  - `loop_guard`: `596/596` probes calibrated (`bob-s1-0.8b/loop_guard/cal_v3_jev114_4k`, `0` unapplied), `42` tasks probed, triggers `{'repeated_observation': 445, 'target_revisit': 133, 'recent_failure': 18}`, `63` interceptions (`19` across `5` FRAMES tasks; `44` across `9` SWE-bench Lite tasks; `0` on Bash/CTF).
+  - `compaction`: `138/138` probes calibrated (`137` `compact`, `1` `probe_error`), `0` fallbacks, `0` Docker driver errors.
+- **Takeaway:** While calibrated `enforce` eliminated all `4` timeouts and reduced OpenRouter spend by `18%` (`$4.09 → $3.34`), active blocking regressed **DeepMind FRAMES** (`23/35 → 19/35`, `3.3×` slower avg duration) where `bob-s1` was sparsely trained (`train_acceptance` `frames` `loop_guard` ROC-AUC `0.3077`), and slightly regressed SWE-bench Lite (`12/25 → 11/25`, though newly solving `swe_django__django-13590`). `hybrid` remains the stronger default for general multi-domain workloads while `warn` / `enforce` remain available as calibrated opt-in modes.

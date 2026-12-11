@@ -22,7 +22,7 @@ class RunnerSystemOneTest(unittest.TestCase):
             self.assertFalse(cfg["enabled"])
             self.assertEqual(cfg["url"], "")
             self.assertEqual(cfg["model"], "bob-s1-0.8b")
-            self.assertEqual(cfg["loop_guard_mode"], "enforce")
+            self.assertEqual(cfg["loop_guard_mode"], "hybrid")
             self.assertTrue(cfg["fallback_on_error"])
 
         with mock.patch.dict(
@@ -57,6 +57,15 @@ class RunnerSystemOneTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             runner.resolve_system1_config(system1_loop_guard_mode="invalid")
+
+        for bad_thr in ("-inf", "-1e999", "inf", "nan", "1.2", "not-a-float"):
+            with self.assertRaises(ValueError):
+                runner.resolve_system1_config(system1_loop_guard_stall_threshold=bad_thr)
+
+        for good_thr, expected in (("-1.0", -1.0), ("0", 0.0), ("0.6562", 0.6562)):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = runner.resolve_system1_config(system1_loop_guard_stall_threshold=good_thr)
+                self.assertAlmostEqual(cfg["loop_guard_stall_threshold"], expected)
 
     def test_derive_system1_health_url_and_check_health(self):
         self.assertEqual(runner.derive_system1_health_url("http://127.0.0.1:8090"), "http://127.0.0.1:8090/healthz")

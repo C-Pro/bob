@@ -521,7 +521,7 @@ func TestSystemOneClient_RetryAndNonRetryErrors(t *testing.T) {
 		assert.GreaterOrEqual(t, attempts.Load(), int32(4))
 	})
 
-	t.Run("DecideLoopGuard sends calibrated 4k request and StallProbability computes 1-P(none)", func(t *testing.T) {
+	t.Run("DecideLoopGuard omits max_seq_len when client unset to preserve sub-4K sidecars", func(t *testing.T) {
 		var capturedReq DecisionRequest
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var outer struct {
@@ -544,8 +544,7 @@ func TestSystemOneClient_RetryAndNonRetryErrors(t *testing.T) {
 
 		entry, _, err := client.DecideLoopGuard(context.Background(), "state", nil)
 		require.NoError(t, err)
-		require.NotNil(t, capturedReq.MaxSeqLen)
-		assert.Equal(t, SystemOneCalibratedSeqLen, *capturedReq.MaxSeqLen)
+		assert.Nil(t, capturedReq.MaxSeqLen, "unset SystemOneMaxSeqLen must omit max_seq_len so sub-4K sidecars keep working")
 		require.Len(t, capturedReq.Decisions, 1)
 		require.NotNil(t, capturedReq.Decisions[0].ApplyCalibration)
 		assert.True(t, *capturedReq.Decisions[0].ApplyCalibration)
@@ -558,6 +557,16 @@ func TestSystemOneClient_RetryAndNonRetryErrors(t *testing.T) {
 		pStall, ok := entry.StallProbability()
 		require.True(t, ok)
 		assert.InDelta(t, 0.72, pStall, 1e-9)
+
+		// Configured max_seq_len (e.g. 2048 or 4096) is forwarded on DecideLoopGuard.
+		cfgSub4K := testSystemOneConfig(srv.URL)
+		cfgSub4K.SystemOneMaxSeqLen = 2048
+		sub4KClient, err := NewSystemOneClient(cfgSub4K, srv.Client())
+		require.NoError(t, err)
+		_, _, err = sub4KClient.DecideLoopGuard(context.Background(), "state", nil)
+		require.NoError(t, err)
+		require.NotNil(t, capturedReq.MaxSeqLen)
+		assert.Equal(t, 2048, *capturedReq.MaxSeqLen)
 	})
 }
 
