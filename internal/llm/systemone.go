@@ -196,6 +196,21 @@ func (e *DecisionResultEntry) MaxProbability() float64 {
 	return best
 }
 
+// StallProbability returns P(stall) = 1 - P(none), clamped to [0, 1], for loop_guard decisions.
+func (e *DecisionResultEntry) StallProbability() (float64, bool) {
+	pNone, ok := e.Probability("none")
+	if !ok || math.IsNaN(pNone) || math.IsInf(pNone, 0) {
+		return 0, false
+	}
+	pStall := 1.0 - pNone
+	if pStall < 0 {
+		pStall = 0
+	} else if pStall > 1 {
+		pStall = 1
+	}
+	return pStall, true
+}
+
 // JointEmbeddingResult holds an optional joint embedding returned from /v1/chat/completions.
 type JointEmbeddingResult struct {
 	Dimensions     int             `json:"dimensions"`
@@ -597,10 +612,11 @@ func (c *SystemOneClient) DecideCompaction(ctx context.Context, state string, ma
 	})
 }
 
-// DecideLoopGuard runs the semantic loop_guard 3-way classification decision.
+// DecideLoopGuard runs the semantic loop_guard 3-way classification decision at the calibrated 4k budget.
 func (c *SystemOneClient) DecideLoopGuard(ctx context.Context, state string, images []string) (*DecisionResultEntry, *DecisionResponse, error) {
-	applyCal := false
+	applyCal := true
 	reqCal := false
+	maxSeqLen := SystemOneCalibratedSeqLen
 	return c.decideSingle(ctx, DecisionRequest{
 		Protocol: SystemOneProtocolV1,
 		State:    state,
@@ -616,6 +632,7 @@ func (c *SystemOneClient) DecideLoopGuard(ctx context.Context, state string, ima
 		},
 		PrefixMode: SystemOnePrefixPerQuestion,
 		Truncation: SystemOneTruncationHeadTail,
+		MaxSeqLen:  &maxSeqLen,
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"path"
 	"reflect"
 	"strings"
@@ -21,6 +22,8 @@ import (
 
 const loopGuardHybridBackstopCeiling = 5
 const loopGuardDecisionCacheSize = 128
+const loopGuardSemanticMinStepsSinceEdit = 3
+const loopGuardSemanticCooldownIters = 2
 
 type loopDecisionCacheKey struct {
 	client SystemOneDecisionClient
@@ -73,6 +76,9 @@ func cacheLoopDecision(key loopDecisionCacheKey, entry *llm.DecisionResultEntry,
 // LoopGuardNoticePrefix is the prefix used for step observations intercepted by the loop guard.
 const LoopGuardNoticePrefix = "Loop guard notice:"
 
+// LoopGuardAdvisoryPrefix is the prefix used for non-blocking semantic-stall advisory messages.
+const LoopGuardAdvisoryPrefix = "Loop guard advisory:"
+
 // LoopGuardBlockedErrorText is the error text recorded on steps intercepted by the loop guard.
 const LoopGuardBlockedErrorText = "loop_guard_blocked"
 
@@ -99,15 +105,17 @@ type LoopVerdictAction string
 
 const (
 	LoopActionNone           LoopVerdictAction = "none"
+	LoopActionWarn           LoopVerdictAction = "warn"            // Non-blocking semantic-stall advisory
 	LoopActionIntercept      LoopVerdictAction = "intercept"       // Strike 1: Intercept execution and return notice
 	LoopActionForceSynthesis LoopVerdictAction = "force_synthesis" // Strike 2: Terminate tool loop and force synthesis
 )
 
 // LoopVerdict contains the outcome of loop guard analysis.
 type LoopVerdict struct {
-	Action       LoopVerdictAction
-	Reason       string
-	NoticeByCall map[int]string // candidate tool call index -> notice message
+	Action         LoopVerdictAction
+	Reason         string
+	NoticeByCall   map[int]string // candidate tool call index -> notice message
+	AdvisoryNotice string         // non-blocking advisory message when Action == LoopActionWarn
 }
 
 type toolCallSig struct {
@@ -160,6 +168,16 @@ func FormatLoopGuardNotice(toolName, argsJSON string) string {
 	return fmt.Sprintf("%s Tool %q with identical arguments was already executed with unchanged output. Redundant execution was blocked to prevent an infinite loop. Do not repeat this command. Proceed immediately to take action (e.g. create or edit files) or provide your final response.", LoopGuardNoticePrefix, toolName)
 }
 
+// FormatSemanticStallNotice creates the observation returned when a semantic stall intercepts a non-mutating tool call.
+func FormatSemanticStallNotice(toolName string, pStall, threshold float64) string {
+	return fmt.Sprintf("%s Semantic stall detected (p_stall=%.2f >= %.2f): recent tool calls are repeating an unproductive pattern without progress. Tool %q was blocked to break the stall. Change your strategy—inspect a different artifact, test a concrete hypothesis, edit files, or provide your final response.", LoopGuardNoticePrefix, pStall, threshold, toolName)
+}
+
+// FormatSemanticStallAdvisory creates a non-blocking hint appended after tool execution when a semantic stall is detected.
+func FormatSemanticStallAdvisory(pStall, threshold float64) string {
+	return fmt.Sprintf("%s Semantic stall detected (p_stall=%.2f >= %.2f): recent steps appear stuck in an unproductive loop without clear progress. After reviewing the latest tool output, change your approach, verify a concrete hypothesis, edit files, or synthesize your final response.", LoopGuardAdvisoryPrefix, pStall, threshold)
+}
+
 // DetectLoop analyzes previous execution steps and candidate tool calls to identify stuck repetitive loops.
 func DetectLoop(history []FSMStep, candidateCalls []openai.ToolCall, cfg LoopGuardConfig) LoopVerdict {
 	if !cfg.Enabled || len(candidateCalls) == 0 {
@@ -193,6 +211,10 @@ func isBlockedLoopStep(s FSMStep) bool {
 		Blocked bool `json:"loop_guard_blocked"`
 	}
 	return json.Unmarshal([]byte(s.ResultJSON), &marker) == nil && marker.Blocked
+}
+
+func isSemanticBlockedLoopStep(s FSMStep) bool {
+	return isBlockedLoopStep(s) && strings.Contains(s.ResultJSON, "Semantic stall detected")
 }
 
 type loopHistoryEvidence struct {
@@ -380,6 +402,7 @@ type loopProgressLedger struct {
 	recentFailure       bool
 	consecutiveFailures int
 	stateMutatingEdits  int
+	stepsSinceEdit      int
 }
 
 func isGenericCommandStem(cmd string) bool {
@@ -445,6 +468,7 @@ func buildLoopProgressLedger(history []FSMStep) loopProgressLedger {
 		}
 		sinceEdit = append(sinceEdit, step)
 	}
+	ledger.stepsSinceEdit = len(sinceEdit)
 	recent := sinceEdit
 	if len(recent) > systemOneLoopGuardHistoryWindow {
 		recent = recent[len(recent)-systemOneLoopGuardHistoryWindow:]
@@ -502,8 +526,83 @@ func loopGuardProbeTrigger(run *FSMRun, history []FSMStep, candidates []openai.T
 	return ""
 }
 
+func allCandidatesStateMutating(candidates []openai.ToolCall) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, call := range candidates {
+		if !isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
+			return false
+		}
+	}
+	return true
+}
+
+func inSemanticStallCooldown(run *FSMRun, history []FSMStep) bool {
+	if run == nil {
+		return false
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		step := history[i]
+		if isStateMutatingStep(step) {
+			return false
+		}
+		if isSemanticBlockedLoopStep(step) {
+			return run.Iteration-step.Iteration <= loopGuardSemanticCooldownIters
+		}
+	}
+	return false
+}
+
+func semanticLoopGuardProbeTrigger(run *FSMRun, history []FSMStep, candidates []openai.ToolCall, heuristic LoopVerdict, evidence loopHistoryEvidence, cfg SystemOneControlConfig) string {
+	if heuristic.Action != LoopActionNone || len(evidence.notices) > 0 {
+		return "executed_stall"
+	}
+	if cfg.LoopGuardProbeAlways {
+		return "forced"
+	}
+	if cfg.LoopGuardStallThreshold < 0 || allCandidatesStateMutating(candidates) || inSemanticStallCooldown(run, history) {
+		return ""
+	}
+	ledger := buildLoopProgressLedger(history)
+	if ledger.stepsSinceEdit < loopGuardSemanticMinStepsSinceEdit {
+		return ""
+	}
+	for _, call := range candidates {
+		for _, key := range loopTargetKeys(call.Function.Name, call.Function.Arguments) {
+			if ledger.targets[key] {
+				return "target_revisit"
+			}
+		}
+	}
+	if ledger.repeatedObservation {
+		return "repeated_observation"
+	}
+	if ledger.consecutiveFailures >= 2 {
+		return "recent_failure"
+	}
+	return ""
+}
+
+func resolveEffectiveLoopStallThreshold(entry *llm.DecisionResultEntry, configuredThreshold float64) (float64, bool) {
+	if math.IsNaN(configuredThreshold) || math.IsInf(configuredThreshold, 0) || configuredThreshold < 0 || configuredThreshold > 1.0 {
+		return 0, false
+	}
+	if configuredThreshold > 0 {
+		return configuredThreshold, true
+	}
+	if entry == nil || !entry.Calibration.Applied || entry.Calibration.RiskThreshold5Pct == nil {
+		return 0, false
+	}
+	thr := *entry.Calibration.RiskThreshold5Pct
+	if math.IsNaN(thr) || math.IsInf(thr, 0) || thr <= 0 || thr > 1.0 {
+		return 0, false
+	}
+	return thr, true
+}
+
 // EvaluateLoopGuard runs deterministic and optional System-1 semantic loop detection
-// according to off/shadow/hybrid policies.
+// according to off/shadow/warn/hybrid/enforce policies.
 func EvaluateLoopGuard(
 	ctx context.Context,
 	run *FSMRun,
@@ -524,11 +623,21 @@ func EvaluateLoopGuard(
 	if s1Client == nil || mode == "" || mode == "off" {
 		return heuristicVerdict, nil, nil
 	}
+	isSemanticMode := mode == "warn" || mode == "enforce"
 	// Hybrid probes can affect execution only with actionable evidence before the deterministic stop.
 	if mode == "hybrid" && !s1Cfg.LoopGuardProbeAlways && (len(evidence.notices) == 0 || heuristicVerdict.Action == LoopActionForceSynthesis) {
 		return heuristicVerdict, nil, nil
 	}
-	trigger := loopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
+	if isSemanticMode && heuristicVerdict.Action == LoopActionForceSynthesis {
+		return heuristicVerdict, nil, nil
+	}
+
+	var trigger string
+	if isSemanticMode {
+		trigger = semanticLoopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
+	} else {
+		trigger = loopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
+	}
 	if trigger == "" {
 		return heuristicVerdict, nil, nil
 	}
@@ -564,7 +673,7 @@ func EvaluateLoopGuard(
 			LatencyMs:       latencyMs,
 			AppliedAction:   string(heuristicVerdict.Action),
 			HeuristicAction: string(heuristicVerdict.Action),
-			FallbackUsed:    mode == "hybrid" && s1Cfg.FallbackOnError,
+			FallbackUsed:    mode != "shadow" && s1Cfg.FallbackOnError,
 			ShadowMode:      mode == "shadow",
 			Error:           s1Err.Error(),
 		}
@@ -608,7 +717,7 @@ func EvaluateLoopGuard(
 		return heuristicVerdict, telemetry, nil
 	}
 
-	if mode != "hybrid" {
+	if mode != "hybrid" && !isSemanticMode {
 		err := fmt.Errorf("unsupported system1 loop_guard_mode %q", s1Cfg.LoopGuardMode)
 		telemetry.Error = err.Error()
 		if !s1Cfg.FallbackOnError {
@@ -618,6 +727,45 @@ func EvaluateLoopGuard(
 		telemetry.AppliedAction = string(heuristicVerdict.Action)
 		telemetry.FallbackUsed = true
 		return heuristicVerdict, telemetry, nil
+	}
+
+	if isSemanticMode && len(evidence.notices) == 0 {
+		threshold, enabled := resolveEffectiveLoopStallThreshold(entry, s1Cfg.LoopGuardStallThreshold)
+		pStall, hasProb := entry.StallProbability()
+		if !enabled || !hasProb || pStall < threshold {
+			telemetry.AppliedAction = string(LoopActionNone)
+			return LoopVerdict{Action: LoopActionNone}, telemetry, nil
+		}
+		telemetry.DeferReason = fmt.Sprintf("p_stall=%.4f >= threshold=%.4f", pStall, threshold)
+		if mode == "warn" {
+			telemetry.AppliedAction = string(LoopActionWarn)
+			return LoopVerdict{
+				Action:         LoopActionWarn,
+				Reason:         fmt.Sprintf("bob-s1 semantic stall advisory (p_stall=%.4f >= %.4f)", pStall, threshold),
+				AdvisoryNotice: FormatSemanticStallAdvisory(pStall, threshold),
+			}, telemetry, nil
+		}
+		notices := make(map[int]string)
+		for index, call := range candidateCalls {
+			if isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
+				continue
+			}
+			notices[index] = FormatSemanticStallNotice(call.Function.Name, pStall, threshold)
+		}
+		if len(notices) == 0 {
+			telemetry.AppliedAction = string(LoopActionWarn)
+			return LoopVerdict{
+				Action:         LoopActionWarn,
+				Reason:         fmt.Sprintf("bob-s1 semantic stall downgraded to advisory for state-mutating batch (p_stall=%.4f >= %.4f)", pStall, threshold),
+				AdvisoryNotice: FormatSemanticStallAdvisory(pStall, threshold),
+			}, telemetry, nil
+		}
+		telemetry.AppliedAction = string(LoopActionIntercept)
+		return LoopVerdict{
+			Action:       LoopActionIntercept,
+			Reason:       fmt.Sprintf("bob-s1 semantic stall intercepted (p_stall=%.4f >= %.4f)", pStall, threshold),
+			NoticeByCall: notices,
+		}, telemetry, nil
 	}
 
 	choice := ""

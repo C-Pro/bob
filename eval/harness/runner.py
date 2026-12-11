@@ -944,6 +944,7 @@ def resolve_system1_config(
     system1_url: str = None,
     system1_model: str = None,
     system1_loop_guard_mode: str = None,
+    system1_loop_guard_stall_threshold=None,
     system1_fallback_on_error=None,
     system1_timeout: str = None,
 ) -> dict:
@@ -962,8 +963,8 @@ def resolve_system1_config(
     loop_guard_mode = (
         system1_loop_guard_mode
         if system1_loop_guard_mode is not None
-        else (os.environ.get("BOB_EVAL_SYSTEM1_LOOP_GUARD_MODE") or os.environ.get("SYSTEM1_LOOP_GUARD_MODE") or "hybrid")
-    ).strip().lower() or "hybrid"
+        else (os.environ.get("BOB_EVAL_SYSTEM1_LOOP_GUARD_MODE") or os.environ.get("SYSTEM1_LOOP_GUARD_MODE") or "enforce")
+    ).strip().lower() or "enforce"
     if loop_guard_mode not in VALID_LOOP_GUARD_MODES:
         raise ValueError(
             f"Invalid --system1-loop-guard-mode {loop_guard_mode!r}; expected one of {', '.join(VALID_LOOP_GUARD_MODES)}"
@@ -984,11 +985,26 @@ def resolve_system1_config(
         else (os.environ.get("BOB_EVAL_SYSTEM1_TIMEOUT") or os.environ.get("SYSTEM1_TIMEOUT") or "60s")
     ).strip() or "60s"
 
+    raw_stall_thr = (
+        system1_loop_guard_stall_threshold
+        if system1_loop_guard_stall_threshold is not None
+        else (os.environ.get("BOB_EVAL_SYSTEM1_LOOP_GUARD_STALL_THRESHOLD") or os.environ.get("SYSTEM1_LOOP_GUARD_STALL_THRESHOLD"))
+    )
+    loop_guard_stall_threshold = 0.0
+    if raw_stall_thr is not None and str(raw_stall_thr).strip() != "":
+        try:
+            loop_guard_stall_threshold = float(raw_stall_thr)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --system1-loop-guard-stall-threshold {raw_stall_thr!r}: must be a number") from exc
+        if loop_guard_stall_threshold != loop_guard_stall_threshold or loop_guard_stall_threshold > 1.0:
+            raise ValueError(f"Invalid --system1-loop-guard-stall-threshold {raw_stall_thr!r}: must be finite and <= 1.0")
+
     return {
         "enabled": bool(url),
         "url": url,
         "model": model,
         "loop_guard_mode": loop_guard_mode,
+        "loop_guard_stall_threshold": loop_guard_stall_threshold,
         "fallback_on_error": fallback_on_error,
         "timeout": timeout,
     }
@@ -1092,7 +1108,8 @@ system1:
   base_url: {_yaml_quote(system1_cfg["url"])}
   model: {_yaml_quote(system1_cfg.get("model", "bob-s1-0.8b"))}
   timeout: {_yaml_quote(timeout_val)}
-  loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "hybrid"))}
+  loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "enforce"))}
+  loop_guard_stall_threshold: {system1_cfg.get("loop_guard_stall_threshold", 0.0)}
   fallback_on_error: {fallback_literal}
 """
     return cfg
@@ -1148,7 +1165,7 @@ def extract_task_system1_metrics(traj: dict) -> dict:
                     metrics["compaction_deferred_to_system2"] += 1
             elif task_name == "loop_guard":
                 metrics["loop_guard_calls"] += 1
-                if action in ("warn", "block", "intervene"):
+                if action in ("warn", "block", "intervene", "intercept", "force_synthesis"):
                     metrics["loop_guard_interventions"] += 1
 
         elif ev_type == "compaction":
@@ -1671,12 +1688,14 @@ def main():
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
     system1_loop_guard_mode = _extract_cli_value(sys.argv, "--system1-loop-guard-mode")
+    system1_loop_guard_stall_threshold = _extract_cli_value(sys.argv, "--system1-loop-guard-stall-threshold")
     system1_fallback_on_error = _extract_cli_bool(sys.argv, "--system1-fallback-on-error")
     system1_timeout = _extract_cli_value(sys.argv, "--system1-timeout")
     system1_cfg = resolve_system1_config(
         system1_url=system1_url,
         system1_model=system1_model,
         system1_loop_guard_mode=system1_loop_guard_mode,
+        system1_loop_guard_stall_threshold=system1_loop_guard_stall_threshold,
         system1_fallback_on_error=system1_fallback_on_error,
         system1_timeout=system1_timeout,
     )

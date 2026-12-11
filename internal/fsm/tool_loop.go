@@ -596,6 +596,17 @@ func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, st
 		run.ErrorText = fmt.Sprintf("stuck loop detected: %s", verdict.Reason)
 		return store.UpdateRun(ctx, run)
 	}
+	if verdict.Action == LoopActionWarn && strings.TrimSpace(verdict.AdvisoryNotice) != "" {
+		updatedMessages := append(append([]openai.ChatCompletionMessage(nil), messages...), openai.ChatCompletionMessage{
+			Role:    openai.ChatMessageRoleUser,
+			Content: verdict.AdvisoryNotice,
+		})
+		if encoded, encErr := EncodeMessages(updatedMessages); encErr != nil {
+			slog.Warn("failed to encode loop guard advisory message", "run_id", run.ID, "error", encErr)
+		} else if len(encoded) <= MaxContextJSONBytes {
+			run.ContextJSON = encoded
+		}
+	}
 
 	steps := make([]FSMStep, len(lastMsg.ToolCalls))
 	stepPtrs := make([]*FSMStep, len(lastMsg.ToolCalls))

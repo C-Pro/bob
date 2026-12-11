@@ -22,7 +22,7 @@ class RunnerSystemOneTest(unittest.TestCase):
             self.assertFalse(cfg["enabled"])
             self.assertEqual(cfg["url"], "")
             self.assertEqual(cfg["model"], "bob-s1-0.8b")
-            self.assertEqual(cfg["loop_guard_mode"], "hybrid")
+            self.assertEqual(cfg["loop_guard_mode"], "enforce")
             self.assertTrue(cfg["fallback_on_error"])
 
         with mock.patch.dict(
