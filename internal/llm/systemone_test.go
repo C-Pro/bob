@@ -520,6 +520,54 @@ func TestSystemOneClient_RetryAndNonRetryErrors(t *testing.T) {
 		assert.Equal(t, "none", entry.Choice)
 		assert.GreaterOrEqual(t, attempts.Load(), int32(4))
 	})
+
+	t.Run("DecideLoopGuard omits max_seq_len when client unset to preserve sub-4K sidecars", func(t *testing.T) {
+		var capturedReq DecisionRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var outer struct {
+				Messages []struct {
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&outer))
+			require.Len(t, outer.Messages, 1)
+			require.NoError(t, json.Unmarshal([]byte(outer.Messages[0].Content), &capturedReq))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"choices":[{"index":0,"message":{"role":"assistant","content":"{\"protocol\":\"bob-s1.decision.v1\",\"decisions\":[{\"id\":\"loop_guard\",\"task\":\"loop_guard\",\"scoring_mode\":\"joint\",\"choice\":\"intercept\",\"choice_basis\":\"calibrated_argmax\",\"scores\":[{\"id\":\"none\",\"logit\":-0.5,\"probability\":0.28},{\"id\":\"intercept\",\"logit\":0.4,\"probability\":0.58},{\"id\":\"force_synthesis\",\"logit\":-0.8,\"probability\":0.14}],\"probability_kind\":\"calibrated_temperature\",\"expected_score\":null,\"calibration\":{\"profile\":\"bob-s1-0.8b/loop_guard/cal_v3_jev114_4k\",\"applied\":true,\"mismatch_reason\":null,\"temperature\":1.0,\"bias\":0.0,\"balanced_threshold\":null,\"risk_threshold_5pct\":0.66},\"prefix_tokens\":42,\"suffix_tokens\":25,\"truncated\":false}],\"embedding\":null,\"preparation\":{\"prefix_mode\":\"per_question\",\"truncation_policy\":\"head_tail\",\"effective_max_seq_len\":4096,\"suffix_reserve\":25,\"prefix_tokens\":42,\"truncated\":false}}"}}]
+			}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewSystemOneClient(testSystemOneConfig(srv.URL), srv.Client())
+		require.NoError(t, err)
+
+		entry, _, err := client.DecideLoopGuard(context.Background(), "state", nil)
+		require.NoError(t, err)
+		assert.Nil(t, capturedReq.MaxSeqLen, "unset SystemOneMaxSeqLen must omit max_seq_len so sub-4K sidecars keep working")
+		require.Len(t, capturedReq.Decisions, 1)
+		require.NotNil(t, capturedReq.Decisions[0].ApplyCalibration)
+		assert.True(t, *capturedReq.Decisions[0].ApplyCalibration)
+		require.NotNil(t, capturedReq.Decisions[0].RequireCalibrated)
+		assert.False(t, *capturedReq.Decisions[0].RequireCalibrated)
+
+		assert.True(t, entry.Calibration.Applied)
+		require.NotNil(t, entry.Calibration.RiskThreshold5Pct)
+		assert.InDelta(t, 0.66, *entry.Calibration.RiskThreshold5Pct, 1e-9)
+		pStall, ok := entry.StallProbability()
+		require.True(t, ok)
+		assert.InDelta(t, 0.72, pStall, 1e-9)
+
+		// Configured max_seq_len (e.g. 2048 or 4096) is forwarded on DecideLoopGuard.
+		cfgSub4K := testSystemOneConfig(srv.URL)
+		cfgSub4K.SystemOneMaxSeqLen = 2048
+		sub4KClient, err := NewSystemOneClient(cfgSub4K, srv.Client())
+		require.NoError(t, err)
+		_, _, err = sub4KClient.DecideLoopGuard(context.Background(), "state", nil)
+		require.NoError(t, err)
+		require.NotNil(t, capturedReq.MaxSeqLen)
+		assert.Equal(t, 2048, *capturedReq.MaxSeqLen)
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

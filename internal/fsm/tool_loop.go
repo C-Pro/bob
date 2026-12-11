@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -581,7 +582,7 @@ func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, st
 		}
 	}
 
-	verdict, lgTelemetry, err := EvaluateLoopGuard(ctx, run, goal, historySteps, lastMsg.ToolCalls, lgCfg, s1Client, s1Cfg)
+	verdict, lgTelemetry, err := EvaluateLoopGuardWithBinding(ctx, run, goal, historySteps, lastMsg.ToolCalls, lgCfg, s1Client, s1Cfg, binding)
 	if lgTelemetry != nil {
 		if telErr := store.RecordSystemOneDecision(ctx, run.ID, run.Iteration, "loop", "", *lgTelemetry); telErr != nil {
 			slog.Warn("failed to record system1 loop_guard decision telemetry", "run_id", run.ID, "iteration", run.Iteration, "error", telErr)
@@ -595,6 +596,17 @@ func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, st
 		run.CurrentState = StateSynthesis
 		run.ErrorText = fmt.Sprintf("stuck loop detected: %s", verdict.Reason)
 		return store.UpdateRun(ctx, run)
+	}
+	if verdict.Action == LoopActionWarn && strings.TrimSpace(verdict.AdvisoryNotice) != "" {
+		updatedMessages := append(append([]openai.ChatCompletionMessage(nil), messages...), openai.ChatCompletionMessage{
+			Role:    openai.ChatMessageRoleUser,
+			Content: formatLoopGuardAdvisoryForIteration(run.Iteration, verdict.AdvisoryNotice),
+		})
+		if encoded, encErr := EncodeMessages(updatedMessages); encErr != nil {
+			slog.Warn("failed to encode loop guard advisory message", "run_id", run.ID, "error", encErr)
+		} else if len(encoded) <= MaxContextJSONBytes {
+			run.ContextJSON = encoded
+		}
 	}
 
 	steps := make([]FSMStep, len(lastMsg.ToolCalls))
@@ -907,6 +919,42 @@ func formatPromotedSkillToolStub(payload loadedSkillPayload) string {
 	return string(stub)
 }
 
+func formatLoopGuardAdvisoryForIteration(iteration int, notice string) string {
+	trimmed := strings.TrimSpace(notice)
+	if iteration <= 0 || trimmed == "" || !strings.HasPrefix(trimmed, LoopGuardAdvisoryPrefix) {
+		return trimmed
+	}
+	if _, ok := parseLoopGuardAdvisoryIteration(trimmed); ok {
+		return trimmed
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, LoopGuardAdvisoryPrefix))
+	if rest == "" {
+		return fmt.Sprintf("%s [iter %d]", LoopGuardAdvisoryPrefix, iteration)
+	}
+	return fmt.Sprintf("%s [iter %d] %s", LoopGuardAdvisoryPrefix, iteration, rest)
+}
+
+func parseLoopGuardAdvisoryIteration(content string) (int, bool) {
+	trimmed := strings.TrimSpace(content)
+	if !strings.HasPrefix(trimmed, LoopGuardAdvisoryPrefix) {
+		return 0, false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, LoopGuardAdvisoryPrefix))
+	if !strings.HasPrefix(rest, "[iter ") {
+		return 0, false
+	}
+	afterPrefix := rest[len("[iter "):]
+	endIdx := strings.IndexByte(afterPrefix, ']')
+	if endIdx <= 0 {
+		return 0, false
+	}
+	iter, err := strconv.Atoi(strings.TrimSpace(afterPrefix[:endIdx]))
+	if err != nil || iter <= 0 {
+		return 0, false
+	}
+	return iter, true
+}
+
 func reconstructChatMessagesWithPromoted(
 	messages []openai.ChatCompletionMessage,
 	steps []FSMStep,
@@ -949,6 +997,7 @@ func reconstructChatMessagesWithPromoted(
 	reconstructed := make([]openai.ChatCompletionMessage, 0, len(messages)+len(steps)+2)
 	compactedInserted := false
 	promotedInserted := len(promoted) == 0
+	prevGroupCompacted := false
 
 	for idx, m := range messages {
 		if !promotedInserted && idx == leadingSystemCount {
@@ -960,7 +1009,21 @@ func reconstructChatMessagesWithPromoted(
 		if m.Role == openai.ChatMessageRoleTool {
 			continue
 		}
+		if m.Role == openai.ChatMessageRoleUser && strings.HasPrefix(strings.TrimSpace(m.Content), LoopGuardAdvisoryPrefix) {
+			if compactedUpTo > 0 {
+				if iter, ok := parseLoopGuardAdvisoryIteration(m.Content); ok {
+					if iter <= compactedUpTo {
+						continue
+					}
+				} else if prevGroupCompacted {
+					continue
+				}
+			}
+			reconstructed = append(reconstructed, m)
+			continue
+		}
 		if m.Role != openai.ChatMessageRoleAssistant || len(m.ToolCalls) == 0 {
+			prevGroupCompacted = false
 			reconstructed = append(reconstructed, m)
 			continue
 		}
@@ -984,6 +1047,7 @@ func reconstructChatMessagesWithPromoted(
 			reconstructed = append(reconstructed, RenderCompactedStateMessage(latestCompaction))
 			compactedInserted = true
 		}
+		prevGroupCompacted = allCompacted
 		if allCompacted {
 			continue
 		}

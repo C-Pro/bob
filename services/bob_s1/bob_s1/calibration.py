@@ -56,7 +56,9 @@ class CalibrationError(ValueError):
 class CalibrationProfile:
     task: str
     profile_id: str
-    positive_option_id: str
+    method: str
+    positive_option_id: str | None
+    positive_option_ids: tuple[str, ...]
     negative_option_id: str
     question: str
     options: tuple[tuple[str, str], ...]
@@ -88,16 +90,42 @@ class CalibrationRegistry:
                 raise ValueError(f"Calibration registry references unknown built-in task {task_name!r}")
             if entry["question"] != canonical[0] or opts != canonical[1]:
                 raise ValueError(f"Calibration profile {task_name!r} diverges from canonical BUILTIN_QUESTIONS")
+            method = str(entry.get("method") or "binary_affine_sigmoid")
+            temperature = float(entry["temperature"])
+            if not math.isfinite(temperature) or temperature <= 0:
+                raise ValueError(f"Calibration profile {task_name!r} requires finite positive temperature")
+            bias = float(entry.get("bias", 0.0))
+            if not math.isfinite(bias):
+                raise ValueError(f"Calibration profile {task_name!r} requires finite bias")
+            neg_id = str(entry["negative_option_id"])
+            opt_ids = [o[0] for o in opts]
+            if method == "binary_affine_sigmoid":
+                pos_id: str | None = str(entry["positive_option_id"])
+                pos_ids: tuple[str, ...] = (pos_id,)
+                if len(opts) != 2 or opt_ids != [neg_id, pos_id]:
+                    raise ValueError(f"Binary calibration profile {task_name!r} option layout mismatch")
+            elif method == "multiclass_temperature_stall_threshold":
+                raw_pos_ids = entry.get("positive_option_ids")
+                if not isinstance(raw_pos_ids, list) or not raw_pos_ids:
+                    raise ValueError(f"Multiclass calibration profile {task_name!r} requires positive_option_ids")
+                pos_id = None
+                pos_ids = tuple(str(pid) for pid in raw_pos_ids)
+                if len(opts) < 3 or opt_ids[0] != neg_id or set(pos_ids) != set(opt_ids[1:]):
+                    raise ValueError(f"Multiclass calibration profile {task_name!r} option layout mismatch")
+            else:
+                raise ValueError(f"Unsupported calibration method {method!r} for task {task_name!r}")
             risk = entry.get("risk_policy") or {}
             profiles[task_name] = CalibrationProfile(
                 task=task_name,
                 profile_id=entry["profile_id"],
-                positive_option_id=entry["positive_option_id"],
-                negative_option_id=entry["negative_option_id"],
+                method=method,
+                positive_option_id=pos_id,
+                positive_option_ids=pos_ids,
+                negative_option_id=neg_id,
                 question=entry["question"],
                 options=opts,
-                temperature=float(entry["temperature"]),
-                bias=float(entry["bias"]),
+                temperature=temperature,
+                bias=bias,
                 balanced_threshold=float(entry["balanced_threshold"]) if entry.get("balanced_threshold") is not None else None,
                 risk_threshold_5pct=float(risk["threshold"]) if risk.get("threshold") is not None else None,
                 selective_policy=bool(entry.get("selective_policy", False)),
@@ -185,8 +213,8 @@ def score_decision(
         mismatch_reason = "checkpoint_digest_mismatch"
     else:
         candidate = registry.profiles[task]
-        expected_ids = [candidate.negative_option_id, candidate.positive_option_id]
-        if len(option_ids) != 2 or option_ids != expected_ids:
+        expected_ids = [opt_id for opt_id, _ in candidate.options]
+        if option_ids != expected_ids:
             mismatch_reason = "option_layout_mismatch"
         else:
             profile = candidate
@@ -210,12 +238,26 @@ def score_decision(
             "balanced_threshold": None,
             "risk_threshold_5pct": None,
         }
-    else:
+    elif profile.method == "binary_affine_sigmoid":
         margin = (logits[1] - logits[0] + profile.bias) / profile.temperature
         p1 = _stable_sigmoid(margin)
         p0 = 1.0 - p1
         probs = [p0, p1]
         probability_kind = "calibrated_affine"
+        choice_basis = "calibrated_argmax"
+        calibration_meta = {
+            "profile": profile.profile_id,
+            "applied": True,
+            "mismatch_reason": None,
+            "temperature": profile.temperature,
+            "bias": profile.bias,
+            "balanced_threshold": profile.balanced_threshold,
+            "risk_threshold_5pct": profile.risk_threshold_5pct,
+            "selective_policy": profile.selective_policy,
+        }
+    else:
+        probs = _stable_softmax([z / profile.temperature for z in logits])
+        probability_kind = "calibrated_temperature"
         choice_basis = "calibrated_argmax"
         calibration_meta = {
             "profile": profile.profile_id,

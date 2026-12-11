@@ -148,6 +148,7 @@ type fileConfig struct {
 		CompactionEnabled        *bool          `yaml:"compaction_enabled"`
 		CompactionDeferThreshold *float64       `yaml:"compaction_defer_threshold"`
 		LoopGuardMode            *string        `yaml:"loop_guard_mode"`
+		LoopGuardStallThreshold  *float64       `yaml:"loop_guard_stall_threshold"`
 		EpisodesEnabled          *bool          `yaml:"episodes_enabled"`
 		FallbackOnError          *bool          `yaml:"fallback_on_error"`
 	} `yaml:"system1"`
@@ -494,6 +495,9 @@ func LoadFromFile(path string) (*Config, error) {
 			cfg.systemOneLoopGuardExplicitInvalid = true
 		}
 	}
+	if fc.SystemOne.LoopGuardStallThreshold != nil {
+		cfg.SystemOneLoopGuardStallThreshold = *fc.SystemOne.LoopGuardStallThreshold
+	}
 	if fc.SystemOne.EpisodesEnabled != nil {
 		cfg.SystemOneEpisodesEnabled = *fc.SystemOne.EpisodesEnabled
 	}
@@ -686,8 +690,9 @@ llm:
 #   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384
 #   embeddings_enabled: true
 #   compaction_enabled: true
-#   compaction_defer_threshold: 0 # 0 uses server risk_threshold_5pct (~0.8394); <0 disables deferral
-#   loop_guard_mode: "hybrid" # "off", "shadow", or "hybrid"
+#   compaction_defer_threshold: 0 # 0 uses server risk_threshold_5pct (~0.6750); <0 disables deferral
+#   loop_guard_mode: "hybrid" # "off", "shadow", "warn", "hybrid", or "enforce"
+#   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct; <0 disables semantic-stall gating
 #   episodes_enabled: true
 #   fallback_on_error: true
 

@@ -233,6 +233,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 					CompactionEnabled:        cfg.SystemOneCompactionEnabled,
 					CompactionDeferThreshold: cfg.SystemOneCompactionDeferThreshold,
 					LoopGuardMode:            cfg.SystemOneLoopGuardMode,
+					LoopGuardStallThreshold:  cfg.SystemOneLoopGuardStallThreshold,
 					FallbackOnError:          cfg.SystemOneFallbackOnError,
 				}),
 			)

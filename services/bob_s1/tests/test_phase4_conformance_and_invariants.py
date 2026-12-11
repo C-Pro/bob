@@ -357,6 +357,34 @@ def test_calibration_math_winner_flip_mismatch_disclosures_and_tie_breaking():
     assert flipped["scores"][1]["probability"] == pytest.approx(expected_p1, abs=1e-9)
     assert flipped["expected_score"] == pytest.approx(expected_p1, abs=1e-9)
 
+    # 2b. 3-class loop_guard calibrated temperature profile exposes risk_threshold_5pct
+    lg_prof = reg.profiles["loop_guard"]
+    assert lg_prof.method == "multiclass_temperature_stall_threshold"
+    assert lg_prof.risk_threshold_5pct is not None and 0.0 < lg_prof.risk_threshold_5pct < 1.0
+    lg_scored = score_decision(
+        logits=[-0.4, 0.5, -0.7],
+        option_ids=["none", "intercept", "force_synthesis"],
+        option_values=None,
+        task="loop_guard",
+        scoring_mode="joint",
+        prefix_mode="per_question",
+        effective_max_seq_len=4096,
+        checkpoint_id=reg.checkpoint_id,
+        checkpoint_sha256=reg.checkpoint_sha256,
+        apply_calibration=True,
+        require_calibrated=True,
+        registry=reg,
+    )
+    assert lg_scored["choice"] == "intercept"
+    assert lg_scored["choice_basis"] == "calibrated_argmax"
+    assert lg_scored["probability_kind"] == "calibrated_temperature"
+    assert lg_scored["calibration"]["applied"] is True
+    assert lg_scored["calibration"]["risk_threshold_5pct"] == pytest.approx(lg_prof.risk_threshold_5pct, abs=1e-12)
+    exps = [math.exp(z / lg_prof.temperature) for z in (-0.4, 0.5, -0.7)]
+    denom = sum(exps)
+    for idx, exp_val in enumerate(exps):
+        assert lg_scored["scores"][idx]["probability"] == pytest.approx(exp_val / denom, abs=1e-9)
+
     with TestClient(create_app(cfg, bundle=bundle, registry=reg)) as client:
         # 3. Live endpoint calibrated compaction matches affine formula
         r_cal = client.post(

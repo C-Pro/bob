@@ -838,3 +838,416 @@ func TestStore_RecordSystemOneDecision_ConcurrentContention(t *testing.T) {
 		assert.Equal(t, i+1, ev.Attempt)
 	}
 }
+
+func TestEvaluateLoopGuard_SemanticStallGating(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultLoopGuardConfig()
+	run := &FSMRun{ID: "run_semantic_lg", Iteration: 6}
+
+	// Non-exact-repeat history (3 distinct failing commands -> recent_failure trigger, no deterministic notice).
+	semanticHistory := []FSMStep{
+		{ID: "s1", RunID: run.ID, Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep foo a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nno match 1"},
+		{ID: "s2", RunID: run.ID, Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar b.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nno match 2"},
+		{ID: "s3", RunID: run.ID, Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"grep baz c.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nno match 3"},
+	}
+	candidateRead := openai.ToolCall{
+		ID:       "tc_read",
+		Type:     openai.ToolTypeFunction,
+		Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux d.py"}`},
+	}
+	candidateEdit := openai.ToolCall{
+		ID:       "tc_edit",
+		Type:     openai.ToolTypeFunction,
+		Function: openai.FunctionCall{Name: "write_file", Arguments: `{"path":"fix.py","content":"x=1"}`},
+	}
+
+	makeCalibratedEntry := func(pNone, riskThr float64, applied bool) *llm.DecisionResultEntry {
+		pIntercept := (1.0 - pNone) * 0.8
+		pForce := (1.0 - pNone) * 0.2
+		choice := "none"
+		if pIntercept > pNone {
+			choice = "intercept"
+		}
+		profile := "bob-s1-0.8b/loop_guard/cal_v3_jev114_4k"
+		var riskPtr *float64
+		if applied && riskThr > 0 {
+			r := riskThr
+			riskPtr = &r
+		}
+		return &llm.DecisionResultEntry{
+			ID:              "loop_guard",
+			Choice:          choice,
+			ChoiceBasis:     "calibrated_argmax",
+			ProbabilityKind: "calibrated_temperature",
+			Scores: []llm.DecisionScoreEntry{
+				{ID: "none", Logit: 0, Probability: pNone},
+				{ID: "intercept", Logit: 0.4, Probability: pIntercept},
+				{ID: "force_synthesis", Logit: -0.5, Probability: pForce},
+			},
+			Calibration: llm.DecisionCalibrationMeta{
+				Profile:           &profile,
+				Applied:           applied,
+				RiskThreshold5Pct: riskPtr,
+			},
+		}
+	}
+
+	t.Run("raw argmax intercept below calibrated threshold does not trigger", func(t *testing.T) {
+		// p_stall = 0.62 (< 0.66) even though choice == "intercept"
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_below_thr",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.38, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, v.Action)
+		require.NotNil(t, tel)
+		assert.Equal(t, "intercept", tel.Choice)
+		assert.Equal(t, "none", tel.AppliedAction)
+		assert.Equal(t, "recent_failure", tel.ProbeTrigger)
+	})
+
+	t.Run("warn mode emits non-blocking advisory at or above calibrated threshold", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_warn_hit",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.28, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "warn",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, v.Action)
+		assert.True(t, strings.HasPrefix(v.AdvisoryNotice, LoopGuardAdvisoryPrefix))
+		assert.Empty(t, v.NoticeByCall)
+		require.NotNil(t, tel)
+		assert.Equal(t, "warn", tel.AppliedAction)
+		assert.Contains(t, tel.DeferReason, "p_stall=0.7200 >= threshold=0.6600")
+	})
+
+	t.Run("enforce mode blocks non-mutating call but leaves state-mutating call unblocked", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_enforce_mixed",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.25, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead, candidateEdit}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, v.Action)
+		require.Contains(t, v.NoticeByCall, 0)
+		assert.Contains(t, v.NoticeByCall[0], "Semantic stall detected")
+		assert.NotContains(t, v.NoticeByCall[0], "identical arguments")
+		assert.NotContains(t, v.NoticeByCall, 1, "state-mutating tool call must not be blocked")
+		require.NotNil(t, tel)
+		assert.Equal(t, "intercept", tel.AppliedAction)
+	})
+
+	t.Run("all-mutating candidate batch skips semantic probing", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_mutating_skip",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				t.Fatal("mutating candidate batch must not be probed")
+				return nil, nil, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateEdit}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, v.Action)
+		assert.Nil(t, tel)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+	})
+
+	t.Run("semantic stall cooldown prevents back-to-back blocking and resets after cooldown or edit", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_cooldown",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.20, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		blockedHist := append(append([]FSMStep(nil), semanticHistory...), FSMStep{
+			ID:         "s_blk",
+			RunID:      run.ID,
+			Iteration:  5,
+			ToolName:   "run_command",
+			ArgsJSON:   `{"command":"grep prev e.py"}`,
+			Status:     StepStatusSkipped,
+			ErrorText:  LoopGuardBlockedErrorText,
+			ResultJSON: `{"result":{"content":"` + FormatSemanticStallNotice("run_command", 0.75, 0.66) + `"},"loop_guard_blocked":true}`,
+		})
+		// Iteration 6 is within cooldown (6 - 5 <= 2) -> skips probe cleanly.
+		vCool, telCool, err := EvaluateLoopGuard(ctx, &FSMRun{ID: run.ID, Iteration: 6}, "fix bug", blockedHist, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vCool.Action)
+		assert.Nil(t, telCool)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Iteration 8 is past cooldown (8 - 5 > 2) -> probes and intercepts.
+		vAfter, telAfter, err := EvaluateLoopGuard(ctx, &FSMRun{ID: run.ID, Iteration: 8}, "fix bug", blockedHist, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vAfter.Action)
+		require.NotNil(t, telAfter)
+		assert.Equal(t, int32(1), s1.lgCalls.Load())
+	})
+
+	t.Run("uncalibrated response fails safe when configured threshold is 0, while explicit override applies", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_uncal",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.10, 0, false), &llm.DecisionResponse{}, nil
+			},
+		}
+		vSafe, telSafe, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode:           "enforce",
+			LoopGuardStallThreshold: 0,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vSafe.Action)
+		require.NotNil(t, telSafe)
+		assert.Equal(t, "none", telSafe.AppliedAction)
+
+		vOverride, telOverride, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode:           "enforce",
+			LoopGuardStallThreshold: 0.70,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vOverride.Action)
+		require.NotNil(t, telOverride)
+		assert.Equal(t, "intercept", telOverride.AppliedAction)
+	})
+
+	t.Run("negative threshold disables semantic probing", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_disabled",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				t.Fatal("negative threshold must disable semantic probes")
+				return nil, nil, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{candidateRead}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode:           "enforce",
+			LoopGuardStallThreshold: -1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, v.Action)
+		assert.Nil(t, tel)
+	})
+
+	t.Run("successful step after failures resets consecutive failure trigger", func(t *testing.T) {
+		recoveredHistory := append(append([]FSMStep(nil), semanticHistory...), FSMStep{
+			ID:         "s4_ok",
+			RunID:      run.ID,
+			Iteration:  4,
+			ToolName:   "run_command",
+			ArgsJSON:   `{"command":"git diff"}`,
+			Status:     StepStatusCompleted,
+			ResultJSON: "Exit Code: 0\ndiff --git a/fix.py b/fix.py",
+		})
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_recovered",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				t.Fatal("recovered history with latest step succeeding must not trigger recent_failure probe")
+				return nil, nil, nil
+			},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "fix bug", recoveredHistory, []openai.ToolCall{
+			{ID: "tc_status", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"git status"}`}},
+		}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, v.Action)
+		assert.Nil(t, tel)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+	})
+
+	t.Run("enforce exempts mutating shell commands like mv and non-ReadOnly bound tools", func(t *testing.T) {
+		s1 := &mockSystemOneDecisionClient{
+			model: "m_enforce_mutating_exempt",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return makeCalibratedEntry(0.15, 0.66, true), &llm.DecisionResponse{}, nil
+			},
+		}
+		binding, err := NewToolBinding(ctx, &mockCustomToolset{
+			defs: []agentapi.ToolDefinition{
+				{ReadOnly: false, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "sandbox_exec"}}},
+				{ReadOnly: false, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "custom_mutator"}}},
+				{ReadOnly: true, Schema: openai.Tool{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "web_search"}}},
+			},
+		})
+		require.NoError(t, err)
+
+		// Corrective rename (`mv old new`) and non-ReadOnly custom tool must skip probing and never block.
+		for _, tc := range []openai.ToolCall{
+			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
+			{ID: "tc_py", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"python3 fix.py"}`}},
+			{ID: "tc_redir", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"grep foo a.py > out.txt"}`}},
+			{ID: "tc_mut", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "custom_mutator", Arguments: `{}`}},
+		} {
+			v, tel, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{tc}, cfg, s1, SystemOneControlConfig{
+				LoopGuardMode: "enforce",
+			}, binding)
+			require.NoError(t, err)
+			assert.Equal(t, LoopActionNone, v.Action, "must not block %s %s", tc.Function.Name, tc.Function.Arguments)
+			assert.Nil(t, tel)
+		}
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Mixed batch [read-only search, corrective mv]: only the read-only call is blocked.
+		mixed := []openai.ToolCall{
+			{ID: "tc_ws", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"django bug"}`}},
+			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
+		}
+		vMix, telMix, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, mixed, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		}, binding)
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vMix.Action)
+		assert.Contains(t, vMix.NoticeByCall, 0)
+		assert.NotContains(t, vMix.NoticeByCall, 1)
+		require.NotNil(t, telMix)
+		assert.Equal(t, "intercept", telMix.AppliedAction)
+	})
+}
+
+func TestToolLoopRunner_SemanticLoopWarnAdvisoryPreservesObjective(t *testing.T) {
+	ctx := context.Background()
+	_, store, run := newCompactionTestStoreAndRun(t, "run_warn_e2e", 4, 0)
+
+	origGoal := "Investigate failing Django migration test"
+	msgs := []openai.ChatCompletionMessage{
+		{Role: openai.ChatMessageRoleUser, Content: origGoal},
+		{
+			Role: openai.ChatMessageRoleAssistant,
+			ToolCalls: []openai.ToolCall{{
+				ID:       "tc_warn_1",
+				Type:     openai.ToolTypeFunction,
+				Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep baz d.py"}`},
+			}},
+		},
+	}
+	ctxJSON, err := EncodeMessages(msgs)
+	require.NoError(t, err)
+
+	run.CurrentState = StatePrepareSteps
+	run.Iteration = 4
+	run.ContextJSON = ctxJSON
+	require.NoError(t, store.UpdateRun(ctx, run))
+	require.NoError(t, store.CreateSteps(ctx, []FSMStep{
+		{ID: "w1", RunID: run.ID, Iteration: 1, ToolCallID: "h1", ToolName: "run_command", ArgsJSON: `{"command":"grep a a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nmiss 1"},
+		{ID: "w2", RunID: run.ID, Iteration: 2, ToolCallID: "h2", ToolName: "run_command", ArgsJSON: `{"command":"grep b b.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nmiss 2"},
+		{ID: "w3", RunID: run.ID, Iteration: 3, ToolCallID: "h3", ToolName: "run_command", ArgsJSON: `{"command":"grep c c.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nmiss 3"},
+	}))
+
+	riskThr := 0.66
+	profile := "bob-s1-0.8b/loop_guard/cal_v3_jev114_4k"
+	s1 := &mockSystemOneDecisionClient{
+		model: "m_warn_e2e",
+		loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+			return &llm.DecisionResultEntry{
+				ID:              "loop_guard",
+				Choice:          "intercept",
+				ChoiceBasis:     "calibrated_argmax",
+				ProbabilityKind: "calibrated_temperature",
+				Scores: []llm.DecisionScoreEntry{
+					{ID: "none", Logit: -0.6, Probability: 0.25},
+					{ID: "intercept", Logit: 0.5, Probability: 0.60},
+					{ID: "force_synthesis", Logit: -0.7, Probability: 0.15},
+				},
+				Calibration: llm.DecisionCalibrationMeta{
+					Profile:           &profile,
+					Applied:           true,
+					RiskThreshold5Pct: &riskThr,
+				},
+			}, &llm.DecisionResponse{}, nil
+		},
+	}
+
+	toolset := &mockCustomToolset{
+		defs: []agentapi.ToolDefinition{{
+			Schema: openai.Tool{
+				Type:     openai.ToolTypeFunction,
+				Function: &openai.FunctionDefinition{Name: "run_command"},
+			},
+		}},
+	}
+
+	runner := NewToolLoopRunner(&stubFSMLLMClient{}, nil, "qwen3.6")
+	runner.SetSystemOneClient(s1)
+	runner.SetSystemOneConfig(SystemOneControlConfig{LoopGuardMode: "warn"})
+
+	require.NoError(t, runner.handlePrepareSteps(ctx, run, store, toolset))
+
+	// Step must remain pending (non-blocking) while advisory message is appended after tool output.
+	prepared, err := store.ListStepsByIteration(ctx, run.ID, 4)
+	require.NoError(t, err)
+	require.Len(t, prepared, 1)
+	assert.Equal(t, StepStatusPending, prepared[0].Status)
+
+	decodedMsgs, err := DecodeMessages(run.ContextJSON)
+	require.NoError(t, err)
+	assert.Equal(t, origGoal, extractOriginalObjective(decodedMsgs))
+
+	rebuilt, err := runner.buildChatMessages(ctx, run, store)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(rebuilt), 4)
+	assert.Equal(t, openai.ChatMessageRoleTool, rebuilt[len(rebuilt)-2].Role)
+	assert.Equal(t, openai.ChatMessageRoleUser, rebuilt[len(rebuilt)-1].Role)
+	assert.True(t, strings.HasPrefix(rebuilt[len(rebuilt)-1].Content, LoopGuardAdvisoryPrefix))
+	assert.Contains(t, rebuilt[len(rebuilt)-1].Content, "[iter 4]")
+
+	// Once iteration 4 is compacted, the iter-4 advisory must be retired while a newer iter-5 advisory remains.
+	ctxWithIter5 := append(decodedMsgs,
+		openai.ChatCompletionMessage{
+			Role: openai.ChatMessageRoleAssistant,
+			ToolCalls: []openai.ToolCall{{
+				ID:       "tc_warn_5",
+				Type:     openai.ToolTypeFunction,
+				Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"git status"}`},
+			}},
+		},
+		openai.ChatCompletionMessage{
+			Role:    openai.ChatMessageRoleUser,
+			Content: formatLoopGuardAdvisoryForIteration(5, FormatSemanticStallAdvisory(0.75, 0.66)),
+		},
+	)
+	stepsAll := append(append([]FSMStep(nil), prepared...), FSMStep{
+		ID:         "w5",
+		RunID:      run.ID,
+		Iteration:  5,
+		ToolCallID: "tc_warn_5",
+		ToolName:   "run_command",
+		ArgsJSON:   `{"command":"git status"}`,
+		Status:     StepStatusCompleted,
+		ResultJSON: "Exit Code: 0\nclean",
+	})
+	compacted := &CompactedTaskState{
+		Version:           1,
+		CompactedUpToIter: 4,
+		OriginalObjective: origGoal,
+	}
+	afterCompaction := reconstructChatMessages(ctxWithIter5, stepsAll, compacted)
+	var advisoryCount int
+	for _, m := range afterCompaction {
+		if m.Role == openai.ChatMessageRoleUser && strings.HasPrefix(m.Content, LoopGuardAdvisoryPrefix) {
+			advisoryCount++
+			assert.Contains(t, m.Content, "[iter 5]")
+			assert.NotContains(t, m.Content, "[iter 4]")
+		}
+	}
+	assert.Equal(t, 1, advisoryCount)
+	assert.Equal(t, origGoal, extractOriginalObjective(afterCompaction))
+}

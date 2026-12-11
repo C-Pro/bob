@@ -28,7 +28,7 @@
         ],
         "additionalProperties": false,
         "if": {
-          "properties": { "probability_kind": { "const": "calibrated_affine" } }
+          "properties": { "probability_kind": { "enum": ["calibrated_affine", "calibrated_temperature"] } }
         },
         "then": {
           "properties": {
@@ -87,7 +87,7 @@
               }
             }
           },
-          "probability_kind": { "type": "string", "enum": ["uncalibrated_softmax", "calibrated_affine"] },
+          "probability_kind": { "type": "string", "enum": ["uncalibrated_softmax", "calibrated_affine", "calibrated_temperature"] },
           "expected_score": { "type": ["number", "null"] },
           "calibration": {
             "type": "object",
