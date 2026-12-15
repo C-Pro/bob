@@ -731,6 +731,7 @@ system1:
 			"#   compaction_enabled:",
 			"#   compaction_defer_threshold:",
 			"#   loop_guard_mode:",
+			"#   loop_guard_stall_threshold:",
 			"#   episodes_enabled:",
 			"#   fallback_on_error:",
 		} {

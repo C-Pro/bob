@@ -32,7 +32,8 @@ var errMalformedCompactionJSON = errors.New("malformed compaction JSON")
 type SystemOneControlConfig struct {
 	CompactionEnabled        bool
 	CompactionDeferThreshold float64 // 0 = use sidecar risk_threshold_5pct; < 0 = disable uncertainty deferral
-	LoopGuardMode            string  // "off", "shadow", "hybrid"
+	LoopGuardMode            string  // "off", "shadow", "warn", "hybrid", "enforce"
+	LoopGuardStallThreshold  float64 // 0 = use sidecar risk_threshold_5pct; < 0 = disable semantic-stall intervention
 	LoopGuardProbeAlways     bool
 	LoopGuardAuditInterval   int // 0 = audit every four iterations
 	FallbackOnError          bool
@@ -306,9 +307,14 @@ func evaluateCompactionTrigger(
 
 func extractOriginalObjective(messages []openai.ChatCompletionMessage) string {
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == openai.ChatMessageRoleUser && strings.TrimSpace(messages[i].Content) != "" {
-			return messages[i].Content
+		if messages[i].Role != openai.ChatMessageRoleUser {
+			continue
 		}
+		trimmed := strings.TrimSpace(messages[i].Content)
+		if trimmed == "" || strings.HasPrefix(trimmed, LoopGuardAdvisoryPrefix) || trimmed == SynthesisPrompt {
+			continue
+		}
+		return messages[i].Content
 	}
 	return ""
 }

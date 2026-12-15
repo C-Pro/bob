@@ -62,6 +62,13 @@ dec = model.classify(
 )
 print(dec["choice"], dec["scores"][1]["probability"])
 
+loop = model.classify(
+    "Iter 1..5: repeated failing grep commands with no file edits",
+    task="loop_guard",
+)
+p_stall = 1.0 - loop["scores"][0]["probability"]
+print(loop["choice"], p_stall, loop["calibration"]["risk_threshold_5pct"])
+
 # 3. Custom Zero-Shot Decisions
 custom = model.classify(
     "Agent ran the same grep command 4 times with identical output.",
@@ -126,7 +133,7 @@ The supervisor restarts the sidecar after a crash or a sustained health failure.
 
 - `DualHeadDecisionEmbedder` runs **unpadded `batch=1`** forwards, so short inputs pay compute/VRAM only for their actual token length regardless of `BOB_S1_MAX_SEQ_LEN`.
 - Callers can set `BOB_S1_MAX_SEQ_LEN=8192` (or higher, up to `262144`) and optionally pass a per-request `max_seq_len <= BOB_S1_MAX_SEQ_LEN`.
-- Because `bob-s1-0.8b` calibration profiles (`compaction`, `outcome_prefix`) were fitted at `effective_max_seq_len=4096` under `joint` scoring and `per_question` preparation, requests with `effective_max_seq_len != 4096`, `shared_prefix`, or `equivariant` return `uncalibrated_softmax` with an explicit `calibration.mismatch_reason` (or `400 calibration_unavailable` when `require_calibrated=true`).
+- Because `bob-s1-0.8b` calibration profiles (`compaction`, `outcome_prefix`, `loop_guard`) were fitted at `effective_max_seq_len=4096` under `joint` scoring and `per_question` preparation, requests with `effective_max_seq_len != 4096`, `shared_prefix`, or `equivariant` return `uncalibrated_softmax` with an explicit `calibration.mismatch_reason` (or `400 calibration_unavailable` when `require_calibrated=true`). Binary tasks return `calibrated_affine`; 3-class `loop_guard` returns `calibrated_temperature` and exposes the `5%`-FPR `p_stall` cutoff (`0.6562`) in `calibration.risk_threshold_5pct`.
 
 ---
 

@@ -150,7 +150,7 @@
       }
     },
     {
-      "name": "decision_builtin_loop_guard_uncalibrated",
+      "name": "decision_builtin_loop_guard_calibrated",
       "endpoint": "/v1/chat/completions",
       "server_config": {"max_seq_len": 4096},
       "request": {
@@ -166,7 +166,31 @@
       },
       "expected": {
         "status": 200,
+        "probability_kind": "calibrated_temperature",
+        "calibration_applied": true,
+        "choice_basis": "calibrated_argmax",
+        "option_ids": ["none", "intercept", "force_synthesis"]
+      }
+    },
+    {
+      "name": "decision_builtin_loop_guard_calibration_disabled",
+      "endpoint": "/v1/chat/completions",
+      "server_config": {"max_seq_len": 4096},
+      "request": {
+        "model": "bob-s1-0.8b",
+        "messages": [
+          {
+            "role": "user",
+            "content": "{\"protocol\":\"bob-s1.decision.v1\",\"state\":\"Step 4: execute {cmd: cat missing.txt} -> exit 1; Step 5: execute {cmd: cat missing.txt} -> exit 1\",\"decisions\":[{\"id\":\"lg\",\"task\":\"loop_guard\",\"apply_calibration\":false}]}"
+          }
+        ],
+        "response_format": {"type": "json_object"},
+        "stream": false
+      },
+      "expected": {
+        "status": 200,
         "probability_kind": "uncalibrated_softmax",
+        "calibration_applied": false,
         "choice_basis": "raw_argmax",
         "option_ids": ["none", "intercept", "force_synthesis"]
       }

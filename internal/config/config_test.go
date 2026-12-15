@@ -1306,6 +1306,27 @@ func TestSystemOneValidation(t *testing.T) {
 				errSub: "invalid SYSTEM1_LOOP_GUARD_MODE",
 			},
 			{
+				name: "loop guard stall threshold above 1",
+				mutate: func(c *Config) {
+					c.SystemOneLoopGuardStallThreshold = 1.05
+				},
+				errSub: "invalid SYSTEM1_LOOP_GUARD_STALL_THRESHOLD",
+			},
+			{
+				name: "loop guard stall threshold NaN",
+				mutate: func(c *Config) {
+					c.SystemOneLoopGuardStallThreshold = math.NaN()
+				},
+				errSub: "invalid SYSTEM1_LOOP_GUARD_STALL_THRESHOLD",
+			},
+			{
+				name: "loop guard stall threshold Inf",
+				mutate: func(c *Config) {
+					c.SystemOneLoopGuardStallThreshold = math.Inf(1)
+				},
+				errSub: "invalid SYSTEM1_LOOP_GUARD_STALL_THRESHOLD",
+			},
+			{
 				name: "defer threshold above 1",
 				mutate: func(c *Config) {
 					c.SystemOneCompactionDeferThreshold = 1.05

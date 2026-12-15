@@ -40,6 +40,7 @@ def test_package_exports_and_calibration_fallback(tmp_path):
     reg = CalibrationRegistry.from_file()
     assert "compaction" in reg.profiles
     assert "outcome_prefix" in reg.profiles
+    assert "loop_guard" in reg.profiles
 
     # Verify fallback resolution helper when contracts/ is absent outside wheel
     data_copy = tmp_path / "calibration_profiles.json"
@@ -68,6 +69,12 @@ def test_bobs1_embed_and_classify_builtin_and_custom(tmp_path):
     assert dec["probability_kind"] == "calibrated_affine"
     assert dec["calibration"]["applied"] is True
     assert dec["prefix_tokens"] > 0
+
+    lg = client.classify("Iter 1..4: grep failed repeatedly", task="loop_guard")
+    assert lg["choice"] in ("none", "intercept", "force_synthesis")
+    assert lg["probability_kind"] == "calibrated_temperature"
+    assert lg["calibration"]["applied"] is True
+    assert 0.0 < lg["calibration"]["risk_threshold_5pct"] < 1.0
 
     custom = client.classify(
         "Repeated identical grep output 4 times.",

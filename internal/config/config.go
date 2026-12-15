@@ -160,6 +160,7 @@ type Config struct {
 	SystemOneCompactionEnabled        bool
 	SystemOneCompactionDeferThreshold float64
 	SystemOneLoopGuardMode            string
+	SystemOneLoopGuardStallThreshold  float64
 	SystemOneEpisodesEnabled          bool
 	SystemOneFallbackOnError          bool
 
@@ -363,6 +364,7 @@ func Defaults() *Config {
 		SystemOneCompactionEnabled:        true,
 		SystemOneCompactionDeferThreshold: 0,
 		SystemOneLoopGuardMode:            DefaultSystemOneLoopGuardMode,
+		SystemOneLoopGuardStallThreshold:  0,
 		SystemOneEpisodesEnabled:          true,
 		SystemOneFallbackOnError:          true,
 		SleepEnabled:                      false,
@@ -687,6 +689,12 @@ func LoadFromEnv() (*Config, error) {
 	cfg.SystemOneCompactionDeferThreshold = sys1DeferThreshold
 
 	cfg.SystemOneLoopGuardMode = strings.ToLower(getEnvOrDefault("SYSTEM1_LOOP_GUARD_MODE", cfg.SystemOneLoopGuardMode))
+
+	sys1LoopStallThreshold, err := getEnvFloatStrict("SYSTEM1_LOOP_GUARD_STALL_THRESHOLD", cfg.SystemOneLoopGuardStallThreshold)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SystemOneLoopGuardStallThreshold = sys1LoopStallThreshold
 
 	sys1EpisodesEnabled, err := getEnvBoolOrDefault("SYSTEM1_EPISODES_ENABLED", cfg.SystemOneEpisodesEnabled)
 	if err != nil {
@@ -1042,10 +1050,13 @@ func (c *Config) validateSystemOne() error {
 		return fmt.Errorf("invalid SYSTEM1_COMPACTION_DEFER_THRESHOLD (%v): must be finite and <= 1.0", c.SystemOneCompactionDeferThreshold)
 	}
 	mode := strings.ToLower(strings.TrimSpace(c.SystemOneLoopGuardMode))
-	if c.systemOneLoopGuardExplicitInvalid || (mode != "" && mode != "off" && mode != "shadow" && mode != "hybrid") {
-		return fmt.Errorf("invalid SYSTEM1_LOOP_GUARD_MODE %q: must be off, shadow, or hybrid", c.SystemOneLoopGuardMode)
+	if c.systemOneLoopGuardExplicitInvalid || (mode != "" && mode != "off" && mode != "shadow" && mode != "warn" && mode != "hybrid" && mode != "enforce") {
+		return fmt.Errorf("invalid SYSTEM1_LOOP_GUARD_MODE %q: must be off, shadow, warn, hybrid, or enforce", c.SystemOneLoopGuardMode)
 	}
 	c.SystemOneLoopGuardMode = mode
+	if math.IsNaN(c.SystemOneLoopGuardStallThreshold) || math.IsInf(c.SystemOneLoopGuardStallThreshold, 0) || c.SystemOneLoopGuardStallThreshold > 1.0 {
+		return fmt.Errorf("invalid SYSTEM1_LOOP_GUARD_STALL_THRESHOLD (%v): must be finite and <= 1.0", c.SystemOneLoopGuardStallThreshold)
+	}
 
 	if !c.SystemOneEnabled() {
 		return nil

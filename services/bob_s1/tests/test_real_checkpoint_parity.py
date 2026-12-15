@@ -149,7 +149,7 @@ def test_real_bob_s1_http_parity_against_frozen_reference():
         assert _cosine(vec_blue, parity["multimodal_blue_384"]) >= mm_tol, runtime_tag
         assert _cosine(vec_red, vec_blue) < 0.999
 
-        # 3. Built-in decision parity (calibrated compaction & outcome_prefix; uncalibrated loop_guard)
+        # 3. Built-in decision parity (calibrated compaction, outcome_prefix, and loop_guard)
         for task_name in ("compaction", "outcome_prefix", "loop_guard"):
             r_dec = client.post(
                 "/v1/chat/completions",
@@ -188,8 +188,9 @@ def test_real_bob_s1_http_parity_against_frozen_reference():
                 assert d0["probability_kind"] == "calibrated_affine"
                 assert d0["calibration"]["applied"] is True
             else:
-                assert d0["probability_kind"] == "uncalibrated_softmax"
-                assert d0["calibration"]["applied"] is False
+                assert d0["probability_kind"] == "calibrated_temperature"
+                assert d0["calibration"]["applied"] is True
+                assert d0["calibration"]["risk_threshold_5pct"] is not None
 
         # 4. Joint single-pass shared_prefix multimodal decision + 128d embedding parity
         r_joint = client.post(

@@ -77,6 +77,43 @@
         "target_error": 0.05,
         "guarantee": "empirical_calibration_only_not_a_population_risk_bound"
       }
+    },
+    "loop_guard": {
+      "profile_id": "bob-s1-0.8b/loop_guard/cal_v3_jev114_4k",
+      "method": "multiclass_temperature_stall_threshold",
+      "negative_option_id": "none",
+      "positive_option_ids": [
+        "intercept",
+        "force_synthesis"
+      ],
+      "question": "Is this proposed tool execution stuck in a repeating loop?",
+      "options": [
+        {
+          "id": "none",
+          "description": "Allow productive progress or a constructive error."
+        },
+        {
+          "id": "intercept",
+          "description": "Block repeated calls with unchanged observations."
+        },
+        {
+          "id": "force_synthesis",
+          "description": "A blocked call is repeated; stop the tool loop."
+        }
+      ],
+      "temperature": 1.0,
+      "bias": 0.0,
+      "balanced_threshold": null,
+      "risk_policy": {
+        "threshold": 0.6562000262685546,
+        "threshold_target": "stall_class_probability",
+        "cal_fpr": 0.04961240310077519,
+        "cal_recall": 0.24285714285714285,
+        "cal_precision": 0.7611940298507462,
+        "cal_coverage": 0.12582159624413145,
+        "target_fpr": 0.05,
+        "guarantee": "empirical_calibration_only_not_a_population_risk_bound"
+      }
     }
   }
 }
