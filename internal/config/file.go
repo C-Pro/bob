@@ -74,15 +74,16 @@ func ExpandPath(p string) (string, error) {
 
 type fileConfig struct {
 	LLM struct {
-		APIKey             string         `yaml:"api_key"`
-		BaseURL            *string        `yaml:"base_url"`
-		Model              *string        `yaml:"model"`
-		RequestTimeout     *time.Duration `yaml:"request_timeout"`
-		FirstByteTimeout   *time.Duration `yaml:"first_byte_timeout"`
-		RetryOnTimeout     *bool          `yaml:"retry_on_timeout"`
-		Timeout            *time.Duration `yaml:"timeout"`
-		EmbeddingModel     *string        `yaml:"embedding_model"`
-		EmbeddingPrecision *string        `yaml:"embedding_precision"`
+		APIKey                string         `yaml:"api_key"`
+		BaseURL               *string        `yaml:"base_url"`
+		Model                 *string        `yaml:"model"`
+		RequestTimeout        *time.Duration `yaml:"request_timeout"`
+		FirstByteTimeout      *time.Duration `yaml:"first_byte_timeout"`
+		RetryOnTimeout        *bool          `yaml:"retry_on_timeout"`
+		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
+		Timeout               *time.Duration `yaml:"timeout"`
+		EmbeddingModel        *string        `yaml:"embedding_model"`
+		EmbeddingPrecision    *string        `yaml:"embedding_precision"`
 
 		// Backwards-compatible aliases
 		OpenAIAPIKey  string  `yaml:"openai_api_key,omitempty"`
@@ -93,8 +94,12 @@ type fileConfig struct {
 		GeminiBaseURL *string `yaml:"gemini_base_url,omitempty"`
 	} `yaml:"llm"`
 	Web struct {
+		ExaAPIKey               *string        `yaml:"exa_api_key"`
+		ExaBaseURL              *string        `yaml:"exa_base_url"`
 		TavilyAPIKey            *string        `yaml:"tavily_api_key"`
 		TavilyBaseURL           *string        `yaml:"tavily_base_url"`
+		ParallelAPIKey          *string        `yaml:"parallel_api_key"`
+		ParallelBaseURL         *string        `yaml:"parallel_base_url"`
 		SearXNGURL              *string        `yaml:"searxng_url"`
 		WebSearchProviders      *[]string      `yaml:"web_search_providers"`
 		TavilyQuotaCooldown     *time.Duration `yaml:"tavily_quota_cooldown"`
@@ -288,6 +293,10 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.LLM.RetryOnTimeout != nil {
 		cfg.LLMRetryOnTimeout = *fc.LLM.RetryOnTimeout
 	}
+	if fc.LLM.ReasoningBudgetTokens != nil {
+		cfg.LLMReasoningBudgetTokens = *fc.LLM.ReasoningBudgetTokens
+		cfg.LLMReasoningBudgetExplicit = true
+	}
 
 	if fc.LLM.EmbeddingModel != nil {
 		cfg.EmbeddingModel = *fc.LLM.EmbeddingModel
@@ -297,11 +306,23 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 
 	// 2. Web Settings
+	if fc.Web.ExaAPIKey != nil {
+		cfg.ExaAPIKey = strings.TrimSpace(*fc.Web.ExaAPIKey)
+	}
+	if fc.Web.ExaBaseURL != nil {
+		cfg.ExaBaseURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.ExaBaseURL), "/")
+	}
 	if fc.Web.TavilyAPIKey != nil {
 		cfg.TavilyAPIKey = strings.TrimSpace(*fc.Web.TavilyAPIKey)
 	}
 	if fc.Web.TavilyBaseURL != nil {
 		cfg.TavilyBaseURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.TavilyBaseURL), "/")
+	}
+	if fc.Web.ParallelAPIKey != nil {
+		cfg.ParallelAPIKey = strings.TrimSpace(*fc.Web.ParallelAPIKey)
+	}
+	if fc.Web.ParallelBaseURL != nil {
+		cfg.ParallelBaseURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.ParallelBaseURL), "/")
 	}
 	if fc.Web.SearXNGURL != nil {
 		cfg.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(*fc.Web.SearXNGURL), "/")
@@ -605,6 +626,9 @@ func (c *Config) ValidateCLI() error {
 	if c.LLMFirstByteTimeout == 0 {
 		c.LLMFirstByteTimeout = 1 * time.Minute
 	}
+	if c.LLMReasoningBudgetTokens < 0 {
+		return fmt.Errorf("invalid llm.reasoning_budget_tokens: must be >= 0, got %d", c.LLMReasoningBudgetTokens)
+	}
 	if err := c.validateCompactionProbeTimeout(); err != nil {
 		return err
 	}
@@ -673,11 +697,13 @@ llm:
   # request_timeout: "10m" # LLM API end-to-end request timeout (default: 10m)
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
   # retry_on_timeout: true # Allow one retry after a response header timeout
+  # reasoning_budget_tokens: 0 # Optional per-call thinking token budget (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
   # embedding_model: "" # Local model by default; "none" to disable
   # embedding_precision: "bf16"
 
 # fsm:
 #   compaction_min_iterations: 10
+#   compaction_soft_threshold_bytes: 131072
 #   compaction_probe_timeout: "5m"
 #   compaction_pressure_only: true # Require the soft context threshold for rubric probes
 
@@ -689,7 +715,7 @@ llm:
 #   max_seq_len: 0 # 0 uses server default (4096; calibration applies at 4096)
 #   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384
 #   embeddings_enabled: true
-#   compaction_enabled: true
+#   compaction_enabled: false
 #   compaction_defer_threshold: 0 # 0 uses server risk_threshold_5pct (~0.6750); <0 disables deferral
 #   loop_guard_mode: "hybrid" # "off", "shadow", "warn", "hybrid", or "enforce"
 #   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct; <0 disables semantic-stall gating
@@ -697,10 +723,14 @@ llm:
 #   fallback_on_error: true
 
 web:
-  # tavily_api_key: "" # Optional primary web_search provider (also enables web_fetch extract mode)
+  # exa_api_key: "" # Optional Exa web_search provider
+  # exa_base_url: "https://api.exa.ai"
+  # tavily_api_key: "" # Optional Tavily web_search provider (also enables web_fetch extract mode)
   # tavily_base_url: "https://api.tavily.com"
+  # parallel_api_key: "" # Optional Parallel web_search provider
+  # parallel_base_url: "https://api.parallel.ai"
   # searxng_url: "" # Optional self-hosted SearXNG JSON instance (e.g. "http://127.0.0.1:8088")
-  # web_search_providers: ["tavily", "searxng", "wikipedia"]
+  # web_search_providers: ["exa", "tavily", "parallel", "searxng", "wikipedia"]
   # tavily_quota_cooldown: "30m"
   # tavily_rate_limit_cooldown: "60s"
 

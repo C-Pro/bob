@@ -105,8 +105,33 @@ class RunnerSystemOneTest(unittest.TestCase):
             yaml_no_s1 = runner.build_config_yaml(
                 "dummy", "http://127.0.0.1:15432/v1", "Qwen3.6", "", data_dir, 30,
                 system1_cfg=runner.resolve_system1_config(),
+                exa_key="exa-dummy",
+                parallel_key="parallel-dummy",
             )
             self.assertNotIn("system1:", yaml_no_s1)
+            self.assertIn('exa_api_key: "exa-dummy"', yaml_no_s1)
+            self.assertIn('parallel_api_key: "parallel-dummy"', yaml_no_s1)
+
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                'export EXA_API_KEY="exa-from-env"\nPARALLEL_API_KEY=\'par-from-env\'\n',
+                encoding="utf-8",
+            )
+            missing_cfg = Path(tmp) / "missing.yaml"
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "exa-from-env",
+                )
+                self.assertEqual(
+                    runner.resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "par-from-env",
+                )
+            with mock.patch.dict(os.environ, {"EXA_API_KEY": "exa-override"}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "exa-override",
+                )
 
             s1_cfg = runner.resolve_system1_config(
                 system1_url="http://127.0.0.1:8090/v1",
@@ -144,12 +169,22 @@ class RunnerSystemOneTest(unittest.TestCase):
 
         local_yaml = runner.build_config_yaml(
             *args, retry_on_timeout=False, compaction_probe_timeout="12m", compaction_pressure_only=False,
-            compaction_min_iterations=3,
+            compaction_min_iterations=3, reasoning_budget_tokens=1024,
         )
         self.assertIn("  retry_on_timeout: false\n", local_yaml)
+        self.assertIn("  reasoning_budget_tokens: 1024\n", local_yaml)
+        self.assertIn("  compaction_soft_threshold_bytes: 131072\n", local_yaml)
         self.assertIn('  compaction_probe_timeout: "12m"\n', local_yaml)
         self.assertIn("  compaction_pressure_only: false\n", local_yaml)
         self.assertIn("  compaction_min_iterations: 3\n", local_yaml)
+        self.assertNotIn("reasoning_budget_tokens:", default_yaml)
+
+        zero_yaml = runner.build_config_yaml(*args, reasoning_budget_tokens=0)
+        self.assertIn("  reasoning_budget_tokens: 0\n", zero_yaml)
+
+        self.assertEqual(runner.effective_reasoning_budget_tokens("qwen4-35B-A3B", None), 1024)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("qwen4-35B-A3B", 0), 0)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("Qwen3.6", None), 0)
 
     def test_swe_actor_image_config_is_opt_in_and_allowlisted(self):
         args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)

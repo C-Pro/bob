@@ -574,3 +574,113 @@ func TestServiceCallerCancellationStopsImmediately(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.False(t, secondCalled.Load())
 }
+
+func TestFullFallbackChainExaTavilyParallelWikipedia(t *testing.T) {
+	var exaFail, tavilyFail, parallelFail atomic.Bool
+	var exaCalls, tavilyCalls, parallelCalls, wikiCalls atomic.Int32
+
+	exaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		exaCalls.Add(1)
+		if exaFail.Load() {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":"no_more_credits"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "Exa Hit", "url": "https://exa.example/1", "highlights": []string{"from exa"}},
+			},
+		})
+	}))
+	defer exaSrv.Close()
+
+	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tavilyCalls.Add(1)
+		if tavilyFail.Load() {
+			w.WriteHeader(tavily.StatusPlanLimitExceeded)
+			_, _ = w.Write([]byte(`{"detail":"plan limit"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(tavily.SearchResponse{
+			Query:   "q",
+			Results: []tavily.SearchResult{{Title: "Tavily Hit", URL: "https://tavily.example/1", Content: "from tavily"}},
+		})
+	}))
+	defer tavilySrv.Close()
+
+	parallelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		parallelCalls.Add(1)
+		if parallelFail.Load() {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":"credits exhausted"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"search_id": "par_1",
+			"results": []map[string]any{
+				{"title": "Parallel Hit", "url": "https://parallel.example/1", "excerpts": []string{"from parallel"}},
+			},
+		})
+	}))
+	defer parallelSrv.Close()
+
+	wikiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		wikiCalls.Add(1)
+		_, _ = w.Write([]byte(`{"query":{"search":[{"pageid":77,"title":"Wiki Hit","snippet":"from wikipedia"}]}}`))
+	}))
+	defer wikiSrv.Close()
+
+	svc := NewService([]SearchProvider{
+		NewExaProvider(ExaConfig{APIKey: "exa-k", BaseURL: exaSrv.URL, HTTPClient: exaSrv.Client()}),
+		NewTavilyProvider(tavily.NewClient("tav-k", tavilySrv.URL, tavilySrv.Client()), TavilyProviderConfig{}),
+		NewParallelProvider(ParallelConfig{APIKey: "par-k", BaseURL: parallelSrv.URL, HTTPClient: parallelSrv.Client()}),
+		NewWikipediaProvider(WikipediaConfig{Endpoint: wikiSrv.URL, HTTPClient: wikiSrv.Client(), MinInterval: -1}),
+	}, ServiceConfig{})
+
+	// 1. Exa succeeds -> downstream providers are not called.
+	resp, err := svc.Search(context.Background(), SearchRequest{Query: "test query"})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderExa, resp.Provider)
+	assert.Equal(t, CoverageWeb, resp.Coverage)
+	assert.Empty(t, resp.FallbackReason)
+	assert.Equal(t, int32(1), exaCalls.Load())
+	assert.Equal(t, int32(0), tavilyCalls.Load())
+	assert.Equal(t, int32(0), parallelCalls.Load())
+	assert.Equal(t, int32(0), wikiCalls.Load())
+
+	// 2. Exa fails with 402 -> falls back to Tavily.
+	exaFail.Store(true)
+	resp, err = svc.Search(context.Background(), SearchRequest{Query: "test query"})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderTavily, resp.Provider)
+	assert.Equal(t, CoverageWeb, resp.Coverage)
+	assert.Equal(t, "exa:quota_exceeded", resp.FallbackReason)
+	assert.Equal(t, int32(2), exaCalls.Load())
+	assert.Equal(t, int32(1), tavilyCalls.Load())
+	assert.Equal(t, int32(0), parallelCalls.Load())
+	assert.Equal(t, int32(0), wikiCalls.Load())
+
+	// 3. Exa is in cooldown (skipped) and Tavily fails with 432 -> falls back to Parallel.
+	tavilyFail.Store(true)
+	resp, err = svc.Search(context.Background(), SearchRequest{Query: "test query"})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderParallel, resp.Provider)
+	assert.Equal(t, CoverageWeb, resp.Coverage)
+	assert.Equal(t, "exa:cooldown_quota_exceeded", resp.FallbackReason)
+	assert.Equal(t, int32(2), exaCalls.Load())
+	assert.Equal(t, int32(2), tavilyCalls.Load())
+	assert.Equal(t, int32(1), parallelCalls.Load())
+	assert.Equal(t, int32(0), wikiCalls.Load())
+
+	// 4. Exa (cooldown), Tavily (cooldown), and Parallel (402) all fail -> falls back to Wikipedia.
+	parallelFail.Store(true)
+	resp, err = svc.Search(context.Background(), SearchRequest{Query: "test query"})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderWikipedia, resp.Provider)
+	assert.Equal(t, CoverageWikipediaOnly, resp.Coverage)
+	assert.Equal(t, "exa:cooldown_quota_exceeded", resp.FallbackReason)
+	assert.Equal(t, int32(2), exaCalls.Load())
+	assert.Equal(t, int32(2), tavilyCalls.Load())
+	assert.Equal(t, int32(2), parallelCalls.Load())
+	assert.Equal(t, int32(1), wikiCalls.Load())
+}

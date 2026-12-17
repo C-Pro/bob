@@ -80,18 +80,24 @@ type Client struct {
 
 // geminiTransport preserves thought_signatures and extra_content metadata required by Google Gemini models during multi-turn tool calling.
 type geminiTransport struct {
-	base       http.RoundTripper
-	mu         sync.RWMutex
-	signatures map[string]string
+	base                    http.RoundTripper
+	mu                      sync.RWMutex
+	signatures              map[string]string
+	reasoningBudgetTokens   int
+	reasoningBudgetExplicit bool
+	defaultModel            string
 }
 
-func newGeminiTransport(base http.RoundTripper) *geminiTransport {
+func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reasoningBudgetExplicit bool, defaultModel string) *geminiTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
 	return &geminiTransport{
-		base:       base,
-		signatures: make(map[string]string),
+		base:                    base,
+		signatures:              make(map[string]string),
+		reasoningBudgetTokens:   reasoningBudgetTokens,
+		reasoningBudgetExplicit: reasoningBudgetExplicit,
+		defaultModel:            defaultModel,
 	}
 }
 
@@ -102,7 +108,9 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err == nil {
 			var bodyMap map[string]interface{}
 			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
-				if g.injectThoughtSignatures(bodyMap) {
+				sigChanged := g.injectThoughtSignatures(bodyMap)
+				budgetChanged := g.injectReasoningBudget(bodyMap)
+				if sigChanged || budgetChanged {
 					if newBytes, err := json.Marshal(bodyMap); err == nil {
 						bodyBytes = newBytes
 					}
@@ -226,6 +234,35 @@ func (g *geminiTransport) extractThoughtSignaturesAndNormalize(data []byte) []by
 	return data
 }
 
+func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}) bool {
+	if effort, ok := bodyMap["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(effort), "none") {
+		return false
+	}
+	if kwargs, ok := bodyMap["chat_template_kwargs"].(map[string]interface{}); ok {
+		if enabled, ok := kwargs["enable_thinking"].(bool); ok && !enabled {
+			return false
+		}
+	}
+	if _, exists := bodyMap["reasoning_budget_tokens"]; exists {
+		return false
+	}
+	budget := g.reasoningBudgetTokens
+	if budget <= 0 && !g.reasoningBudgetExplicit {
+		modelName, _ := bodyMap["model"].(string)
+		if strings.TrimSpace(modelName) == "" {
+			modelName = g.defaultModel
+		}
+		if config.IsQwen4Model(modelName) {
+			budget = config.DefaultQwen4ReasoningBudgetTokens
+		}
+	}
+	if budget <= 0 {
+		return false
+	}
+	bodyMap["reasoning_budget_tokens"] = budget
+	return true
+}
+
 func (g *geminiTransport) injectThoughtSignatures(bodyMap map[string]interface{}) bool {
 	messages, ok := bodyMap["messages"].([]interface{})
 	if !ok {
@@ -342,15 +379,26 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 		}
 	}
 
+	var reasoningBudgetTokens int
+	var reasoningBudgetExplicit bool
+	var defaultModel string
+	if cfg != nil {
+		if cfg.LLMReasoningBudgetTokens > 0 {
+			reasoningBudgetTokens = cfg.LLMReasoningBudgetTokens
+		}
+		reasoningBudgetExplicit = cfg.LLMReasoningBudgetExplicit
+		defaultModel = cfg.OpenAIModel
+	}
+
 	var geminiWrappedClient *http.Client
 	if httpClient != nil {
 		cCopy := *httpClient
-		cCopy.Transport = newGeminiTransport(transportToWrap)
+		cCopy.Transport = newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, defaultModel)
 		cCopy.Timeout = requestTimeout
 		geminiWrappedClient = &cCopy
 	} else {
 		geminiWrappedClient = &http.Client{
-			Transport: newGeminiTransport(transportToWrap),
+			Transport: newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, defaultModel),
 			Timeout:   requestTimeout,
 		}
 	}

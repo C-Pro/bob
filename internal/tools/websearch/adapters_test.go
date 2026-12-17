@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"bob/internal/tools/tavily"
 
@@ -356,4 +358,573 @@ func TestFullFallbackChainTavilyToSearXNGToWikipedia(t *testing.T) {
 	assert.Equal(t, "https://en.wikipedia.org/?curid=42", resp.Results[0].URL)
 	assert.Equal(t, "The answer", resp.Results[0].Content)
 	assert.False(t, strings.Contains(resp.FallbackReason, "plan limit"), "raw upstream body must not leak")
+}
+
+func TestExaProviderRequestParsingCooldownAndErrors(t *testing.T) {
+	t.Run("not_configured_without_api_key", func(t *testing.T) {
+		p := NewExaProvider(ExaConfig{})
+		_, err := p.Search(context.Background(), SearchRequest{Query: "golang"})
+		var pErr *ProviderError
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, ProviderExa, pErr.Provider)
+		assert.Equal(t, "not_configured", pErr.Reason)
+		assert.False(t, pErr.Retryable)
+	})
+
+	t.Run("request_headers_payload_and_result_normalization", func(t *testing.T) {
+		var gotKey string
+		var gotReq struct {
+			Query      string `json:"query"`
+			Type       string `json:"type"`
+			NumResults int    `json:"numResults"`
+			Contents   struct {
+				Highlights bool `json:"highlights"`
+			} `json:"contents"`
+		}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "/prefix/search", r.URL.Path)
+			assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+			gotKey = r.Header.Get("x-api-key")
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(body, &gotReq))
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"title":      "  Go   Docs ",
+						"url":        "https://go.dev/doc",
+						"score":      0.91,
+						"highlights": []string{"First  highlight", "Second highlight"},
+					},
+					{
+						"title":   "Duplicate URL",
+						"url":     "https://go.dev/doc",
+						"summary": "Should be deduped",
+					},
+					{
+						"title":   "ID Fallback With Summary",
+						"id":      "https://pkg.go.dev/std",
+						"summary": "Standard   library summary",
+					},
+					{
+						"title": "Text Fallback",
+						"url":   "https://example.org/text",
+						"text":  "Full   cleaned text",
+					},
+					{
+						"title": "Bad URL",
+						"url":   "ftp://invalid.example.com",
+						"text":  "Skip me",
+					},
+				},
+			})
+		}))
+		defer ts.Close()
+
+		p := NewExaProvider(ExaConfig{
+			APIKey:     "exa-secret-key",
+			BaseURL:    ts.URL + "/prefix/",
+			HTTPClient: ts.Client(),
+		})
+		resp, err := p.Search(context.Background(), SearchRequest{Query: "golang docs", MaxResults: 4})
+		require.NoError(t, err)
+		assert.Equal(t, "exa-secret-key", gotKey)
+		assert.Equal(t, "golang docs", gotReq.Query)
+		assert.Equal(t, "auto", gotReq.Type)
+		assert.Equal(t, 4, gotReq.NumResults)
+		assert.True(t, gotReq.Contents.Highlights)
+
+		assert.Equal(t, ProviderExa, resp.Provider)
+		assert.Equal(t, CoverageWeb, resp.Coverage)
+		require.Len(t, resp.Results, 3)
+		assert.Equal(t, "Go Docs", resp.Results[0].Title)
+		assert.Equal(t, "https://go.dev/doc", resp.Results[0].URL)
+		assert.Equal(t, "First highlight\nSecond highlight", resp.Results[0].Content)
+		assert.InDelta(t, 0.91, resp.Results[0].Score, 1e-9)
+		assert.Equal(t, "https://pkg.go.dev/std", resp.Results[1].URL)
+		assert.Equal(t, "Standard library summary", resp.Results[1].Content)
+		assert.Equal(t, "Full cleaned text", resp.Results[2].Content)
+	})
+
+	t.Run("402_stalled_quota_cooldown_and_recovery_probe", func(t *testing.T) {
+		var nowMu sync.Mutex
+		current := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return current
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			current = current.Add(d)
+			nowMu.Unlock()
+		}
+
+		releaseStall := make(chan struct{})
+		var mode atomic.Int32 // 0 = 402 stalled body, 1 = 200 OK
+		var calls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if mode.Load() == 0 {
+				w.WriteHeader(http.StatusPaymentRequired)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"title": "Recovered", "url": "https://example.com/ok", "highlights": []string{"ok"}},
+				},
+			})
+		}))
+		defer ts.Close()
+		defer close(releaseStall)
+
+		p := NewExaProvider(ExaConfig{
+			APIKey:        "exa-key",
+			BaseURL:       ts.URL,
+			HTTPClient:    ts.Client(),
+			QuotaCooldown: 15 * time.Minute,
+			Now:           nowFn,
+			Jitter:        func(time.Duration) time.Duration { return 0 },
+		})
+
+		start := time.Now()
+		_, err := p.Search(context.Background(), SearchRequest{Query: "q1"})
+		var pErr *ProviderError
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, "quota_exceeded", pErr.Reason)
+		assert.Equal(t, http.StatusPaymentRequired, pErr.StatusCode)
+		assert.False(t, pErr.Retryable)
+		assert.Less(t, time.Since(start), 1*time.Second)
+		assert.Equal(t, int32(1), calls.Load())
+
+		advance(5 * time.Minute)
+		_, err = p.Search(context.Background(), SearchRequest{Query: "q2"})
+		require.ErrorAs(t, err, &pErr)
+		assert.True(t, pErr.Cooldown)
+		assert.Equal(t, "cooldown_quota_exceeded", pErr.Reason)
+		assert.Equal(t, int32(1), calls.Load())
+
+		advance(11 * time.Minute)
+		mode.Store(1)
+		resp, err := p.Search(context.Background(), SearchRequest{Query: "q3"})
+		require.NoError(t, err)
+		assert.Equal(t, ProviderExa, resp.Provider)
+		assert.Equal(t, int32(2), calls.Load())
+	})
+
+	t.Run("429_retry_after_and_caller_cancel_during_probe", func(t *testing.T) {
+		var nowMu sync.Mutex
+		current := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return current
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			current = current.Add(d)
+			nowMu.Unlock()
+		}
+
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var mode atomic.Int32 // 0 = 429, 1 = block probe, 2 = 200 OK
+		var calls atomic.Int32
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			switch mode.Load() {
+			case 0:
+				w.Header().Set("Retry-After", "90")
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 1:
+				close(probeStarted)
+				select {
+				case <-releaseProbe:
+					w.WriteHeader(http.StatusInternalServerError)
+				case <-r.Context().Done():
+				}
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			}
+		}))
+		defer ts.Close()
+		defer close(releaseProbe)
+
+		p := NewExaProvider(ExaConfig{
+			APIKey:            "exa-key",
+			BaseURL:           ts.URL,
+			HTTPClient:        ts.Client(),
+			RateLimitCooldown: 30 * time.Second,
+			Now:               nowFn,
+			Jitter:            func(time.Duration) time.Duration { return 0 },
+		})
+
+		_, err := p.Search(context.Background(), SearchRequest{Query: "q1"})
+		var pErr *ProviderError
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, "rate_limited", pErr.Reason)
+		assert.True(t, pErr.Retryable)
+
+		advance(60 * time.Second)
+		_, err = p.Search(context.Background(), SearchRequest{Query: "q2"})
+		require.ErrorAs(t, err, &pErr)
+		assert.True(t, pErr.Cooldown)
+		assert.Equal(t, int32(1), calls.Load())
+
+		advance(31 * time.Second)
+		mode.Store(1)
+		probeCtx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		var probeErr error
+		go func() {
+			defer wg.Done()
+			_, probeErr = p.Search(probeCtx, SearchRequest{Query: "probe"})
+		}()
+		<-probeStarted
+		cancel()
+		wg.Wait()
+		assert.ErrorIs(t, probeErr, context.Canceled)
+
+		mode.Store(2)
+		resp, err := p.Search(context.Background(), SearchRequest{Query: "recovered"})
+		require.NoError(t, err)
+		assert.Empty(t, resp.Results)
+		assert.Equal(t, int32(3), calls.Load())
+	})
+
+	t.Run("http_401_500_malformed_missing_results_and_oversized", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			handler   http.HandlerFunc
+			reason    string
+			retryable bool
+		}{
+			{
+				name: "http_401",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusUnauthorized)
+				},
+				reason:    "http_4xx",
+				retryable: false,
+			},
+			{
+				name: "http_500",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusInternalServerError)
+				},
+				reason:    "http_5xx",
+				retryable: true,
+			},
+			{
+				name: "malformed_json",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{not-json`))
+				},
+				reason:    "invalid_response",
+				retryable: true,
+			},
+			{
+				name: "missing_results",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"requestId":"123"}`))
+				},
+				reason:    "invalid_response",
+				retryable: true,
+			},
+			{
+				name: "oversized",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(bytes.Repeat([]byte("a"), maxAdapterResponseBytes+10))
+				},
+				reason:    "response_too_large",
+				retryable: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := httptest.NewServer(tc.handler)
+				defer ts.Close()
+				p := NewExaProvider(ExaConfig{APIKey: "exa-key", BaseURL: ts.URL, HTTPClient: ts.Client()})
+				_, err := p.Search(context.Background(), SearchRequest{Query: "test"})
+				var pErr *ProviderError
+				require.ErrorAs(t, err, &pErr)
+				assert.Equal(t, tc.reason, pErr.Reason)
+				assert.Equal(t, tc.retryable, pErr.Retryable)
+			})
+		}
+	})
+}
+
+func TestParallelProviderRequestRoutingCooldownAndErrors(t *testing.T) {
+	t.Run("not_configured_without_api_key", func(t *testing.T) {
+		p := NewParallelProvider(ParallelConfig{})
+		_, err := p.Search(context.Background(), SearchRequest{Query: "golang"})
+		var pErr *ProviderError
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, ProviderParallel, pErr.Provider)
+		assert.Equal(t, "not_configured", pErr.Reason)
+		assert.False(t, pErr.Retryable)
+	})
+
+	t.Run("endpoint_resolution_variants", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			suffix  string
+			wantURI string
+		}{
+			{name: "root", suffix: "", wantURI: "/v1/search"},
+			{name: "trailing_v1", suffix: "/v1", wantURI: "/v1/search"},
+			{name: "full_v1_search", suffix: "/v1/search", wantURI: "/v1/search"},
+			{name: "encoded_prefix", suffix: "/tenant%2Fname/", wantURI: "/tenant%2Fname/v1/search"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotURI string
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotURI = r.RequestURI
+					_, _ = w.Write([]byte(`{"search_id":"s1","results":[]}`))
+				}))
+				defer ts.Close()
+
+				p := NewParallelProvider(ParallelConfig{
+					APIKey:     "par-key",
+					BaseURL:    ts.URL + tc.suffix,
+					HTTPClient: ts.Client(),
+				})
+				_, err := p.Search(context.Background(), SearchRequest{Query: "test"})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantURI, gotURI)
+			})
+		}
+	})
+
+	t.Run("request_headers_nested_settings_truncation_and_excerpts", func(t *testing.T) {
+		var gotKey string
+		var rawPayload map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotKey = r.Header.Get("x-api-key")
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(body, &rawPayload))
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"search_id": "search_123",
+				"results": []map[string]any{
+					{
+						"title":    "  Parallel   Docs ",
+						"url":      "https://docs.parallel.ai/search",
+						"excerpts": []string{"First   excerpt", "Second excerpt"},
+					},
+					{
+						"title":    "Dup",
+						"url":      "https://docs.parallel.ai/search",
+						"excerpts": []string{"Ignored"},
+					},
+					{
+						"title":    "Bad scheme",
+						"url":      "javascript:alert(1)",
+						"excerpts": []string{"Ignored"},
+					},
+				},
+			})
+		}))
+		defer ts.Close()
+
+		longQuery := strings.Repeat("word ", 60) // 300 chars > 200 rune limit
+		p := NewParallelProvider(ParallelConfig{
+			APIKey:     "par-secret-key",
+			BaseURL:    ts.URL,
+			HTTPClient: ts.Client(),
+		})
+		resp, err := p.Search(context.Background(), SearchRequest{
+			Query:       longQuery,
+			SearchDepth: "advanced",
+			MaxResults:  7,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "par-secret-key", gotKey)
+
+		// max_results must live under advanced_settings, never at top level.
+		_, hasTopLevelMaxResults := rawPayload["max_results"]
+		assert.False(t, hasTopLevelMaxResults)
+		assert.Equal(t, "advanced", rawPayload["mode"])
+		assert.Equal(t, longQuery, rawPayload["objective"])
+
+		queries, ok := rawPayload["search_queries"].([]any)
+		require.True(t, ok)
+		require.Len(t, queries, 1)
+		qStr, ok := queries[0].(string)
+		require.True(t, ok)
+		assert.LessOrEqual(t, utf8.RuneCountInString(qStr), parallelMaxQueryRunes)
+
+		adv, ok := rawPayload["advanced_settings"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, float64(7), adv["max_results"])
+
+		assert.Equal(t, ProviderParallel, resp.Provider)
+		assert.Equal(t, CoverageWeb, resp.Coverage)
+		require.Len(t, resp.Results, 1)
+		assert.Equal(t, "Parallel Docs", resp.Results[0].Title)
+		assert.Equal(t, "https://docs.parallel.ai/search", resp.Results[0].URL)
+		assert.Equal(t, "First excerpt\nSecond excerpt", resp.Results[0].Content)
+	})
+
+	t.Run("basic_depth_maps_to_fast_mode", func(t *testing.T) {
+		var gotMode string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			gotMode, _ = body["mode"].(string)
+			_, _ = w.Write([]byte(`{"search_id":"s","results":[]}`))
+		}))
+		defer ts.Close()
+
+		p := NewParallelProvider(ParallelConfig{APIKey: "par-key", BaseURL: ts.URL, HTTPClient: ts.Client()})
+		_, err := p.Search(context.Background(), SearchRequest{Query: "test", SearchDepth: "basic"})
+		require.NoError(t, err)
+		assert.Equal(t, "fast", gotMode)
+	})
+
+	t.Run("402_stalled_quota_429_and_error_cases", func(t *testing.T) {
+		var nowMu sync.Mutex
+		current := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return current
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			current = current.Add(d)
+			nowMu.Unlock()
+		}
+
+		releaseStall := make(chan struct{})
+		var mode atomic.Int32 // 0 = 402 stalled, 1 = 429, 2 = 200 OK
+		var calls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusPaymentRequired)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+			case 1:
+				w.Header().Set("Retry-After", "45")
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 2:
+				_, _ = w.Write([]byte(`{"search_id":"ok","results":[{"title":"OK","url":"https://example.com","excerpts":["ok"]}]}`))
+			}
+		}))
+		defer ts.Close()
+		defer close(releaseStall)
+
+		p := NewParallelProvider(ParallelConfig{
+			APIKey:            "par-key",
+			BaseURL:           ts.URL,
+			HTTPClient:        ts.Client(),
+			QuotaCooldown:     10 * time.Minute,
+			RateLimitCooldown: 20 * time.Second,
+			Now:               nowFn,
+			Jitter:            func(time.Duration) time.Duration { return 0 },
+		})
+
+		start := time.Now()
+		_, err := p.Search(context.Background(), SearchRequest{Query: "q1"})
+		var pErr *ProviderError
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, "quota_exceeded", pErr.Reason)
+		assert.Less(t, time.Since(start), 1*time.Second)
+
+		// Recovery probe hits 429 with Retry-After: 45s.
+		advance(11 * time.Minute)
+		mode.Store(1)
+		_, err = p.Search(context.Background(), SearchRequest{Query: "q2"})
+		require.ErrorAs(t, err, &pErr)
+		assert.Equal(t, "rate_limited", pErr.Reason)
+
+		advance(30 * time.Second)
+		_, err = p.Search(context.Background(), SearchRequest{Query: "q3"})
+		require.ErrorAs(t, err, &pErr)
+		assert.True(t, pErr.Cooldown)
+		assert.Equal(t, int32(2), calls.Load())
+
+		advance(20 * time.Second)
+		mode.Store(2)
+		resp, err := p.Search(context.Background(), SearchRequest{Query: "q4"})
+		require.NoError(t, err)
+		assert.Equal(t, ProviderParallel, resp.Provider)
+		assert.Equal(t, int32(3), calls.Load())
+	})
+
+	t.Run("422_500_malformed_and_oversized", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			handler   http.HandlerFunc
+			reason    string
+			retryable bool
+		}{
+			{
+				name: "http_422",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+				},
+				reason:    "http_4xx",
+				retryable: false,
+			},
+			{
+				name: "http_500",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusInternalServerError)
+				},
+				reason:    "http_5xx",
+				retryable: true,
+			},
+			{
+				name: "malformed_json",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`not-json`))
+				},
+				reason:    "invalid_response",
+				retryable: true,
+			},
+			{
+				name: "oversized",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(bytes.Repeat([]byte("a"), maxAdapterResponseBytes+10))
+				},
+				reason:    "response_too_large",
+				retryable: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := httptest.NewServer(tc.handler)
+				defer ts.Close()
+				p := NewParallelProvider(ParallelConfig{APIKey: "par-key", BaseURL: ts.URL, HTTPClient: ts.Client()})
+				_, err := p.Search(context.Background(), SearchRequest{Query: "test"})
+				var pErr *ProviderError
+				require.ErrorAs(t, err, &pErr)
+				assert.Equal(t, tc.reason, pErr.Reason)
+				assert.Equal(t, tc.retryable, pErr.Retryable)
+			})
+		}
+	})
 }

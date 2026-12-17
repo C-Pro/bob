@@ -58,7 +58,7 @@ func DefaultCompactionConfig() CompactionConfig {
 		MinIterations:      10,
 		IntervalIterations: 3,
 		TailIterations:     1,
-		SoftThresholdBytes: 65536,
+		SoftThresholdBytes: 131072,
 		HardThresholdBytes: 262144,
 		ProbeTimeout:       config.DefaultCompactionProbeTimeout,
 		PressureOnly:       true,
@@ -77,7 +77,7 @@ func (c CompactionConfig) normalized() CompactionConfig {
 		out.TailIterations = 1
 	}
 	if out.SoftThresholdBytes <= 0 {
-		out.SoftThresholdBytes = 65536
+		out.SoftThresholdBytes = 131072
 	}
 	if out.HardThresholdBytes <= 0 {
 		out.HardThresholdBytes = 262144
@@ -750,6 +750,7 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 	req := openai.ChatCompletionRequest{
 		Model:               input.Model,
 		MaxCompletionTokens: maxProbeCompletionToks,
+		ReasoningEffort:     "none",
 		Messages: []openai.ChatCompletionMessage{
 			{
 				Role:    openai.ChatMessageRoleSystem,

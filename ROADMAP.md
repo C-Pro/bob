@@ -46,7 +46,8 @@ The following subsystems are already implemented and tested in the repository:
   `/memory` approval commands (`internal/commands/skill.go`,
   `internal/commands/memory.go`).
 - **Tool Framework, Attachments & Web Research:** JSON-Schema tool registry and
-  combinators (`internal/tools`), attachment handling, Tavily search, readability
+  combinators (`internal/tools`), attachment handling, resilient multi-provider
+  web search (`exa -> tavily -> parallel -> searxng -> wikipedia`), readability
   web fetcher, and per-session token/execution budgets (`internal/tools/budget.go`).
 - **Pluggable Sandboxes (Docker & Bubblewrap):** Isolated execution drivers for
   both Docker (`internal/sandbox/docker`) and low-overhead Linux Bubblewrap
@@ -137,11 +138,7 @@ tool calls, tool results, and earlier compacted states remain durably stored in
 
 #### Compaction Trigger & Structured Task State
 
-At configurable tool-iteration or token intervals (with a hard token-budget
-backstop), compact when a subtask has completed and its result is verified, when a
-search has converged on durable findings, or when an earlier failed approach is no
-longer active. Do not compact while a tool call is in flight, when the most recent
-observation has not yet been interpreted, or when the agent is repeating itself.
+At configurable tool-iteration or token intervals (defaulting to a `128 KiB` / `131,072`-byte soft threshold with `reasoning_effort: "none"` on compaction calls, paired with a hard token-budget backstop and opt-in System-1 compaction probing), compact when a subtask has completed and its result is verified, when a search has converged on durable findings, or when an earlier failed approach is no longer active. Do not compact while a tool call is in flight, when the most recent observation has not yet been interpreted, or when the agent is repeating itself.
 
 The compacted state uses a stable schema:
 
@@ -251,12 +248,10 @@ The evaluation runner ([`eval/harness/runner.py`](eval/harness/runner.py)) provi
 - **Grader Oracle Verification:** [`eval/harness/test_grader_controls.py`](eval/harness/test_grader_controls.py) verifies positive and negative controls across all 4 grading mechanisms.
 - **Replayable Trajectory Archive:** Complete turn-by-turn prompts, reasoning, tool calls, and compaction checkpoints are permanently archived in [`eval/results/`](eval/results/).
 
-### 3.3 Baseline Evaluation Results (Local `Qwen3.6-35B-A3B-MTP-GGUF`)
+### 3.3 Evaluation Results (`heldout_100`)
 
-- **Overall Held-Out Success Rate:** **55.0%** (55 / 100 tasks fully resolved).
-- **Standard Graded Tasks:** **66.7%** (50 / 75 tasks: 62.9% FRAMES, 55.0% InterCode-Bash, 85.0% InterCode-CTF).
-- **SWE-bench Lite Resolution:** **20.0%** (5 / 25 tasks passed 100% of Django test suites in Docker; 76.0% patch generation rate).
-- **Full Report:** See [baseline_100_report.md](eval/results/baseline_100_report.md) for detailed task-by-task results.
+- **Latest Local `Qwen4-35B-A3B` (`UD-IQ4_XS` via `lemond`, `128 KiB` no-reason compaction + `1024` reasoning budget default):** **73.5%** overall graded pass (`72 / 98`: `71.4%` FRAMES `25/35`, `55.6%` InterCode-Bash `10/18`, `100.0%` InterCode-CTF `20/20`, `68.0%` SWE-bench Lite Docker resolution `17/25` / `96.0%` patched `24/25`). See [qwen4_128k_rb1024_heldout_100_report.md](eval/results/qwen4_128k_rb1024_heldout_100_report.md).
+- **Historical Local Baseline (`Qwen3.6-35B-A3B-MTP-GGUF`):** **55.0%** (`55 / 100`: `62.9%` FRAMES, `55.0%` InterCode-Bash, `85.0%` InterCode-CTF, `20.0%` SWE-bench Lite Docker resolution / `76.0%` patched). See [baseline_100_report.md](eval/results/baseline_100_report.md).
 
 ---
 
@@ -334,15 +329,20 @@ On memory-bandwidth-constrained systems, large dense models are bottlenecked by
 streaming all parameters per token, whereas sparse Mixture-of-Experts (MoE) models
 activate only a small parameter slice (e.g., 3B–4B active parameters) per token:
 
-- **Primary Local Targets (Sparse MoE):** Sparse MoE coding and tool-use models in
-  the ~25B–35B total / 3B–4B active parameter class (4-bit / GGUF / FP8),
-  streaming ~2–2.5 GB of active weights per token while retaining strong coding
-  and structured tool-calling quality.
+- **Primary Local Target (Sparse MoE — `Qwen4-35B-A3B`):** Sparse MoE coding and
+  tool-use models in the ~35B total / 3B active parameter class (defaulting to
+  `Qwen4-35B-A3B`, e.g. `Qwen4-35B-A3B-GGUF-UD-IQ4_XS` with MTP, superseding the
+  earlier `Qwen3.6-35B-A3B` baseline target), streaming ~2–2.5 GB of active
+  weights per token while retaining strong coding and structured tool-calling
+  quality. Bob applies a default per-call `reasoning_budget_tokens` cap (`1024`
+  for Qwen4 when unset; configurable via `LLM_REASONING_BUDGET_TOKENS` /
+  `llm.reasoning_budget_tokens`) to prevent reasoning runaway without truncating
+  tool calls.
 - **Compact Dense Alternatives (<=9B–12B):** Dense 4B–12B models for lower-memory
   deployments.
 - **Serving Engine:** Run an OpenAI-compatible local inference server
-  (`llama-server` or `vLLM`), exposing `/v1/chat/completions` with dynamic LoRA
-  adapter mounting (`--lora` / `/v1/load_lora_adapter`).
+  (`lemond` / `llama-server` or `vLLM`), exposing `/v1/chat/completions` with
+  dynamic LoRA adapter mounting (`--lora` / `/v1/load_lora_adapter`).
 
 ### 5.2 Three-Tier Harness Model Router (`internal/llm`)
 
@@ -374,10 +374,11 @@ Scale the slow neocortical consolidation pipeline proven on the Phase 4 decision
 model to the primary local actor: internalizing recurring tool-calling habits and
 mature skills that cannot be served as efficiently by in-context prompts alone.
 
-### 6.1 Shared-Path LoRA on Sparse MoE
+### 6.1 Shared-Path LoRA on `Qwen4-35B-A3B` Sparse MoE
 
 Attaching LoRA adapters to routed MoE FFN experts causes router instability,
-expert collapse, and sparse gradient noise. Instead, restrict BF16 LoRA adapters
+expert collapse, and sparse gradient noise. Instead, target `Qwen4-35B-A3B`
+(superseding the earlier `Qwen3.6-35B-A3B` target) and restrict BF16 LoRA adapters
 ($r = 32\text{--}64$) strictly to the **100% always-active dense layers**[^peso]:
 
 - Self-attention projections: `q_proj`, `k_proj`, `v_proj`, `o_proj`.

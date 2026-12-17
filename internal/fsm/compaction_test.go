@@ -43,6 +43,7 @@ func TestCompactionProbeCompletionBudgetAndDiagnostics(t *testing.T) {
 			decider := &llmCompactionDecider{client: &mockLLMClient{
 				handler: func(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 					assert.Equal(t, 8192, req.MaxCompletionTokens)
+					assert.Equal(t, "none", req.ReasoningEffort)
 					assert.Equal(t, "probe-model", req.Model)
 					return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{
 						FinishReason: tc.finishReason,

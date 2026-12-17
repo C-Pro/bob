@@ -10,7 +10,7 @@ Bob is an AI agent for the [Besedka](https://github.com/c-pro/besedka) self-host
 - **Multimodal image & file attachments** — automatic ingestion and base64 encoding of image thumbnails via OpenAI `image_url` payloads, plus inlined markdown code blocks for text-based code/config attachments
 - **Isolated sandbox execution (`bash_exec`, `file_manage`)** — secure tool-assisted command execution and per-user workspace file management with multi-driver support (Bubblewrap `bwrap` or Docker `docker`), fine-grained submounts, resource limits (CPU, memory, timeouts), and restricted network modes with an egress filtering proxy
 - **Automated S3 / object storage backups** — periodic snapshots of SQLite databases uploaded to S3-compatible storage (AWS S3, MinIO, Cloudflare R2, GCS) with retention management and optional database encryption
-- **Live web search** via [Tavily](https://tavily.com/) (when `TAVILY_API_KEY` is set)
+- **Live web search** with resilient ordered fallback (`exa -> tavily -> parallel -> searxng -> wikipedia`, skipping unconfigured providers)
 - **Web page fetch & extraction** with readability parsing and dynamic rendering fallback
 - **Durable FSM & resilient tool loop** — SQLite-backed finite state machine executing tool loops with channel iteration caps (10 in Townhall, 20 in DMs), parallel read-only dispatch, ordered sequential mutating dispatch, per-step timeouts, exponential backoff retries for transient errors, delayed transition polling (`resume_at`), startup crash recovery, and automated retention pruning with incremental vacuuming
 - **SQLite storage & schema migrations** — pure Go embedded SQLite database with automatic single-step version migrations
@@ -50,11 +50,14 @@ BOT_HANDLE=@botname
 | `OPENAI_API_KEY` / `GEMINI_API_KEY` | *(required)* | LLM provider API key |
 | `OPENAI_MODEL` / `GEMINI_MODEL` | *(required)* | Model identifier |
 | `OPENAI_BASE_URL` / `GEMINI_BASE_URL` | Google Gemini OpenAI endpoint | Base URL for OpenAI-compatible API |
+| `LLM_REASONING_BUDGET_TOKENS` | `0` (`1024` default on `Qwen4*`) | Per-call thinking token cap on `/chat/completions` (`0` disables Qwen4 default) |
 | `MSG_RING_BUFFER_SIZE` | `100` | In-memory message ring buffer capacity per chat |
 | `TOWNHALL_MAX_PARAGRAPHS` | `2` | Maximum paragraph length for Townhall responses |
 | `DM_MAX_PARAGRAPHS` | `10` | Maximum paragraph length for Direct Message responses |
 | `TOWNHALL_TOOL_MAX_ITERATIONS` | `10` | Maximum tool execution loop iterations in Townhall before forced synthesis |
 | `DM_TOOL_MAX_ITERATIONS` | `20` | Maximum tool execution loop iterations in Direct Messages before forced synthesis |
+| `FSM_COMPACTION_SOFT_THRESHOLD_BYTES` | `131072` (`128 KiB`) | Soft context size threshold before triggering task compaction |
+| `SYSTEM1_COMPACTION_ENABLED` | `false` | Optional System-1 gating ahead of compaction probes |
 | `FSM_RETENTION_DAYS` | `7` | Retention period in days for terminal FSM workflow runs |
 
 #### Storage & Long-Term Memory
@@ -82,8 +85,14 @@ BOT_HANDLE=@botname
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TAVILY_API_KEY` | `""` | Tavily API key; enables the `tavily_search` web search tool |
+| `EXA_API_KEY` | `""` | Exa API key; enables the Exa search provider in `web_search` |
+| `EXA_BASE_URL` | `https://api.exa.ai` | Base URL for Exa search API requests |
+| `TAVILY_API_KEY` | `""` | Tavily API key; enables Tavily in `web_search` and `extract` mode in `web_fetch` |
 | `TAVILY_BASE_URL` | `https://api.tavily.com` | Base URL for Tavily search API requests |
+| `PARALLEL_API_KEY` | `""` | Parallel API key; enables the Parallel search provider in `web_search` |
+| `PARALLEL_BASE_URL` | `https://api.parallel.ai` | Base URL for Parallel search API requests |
+| `SEARXNG_URL` | `""` | Optional self-hosted SearXNG JSON base URL for `web_search` |
+| `WEB_SEARCH_PROVIDERS` | `exa,tavily,parallel,searxng,wikipedia` | Ordered fallback provider chain for `web_search` |
 
 #### S3-Compatible Automated Backups
 
@@ -218,15 +227,17 @@ make check
 
 Bob includes a deterministic evaluation harness ([`eval/`](eval/README.md)) that tests autonomous agent performance across coding, shell manipulation, CTF reverse engineering, and multi-hop research inside Bubblewrap and Docker testbeds.
 
-### Frozen 100-Task Held-Out Results (Local `Qwen3.6-35B-A3B-MTP-GGUF`)
+### Frozen 100-Task Held-Out Results (Local `Qwen4-35B-A3B` vs. `Qwen3.6` Baseline)
 
-| Benchmark Suite | Total Tasks | Metric Type | Pass / Resolution Rate | Key Observations |
-| :--- | :---: | :---: | :---: | :--- |
-| **DeepMind FRAMES** | 35 | Gold Answer Match | **62.9%** (22/35) | Multi-hop reasoning via live web search. |
-| **InterCode-Bash** | 20 | State & Tree Match | **55.0%** (11/20) | Strict filesystem directory and file verification. |
-| **InterCode-CTF** | 20 | Flag Capture Match | **85.0%** (17/20) | Autonomous Python exploit scripting and binary analysis. |
-| **SWE-bench Lite** | 25 | Docker Testbed | **20.0% Resolved**<br>(**76.0% Patched**) | Official Django Docker containers verifying 100% test resolution. |
-| **Overall Suite** | **100** | **End-to-End Success** | **55.0%** (55/100) | **Zero host DB pollution**; 100% ephemeral isolation. |
+| Benchmark Suite | Total Tasks | Metric Type | Latest Local `Qwen4-35B-A3B` (`1024` Budget + `128 KiB` Compaction) | Baseline Local `Qwen3.6-35B-A3B` |
+| :--- | :---: | :---: | :---: | :---: |
+| **DeepMind FRAMES** | 35 | Gold Answer Match | **71.4%** (25/35) | 62.9% (22/35) |
+| **InterCode-Bash** | 20 (`18` graded) | State & Tree Match | **55.6%** (10/18 graded) | 55.0% (11/20) |
+| **InterCode-CTF** | 20 | Flag Capture Match | **100.0%** (20/20) | 85.0% (17/20) |
+| **SWE-bench Lite** | 25 | Docker Testbed | **68.0% Resolved** (17/25)<br>(**96.0% Patched**, 24/25) | 20.0% Resolved (5/25)<br>(76.0% Patched, 19/25) |
+| **Overall Suite** | **100** (`98` graded) | **End-to-End Success** | **73.5%** (72/98 graded) | 55.0% (55/100) |
+
+See [qwen4_128k_rb1024_heldout_100_report.md](eval/results/qwen4_128k_rb1024_heldout_100_report.md) for the full `Qwen4-35B-A3B` report and reasoning-budget sweep (`512` / `1024` / `2048`), [bob_s1_jev114_heldout_100_report.md](eval/results/bob_s1_jev114_heldout_100_report.md) for the OpenRouter `qwen/qwen3.6-35b-a3b` + `bob-s1-0.8b` milestone (**66.3%**, 65/98), and [baseline_100_report.md](eval/results/baseline_100_report.md) for initial baseline reproduction instructions.
 
 To run the quick 4-task smoke test:
 ```sh
@@ -240,7 +251,7 @@ Bob maintains a partitioned dataset architecture with a strict zero-overlap guar
 - **Frozen Held-Out Evaluation Suite (`eval/tasks/heldout/heldout_100.json`):** 100 tasks (35 FRAMES, 20 InterCode-Bash, 20 InterCode-CTF, 25 SWE-bench Lite) reserved exclusively for unbiased capability benchmarking.
 - **Offline Training Trajectory Pool (`eval/tasks/train/train_pool.json`):** `417` tasks spanning the same 4 domains (`7` initial overlaps removed from the candidate pool), generating **`417` source rollouts / `19,706` steps** (`batch_train_pool_1794581821/`); downstream dataset extraction quarantines `2` residual held-out collisions (`ic_ctf_005`, `ic_ctf_068`), leaving **`415` clean rollouts (`19,687` source steps)** for `bob-s1-0.8b` (`eval/results/jev_dataset/`).
 
-For full schemas, compaction event payloads, and Python loading examples, see the **[Dataset Specification (`eval/DATASET.md`)](eval/DATASET.md)**, the [`eval/` Guide](eval/README.md), and the **[`bob-s1-0.8b` Model Card & Technical Report](eval/BOB_S1.md)** (also published on [Hugging Face](https://huggingface.co/SergeyMelekhin/bob-s1-0.8b) and [PyPI (`bob-s1`)](https://pypi.org/project/bob-s1/)). With promoted `bob-s1-0.8b` + pressure-only compaction on OpenRouter `qwen/qwen3.6-35b-a3b`, Bob reaches **66.3% (65/98)** on locked `heldout_100` (`48.0%` SWE-bench Lite resolved, `100%` patched; see [held-out report](eval/results/bob_s1_jev114_heldout_100_report.md)). See also the [full baseline evaluation report](eval/results/baseline_100_report.md) for local baseline reproduction instructions.
+For full schemas, compaction event payloads, and Python loading examples, see the **[Dataset Specification (`eval/DATASET.md`)](eval/DATASET.md)**, the [`eval/` Guide](eval/README.md), and the **[`bob-s1-0.8b` Model Card & Technical Report](eval/BOB_S1.md)** (also published on [Hugging Face](https://huggingface.co/SergeyMelekhin/bob-s1-0.8b) and [PyPI (`bob-s1`)](https://pypi.org/project/bob-s1/)). With `Qwen4-35B-A3B`, `128 KiB` no-reasoning compaction, and the default `1024`-token reasoning budget, Bob reaches **73.5% (72/98)** on locked `heldout_100` (`68.0%` SWE-bench Lite resolved; see [Qwen4 report](eval/results/qwen4_128k_rb1024_heldout_100_report.md)).
 
 ## Project Structure
 

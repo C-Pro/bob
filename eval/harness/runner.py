@@ -27,6 +27,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 try:
     from eval.harness.train_provenance import QUARANTINED_TASK_IDS
@@ -831,31 +832,70 @@ def inject_grade_feedback(
     finally:
         conn.close()
 
-def resolve_tavily_key() -> str:
-    k = os.environ.get("TAVILY_API_KEY", "")
+def resolve_web_api_key(env_name: str, yaml_field: str, env_file: Path = None, user_cfg: Path = None) -> str:
+    k = os.environ.get(env_name, "").strip()
     if k:
         return k
-    user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
+    if user_cfg is None:
+        user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
     if user_cfg.exists():
         try:
+            prefix = f"{yaml_field}:"
             for line in user_cfg.read_text().splitlines():
-                if line.strip().startswith("tavily_api_key:"):
+                if line.strip().startswith(prefix):
                     cand = line.split(":", 1)[1].strip().strip('\"').strip('\'')
                     if cand and not cand.startswith("${"):
                         return cand
         except Exception:
             pass
-    env_file = REPO_ROOT / ".env"
+    if env_file is None:
+        env_file = REPO_ROOT / ".env"
     if env_file.exists():
         try:
-            for line in env_file.read_text().splitlines():
-                if line.startswith("TAVILY_API_KEY="):
-                    cand = line.split("=", 1)[1].strip().strip('\"').strip('\'')
+            for raw_line in env_file.read_text().splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key.strip() == env_name:
+                    cand = val.strip().strip('\"').strip('\'')
                     if cand:
                         return cand
         except Exception:
             pass
     return ""
+
+
+def resolve_tavily_key() -> str:
+    return resolve_web_api_key("TAVILY_API_KEY", "tavily_api_key")
+
+
+def resolve_exa_key() -> str:
+    return resolve_web_api_key("EXA_API_KEY", "exa_api_key")
+
+
+def resolve_parallel_key() -> str:
+    return resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key")
+
+DEFAULT_QWEN4_REASONING_BUDGET_TOKENS = 1024
+
+
+def is_qwen4_model(model: Optional[str]) -> bool:
+    m = (model or "").strip().lower()
+    return "qwen4" in m or "qwen-4" in m or "qwen_4" in m
+
+
+def effective_reasoning_budget_tokens(model: Optional[str], explicit_budget: Optional[int]) -> int:
+    if explicit_budget is not None:
+        return int(explicit_budget)
+    if is_qwen4_model(model):
+        return DEFAULT_QWEN4_REASONING_BUDGET_TOKENS
+    return 0
+
 
 def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = None):
     if not model:
@@ -1058,12 +1098,20 @@ def build_config_yaml(
     swe_sandbox_image: str = None,
     compaction_min_iterations: int = 10,
     docker_socket: str = None,
+    exa_key: str = "",
+    parallel_key: str = "",
+    reasoning_budget_tokens: Optional[int] = None,
 ) -> str:
     if compaction_min_iterations < 1:
         raise ValueError("compaction_min_iterations must be positive")
+    if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) < 0:
+        raise ValueError("reasoning_budget_tokens must be >= 0")
     emb_line = ""
     if embedding_model is not None and str(embedding_model).strip() != "":
         emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
+    reasoning_line = ""
+    if reasoning_budget_tokens is not None:
+        reasoning_line = f"  reasoning_budget_tokens: {int(reasoning_budget_tokens)}\n"
     sandbox_runtime = '  default_driver: "bwrap"\n'
     if swe_sandbox_image:
         image = _yaml_quote(swe_sandbox_image)
@@ -1079,10 +1127,15 @@ def build_config_yaml(
 {emb_line}  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
   request_timeout: {_yaml_quote(request_timeout)}
   retry_on_timeout: {json.dumps(retry_on_timeout)}
+{reasoning_line}
 
 web:
+  exa_api_key: {_yaml_quote(exa_key)}
+  exa_base_url: "https://api.exa.ai"
   tavily_api_key: {_yaml_quote(tavily_key)}
   tavily_base_url: "https://api.tavily.com"
+  parallel_api_key: {_yaml_quote(parallel_key)}
+  parallel_base_url: "https://api.parallel.ai"
 
 data_dir: {_yaml_quote(str(data_dir))}
 
@@ -1098,6 +1151,7 @@ sandbox:
 fsm:
   compaction_min_iterations: {compaction_min_iterations}
   compaction_interval_iterations: 10
+  compaction_soft_threshold_bytes: 131072
   compaction_probe_timeout: {_yaml_quote(compaction_probe_timeout)}
   compaction_pressure_only: {json.dumps(compaction_pressure_only)}
 """
@@ -1109,6 +1163,7 @@ system1:
   base_url: {_yaml_quote(system1_cfg["url"])}
   model: {_yaml_quote(system1_cfg.get("model", "bob-s1-0.8b"))}
   timeout: {_yaml_quote(timeout_val)}
+  compaction_enabled: false
   loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "hybrid"))}
   loop_guard_stall_threshold: {system1_cfg.get("loop_guard_stall_threshold", 0.0)}
   fallback_on_error: {fallback_literal}
@@ -1325,7 +1380,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     compaction_pressure_only: bool = True, shared_data_dir: Path = None,
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
                     embedding_model: str = None, swe_sandbox_image: str = None,
-                    compaction_min_iterations: int = 10) -> dict:
+                    compaction_min_iterations: int = 10,
+                    reasoning_budget_tokens: Optional[int] = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1357,7 +1413,9 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
     pre_run_ids, pre_traj_ids = list_db_run_and_traj_ids(db_path)
 
     cfg_file = host_dir / "config.yaml"
+    exa_key = resolve_exa_key()
     tavily_key = resolve_tavily_key()
+    parallel_key = resolve_parallel_key()
     resolved_model, resolved_base_url, resolved_api_key = resolve_llm_config(model, base_url, api_key)
     resolved_s1 = system1_cfg if system1_cfg is not None else resolve_system1_config()
     cfg_content = build_config_yaml(
@@ -1365,6 +1423,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         resolved_base_url=resolved_base_url,
         resolved_model=resolved_model,
         tavily_key=tavily_key,
+        exa_key=exa_key,
+        parallel_key=parallel_key,
         data_dir=data_dir,
         max_iterations=max_iterations,
         system1_cfg=resolved_s1,
@@ -1378,6 +1438,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         embedding_model=embedding_model,
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
         docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
+        reasoning_budget_tokens=reasoning_budget_tokens,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1650,6 +1711,11 @@ def main():
             print(f"[+] Excluded {len(skipped_ids)} quarantined task(s): {', '.join(skipped_ids)}")
         tasks = filtered_tasks
     
+    benchmark_filter_val = _extract_cli_value(sys.argv, "--benchmark")
+    if benchmark_filter_val:
+        allowed_benchmarks = {b.strip() for b in benchmark_filter_val.split(",") if b.strip()}
+        tasks = [t for t in tasks if str(t.get("benchmark") or "").strip() in allowed_benchmarks]
+
     limit_val = _extract_cli_value(sys.argv, "--limit")
     if limit_val is not None:
         tasks = tasks[:int(limit_val)]
@@ -1686,6 +1752,18 @@ def main():
         print("Error: --compaction-min-iterations must be a positive integer")
         sys.exit(2)
 
+    try:
+        raw_rb = _extract_cli_value(sys.argv, "--reasoning-budget-tokens")
+        if raw_rb is not None:
+            reasoning_budget_tokens: Optional[int] = int(raw_rb)
+            if reasoning_budget_tokens < 0:
+                raise ValueError
+        else:
+            reasoning_budget_tokens = None
+    except ValueError:
+        print("Error: --reasoning-budget-tokens must be a non-negative integer")
+        sys.exit(2)
+
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
     system1_loop_guard_mode = _extract_cli_value(sys.argv, "--system1-loop-guard-mode")
@@ -1712,8 +1790,10 @@ def main():
     batch_dir.mkdir(parents=True, exist_ok=True)
     
     resolved_model, resolved_base_url, _ = resolve_llm_config(model, base_url, api_key)
+    eff_reasoning_budget = effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens)
+    rb_suffix = " (default)" if reasoning_budget_tokens is None else ""
     print(f"[+] Loaded {len(tasks)} tasks from {manifest_file} (Timeout: {timeout_sec}s, Max iterations: {max_iterations})")
-    print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url})")
+    print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url}, reasoning_budget_tokens={eff_reasoning_budget}{rb_suffix})")
     if shared_data_dir is not None:
         print(f"[+] Shared data_dir: {shared_data_dir} (inject_grade_feedback={inject_grade_feedback_flag})")
     elif seed_data_dir is not None:
@@ -1783,6 +1863,7 @@ def main():
                 retry_on_timeout=retry_on_timeout,
                 compaction_pressure_only=compaction_pressure_only,
                 compaction_min_iterations=compaction_min_iterations,
+                reasoning_budget_tokens=reasoning_budget_tokens,
             )
             if shared_data_dir is not None:
                 task_kwargs["shared_data_dir"] = shared_data_dir
@@ -1874,6 +1955,8 @@ def main():
             "exclude_quarantined": exclude_quarantined,
             "compaction_pressure_only": compaction_pressure_only,
             "compaction_min_iterations": compaction_min_iterations,
+            "reasoning_budget_tokens": eff_reasoning_budget,
+            "reasoning_budget_tokens_explicit": reasoning_budget_tokens,
             "system1": {
                 **system1_cfg,
                 "healthz": healthz_info,

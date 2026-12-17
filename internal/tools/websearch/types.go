@@ -9,8 +9,12 @@ import (
 )
 
 const (
-	// ProviderTavily is the primary Tavily search provider name.
+	// ProviderExa is the Exa search provider name.
+	ProviderExa = "exa"
+	// ProviderTavily is the Tavily search provider name.
 	ProviderTavily = "tavily"
+	// ProviderParallel is the Parallel search provider name.
+	ProviderParallel = "parallel"
 	// ProviderSearXNG is the optional self-hosted SearXNG JSON provider name.
 	ProviderSearXNG = "searxng"
 	// ProviderWikipedia is the Wikipedia Action API fallback provider name.
@@ -27,7 +31,7 @@ const (
 	MaxAllowedResults = 20
 
 	// DefaultOverallTimeout bounds the total time spent across the fallback chain.
-	DefaultOverallTimeout = 20 * time.Second
+	DefaultOverallTimeout = 24 * time.Second
 	// DefaultProviderTimeout bounds a single provider attempt.
 	DefaultProviderTimeout = 8 * time.Second
 

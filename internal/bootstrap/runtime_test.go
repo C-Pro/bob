@@ -249,10 +249,26 @@ func TestNew_CreatesRequiredDirectories(t *testing.T) {
 }
 
 func TestBuildWebSearchService_ProviderSelectionAndOrder(t *testing.T) {
-	t.Run("default_chain_skips_unconfigured_tavily_and_searxng", func(t *testing.T) {
+	t.Run("default_chain_skips_unconfigured_providers", func(t *testing.T) {
 		cfg := config.Defaults()
 		svc := buildWebSearchService(cfg, nil, nil)
 		assert.Equal(t, []string{"wikipedia"}, svc.ProviderNames())
+	})
+
+	t.Run("default_chain_with_exa_tavily_parallel_configured", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DataDir = t.TempDir()
+		cfg.OpenAIAPIKey = "test-key"
+		cfg.EmbeddingModel = "none"
+		cfg.SandboxEnabled = false
+		cfg.ExaAPIKey = "exa-key"
+		cfg.TavilyAPIKey = "tvly-key"
+		cfg.ParallelAPIKey = "par-key"
+
+		rt, err := New(cfg, Options{EnableSandbox: new(bool)})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+		assert.Equal(t, []string{"exa", "tavily", "parallel", "wikipedia"}, rt.WebSearchService.ProviderNames())
 	})
 
 	t.Run("preserves_configured_order_with_searxng_and_tavily", func(t *testing.T) {

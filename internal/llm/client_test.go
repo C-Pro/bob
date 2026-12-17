@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -958,6 +959,119 @@ func TestGeminiTransport_ReasoningNormalization(t *testing.T) {
 	require.Len(t, resp.Choices, 1)
 	assert.Equal(t, "Let's think carefully step by step.", resp.Choices[0].Message.ReasoningContent)
 	assert.Equal(t, "Hello world", resp.Choices[0].Message.Content)
+}
+
+func TestGeminiTransport_ReasoningBudgetInjection(t *testing.T) {
+	var captured []map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		var m map[string]interface{}
+		require.NoError(t, json.Unmarshal(bodyBytes, &m))
+		captured = append(captured, m)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-budget",
+			"object":"chat.completion",
+			"created":1234567890,
+			"model":"qwen4",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+		}`))
+	}))
+	defer server.Close()
+
+	t.Run("qwen4 defaults to 1024 when unset and skips on reasoning_effort none", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:  "test-key",
+			OpenAIModel:   "qwen4-35B-A3B",
+			OpenAIBaseURL: server.URL,
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Normal"}},
+		})
+		require.NoError(t, err)
+
+		_, err = client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:           "qwen4-35B-A3B",
+			ReasoningEffort: "none",
+			Messages:        []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Compact"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 2)
+		assert.Equal(t, float64(1024), captured[0]["reasoning_budget_tokens"])
+		_, hasBudgetOnNoReasoning := captured[1]["reasoning_budget_tokens"]
+		assert.False(t, hasBudgetOnNoReasoning)
+		assert.Equal(t, "none", captured[1]["reasoning_effort"])
+	})
+
+	t.Run("qwen4 explicit zero disables injection", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:               "test-key",
+			OpenAIModel:                "qwen4-35B-A3B",
+			OpenAIBaseURL:              server.URL,
+			LLMReasoningBudgetTokens:   0,
+			LLMReasoningBudgetExplicit: true,
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Normal"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 1)
+		_, exists := captured[0]["reasoning_budget_tokens"]
+		assert.False(t, exists)
+	})
+
+	t.Run("qwen4 explicit 512 overrides default", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:               "test-key",
+			OpenAIModel:                "qwen4-35B-A3B",
+			OpenAIBaseURL:              server.URL,
+			LLMReasoningBudgetTokens:   512,
+			LLMReasoningBudgetExplicit: true,
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Normal"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 1)
+		assert.Equal(t, float64(512), captured[0]["reasoning_budget_tokens"])
+	})
+
+	t.Run("non-qwen4 unset does not inject", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:  "test-key",
+			OpenAIModel:   "Qwen3.6-35B-A3B-MTP-GGUF",
+			OpenAIBaseURL: server.URL,
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "Qwen3.6-35B-A3B-MTP-GGUF",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Normal"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 1)
+		_, exists := captured[0]["reasoning_budget_tokens"]
+		assert.False(t, exists)
+	})
 }
 
 type mockStopperExecutor struct {

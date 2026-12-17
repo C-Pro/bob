@@ -4,12 +4,18 @@ llm:
   model: "Qwen3.6-35B-A3B-MTP-GGUF"
   first_byte_timeout: "5m"
   request_timeout: "10m"
+  # reasoning_budget_tokens: 0 # Optional per-call thinking token cap (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
 
 web:
-  # Tavily API key for live web search tools (e.g. FRAMES benchmark)
-  # Reads from TAVILY_API_KEY environment variable if not specified here.
+  # API keys for live web search tools (e.g. FRAMES benchmark)
+  # Reads from EXA_API_KEY / TAVILY_API_KEY / PARALLEL_API_KEY environment variables if not specified here.
+  exa_api_key: ""
+  exa_base_url: "https://api.exa.ai"
   tavily_api_key: ""
   tavily_base_url: "https://api.tavily.com"
+  parallel_api_key: ""
+  parallel_base_url: "https://api.parallel.ai"
+  # web_search_providers: ["exa", "tavily", "parallel", "searxng", "wikipedia"]
 
 data_dir: "~/.local/share/bob"
 
