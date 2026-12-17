@@ -58,7 +58,7 @@ func DefaultCompactionConfig() CompactionConfig {
 		MinIterations:      10,
 		IntervalIterations: 3,
 		TailIterations:     1,
-		SoftThresholdBytes: 65536,
+		SoftThresholdBytes: 131072,
 		HardThresholdBytes: 262144,
 		ProbeTimeout:       config.DefaultCompactionProbeTimeout,
 		PressureOnly:       true,
@@ -77,7 +77,7 @@ func (c CompactionConfig) normalized() CompactionConfig {
 		out.TailIterations = 1
 	}
 	if out.SoftThresholdBytes <= 0 {
-		out.SoftThresholdBytes = 65536
+		out.SoftThresholdBytes = 131072
 	}
 	if out.HardThresholdBytes <= 0 {
 		out.HardThresholdBytes = 262144
@@ -750,6 +750,7 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 	req := openai.ChatCompletionRequest{
 		Model:               input.Model,
 		MaxCompletionTokens: maxProbeCompletionToks,
+		ReasoningEffort:     "none",
 		Messages: []openai.ChatCompletionMessage{
 			{
 				Role:    openai.ChatMessageRoleSystem,
@@ -763,6 +764,11 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 	}
 
 	resp, err := client.CreateChatCompletion(ctx, req)
+	if err != nil && isUnsupportedReasoningEffortError(err) {
+		slog.Debug("compaction backend rejected reasoning_effort=none; retrying without reasoning_effort", "model", input.Model, "error", err)
+		req.ReasoningEffort = ""
+		resp, err = client.CreateChatCompletion(llm.WithSkipReasoningBudget(ctx), req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -788,6 +794,31 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 		aliases.remapStateSourceStepIDs(result.State)
 	}
 	return &result, nil
+}
+
+func isUnsupportedReasoningEffortError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) && (apiErr.HTTPStatusCode == 400 || apiErr.HTTPStatusCode == 422) {
+		if apiErr.Param != nil && strings.EqualFold(strings.TrimSpace(*apiErr.Param), "reasoning_effort") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(apiErr.Message), "reasoning_effort") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "reasoning_effort") {
+		return false
+	}
+	for _, marker := range []string{"400", "422", "unsupported", "unknown", "unrecognized", "invalid", "not allowed", "unexpected", "extra inputs"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func renderFullCompactionPromptWithAliases(input CompactionProbeInput) (string, compactionStepAliases) {

@@ -617,11 +617,43 @@ system1:
 		assert.Equal(t, 0, cfg.SystemOneMaxSeqLen)
 		assert.Equal(t, DefaultSystemOneEmbeddingDims, cfg.SystemOneEmbeddingDims)
 		assert.True(t, cfg.SystemOneEmbeddingsEnabled)
-		assert.True(t, cfg.SystemOneCompactionEnabled)
+		assert.False(t, cfg.SystemOneCompactionEnabled)
 		assert.Equal(t, 0.0, cfg.SystemOneCompactionDeferThreshold)
 		assert.Equal(t, DefaultSystemOneLoopGuardMode, cfg.SystemOneLoopGuardMode)
 		assert.True(t, cfg.SystemOneEpisodesEnabled)
 		assert.True(t, cfg.SystemOneFallbackOnError)
+	})
+
+	t.Run("llm reasoning_budget_tokens YAML and validation", func(t *testing.T) {
+		cfgFile := filepath.Join(tempDir, "reasoning_budget.yaml")
+		require.NoError(t, os.WriteFile(cfgFile, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\n  reasoning_budget_tokens: 1024\n"), 0600))
+		cfg, err := LoadFromFile(cfgFile)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.Equal(t, 1024, cfg.LLMReasoningBudgetTokens)
+		assert.True(t, cfg.LLMReasoningBudgetExplicit)
+
+		qwenOmittedFile := filepath.Join(tempDir, "reasoning_budget_qwen4_omitted.yaml")
+		require.NoError(t, os.WriteFile(qwenOmittedFile, []byte("llm:\n  api_key: \"k\"\n  model: \"qwen4-35B-A3B\"\n"), 0600))
+		qwenOmittedCfg, err := LoadFromFile(qwenOmittedFile)
+		require.NoError(t, err)
+		require.NoError(t, qwenOmittedCfg.ValidateCLI())
+		assert.False(t, qwenOmittedCfg.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 1024, qwenOmittedCfg.EffectiveLLMReasoningBudgetTokens(""))
+
+		qwenZeroFile := filepath.Join(tempDir, "reasoning_budget_qwen4_zero.yaml")
+		require.NoError(t, os.WriteFile(qwenZeroFile, []byte("llm:\n  api_key: \"k\"\n  model: \"qwen4-35B-A3B\"\n  reasoning_budget_tokens: 0\n"), 0600))
+		qwenZeroCfg, err := LoadFromFile(qwenZeroFile)
+		require.NoError(t, err)
+		require.NoError(t, qwenZeroCfg.ValidateCLI())
+		assert.True(t, qwenZeroCfg.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 0, qwenZeroCfg.EffectiveLLMReasoningBudgetTokens(""))
+
+		badFile := filepath.Join(tempDir, "reasoning_budget_bad.yaml")
+		require.NoError(t, os.WriteFile(badFile, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\n  reasoning_budget_tokens: -5\n"), 0600))
+		badCfg, err := LoadFromFile(badFile)
+		require.NoError(t, err)
+		assert.ErrorContains(t, badCfg.ValidateCLI(), "invalid llm.reasoning_budget_tokens")
 	})
 
 	t.Run("invalid system1 YAML fields caught by ValidateCLI", func(t *testing.T) {
@@ -761,9 +793,13 @@ llm:
   api_key: "test-key"
   model: "test-model"
 web:
+  exa_api_key: "  exa-123  "
+  exa_base_url: "https://custom.exa.ai/"
   tavily_api_key: "  tvly-123  "
+  parallel_api_key: "  par-123  "
+  parallel_base_url: "https://custom.parallel.ai/"
   searxng_url: "http://127.0.0.1:8088/search-base/"
-  web_search_providers: ["searxng", "wikipedia"]
+  web_search_providers: ["exa", "tavily", "parallel", "searxng", "wikipedia"]
   tavily_quota_cooldown: "1h"
   tavily_rate_limit_cooldown: "2m"
 `
@@ -772,11 +808,43 @@ web:
 		cfg, err := LoadFromFile(f)
 		require.NoError(t, err)
 		require.NoError(t, cfg.ValidateCLI())
+		assert.Equal(t, "exa-123", cfg.ExaAPIKey)
+		assert.Equal(t, "https://custom.exa.ai", cfg.ExaBaseURL)
 		assert.Equal(t, "tvly-123", cfg.TavilyAPIKey)
+		assert.Equal(t, "par-123", cfg.ParallelAPIKey)
+		assert.Equal(t, "https://custom.parallel.ai", cfg.ParallelBaseURL)
 		assert.Equal(t, "http://127.0.0.1:8088/search-base", cfg.SearXNGURL)
-		assert.Equal(t, []string{"searxng", "wikipedia"}, cfg.WebSearchProviders)
+		assert.Equal(t, []string{"exa", "tavily", "parallel", "searxng", "wikipedia"}, cfg.WebSearchProviders)
 		assert.Equal(t, time.Hour, cfg.TavilyQuotaCooldown)
 		assert.Equal(t, 2*time.Minute, cfg.TavilyRateLimitCooldown)
+	})
+
+	t.Run("invalid_exa_or_parallel_base_url_rejected", func(t *testing.T) {
+		yamlExa := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+web:
+  exa_base_url: "ftp://invalid.example.com"
+`
+		fExa := filepath.Join(tempDir, "web_bad_exa.yaml")
+		require.NoError(t, os.WriteFile(fExa, []byte(yamlExa), 0600))
+		cfgExa, err := LoadFromFile(fExa)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgExa.ValidateCLI(), "invalid exa_base_url")
+
+		yamlPar := `
+llm:
+  api_key: "test-key"
+  model: "test-model"
+web:
+  parallel_base_url: "ftp://invalid.example.com"
+`
+		fPar := filepath.Join(tempDir, "web_bad_parallel.yaml")
+		require.NoError(t, os.WriteFile(fPar, []byte(yamlPar), 0600))
+		cfgPar, err := LoadFromFile(fPar)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgPar.ValidateCLI(), "invalid parallel_base_url")
 	})
 
 	t.Run("explicit_empty_providers", func(t *testing.T) {

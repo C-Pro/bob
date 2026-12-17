@@ -27,8 +27,15 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	_ = os.Unsetenv("TOWNHALL_TOOL_MAX_ITERATIONS")
 	_ = os.Unsetenv("DM_TOOL_MAX_ITERATIONS")
 	_ = os.Unsetenv("FSM_RETENTION_DAYS")
+	_ = os.Unsetenv("LLM_REASONING_BUDGET_TOKENS")
+	_ = os.Unsetenv("EXA_API_KEY")
+	_ = os.Unsetenv("EXA_BASE_URL")
 	_ = os.Unsetenv("TAVILY_API_KEY")
 	_ = os.Unsetenv("TAVILY_BASE_URL")
+	_ = os.Unsetenv("PARALLEL_API_KEY")
+	_ = os.Unsetenv("PARALLEL_BASE_URL")
+	_ = os.Unsetenv("SEARXNG_URL")
+	_ = os.Unsetenv("WEB_SEARCH_PROVIDERS")
 	_ = os.Unsetenv("DATA_DIR")
 	_ = os.Unsetenv("EMBEDDING_MODEL")
 	_ = os.Unsetenv("EMBEDDING_PRECISION")
@@ -105,8 +112,13 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, "gemini-3.8-flash", cfg.GeminiModel)
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.OpenAIBaseURL)
 	assert.True(t, cfg.LLMRetryOnTimeout)
+	assert.Equal(t, 0, cfg.LLMReasoningBudgetTokens)
+	assert.Equal(t, "", cfg.ExaAPIKey)
+	assert.Equal(t, DefaultExaBaseURL, cfg.ExaBaseURL)
 	assert.Equal(t, "", cfg.TavilyAPIKey)
 	assert.Equal(t, "https://api.tavily.com", cfg.TavilyBaseURL)
+	assert.Equal(t, "", cfg.ParallelAPIKey)
+	assert.Equal(t, DefaultParallelBaseURL, cfg.ParallelBaseURL)
 	assert.Equal(t, 2, cfg.TownhallMaxParagraphs)
 	assert.Equal(t, 10, cfg.DMMaxParagraphs)
 	assert.Equal(t, 100, cfg.MsgRingBufferSize)
@@ -154,7 +166,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 10, cfg.FSMCompactionMinIterations)
 	assert.Equal(t, 10, cfg.FSMCompactionIntervalIterations)
 	assert.Equal(t, 1, cfg.FSMCompactionTailIterations)
-	assert.Equal(t, 65536, cfg.FSMCompactionSoftThresholdBytes)
+	assert.Equal(t, 131072, cfg.FSMCompactionSoftThresholdBytes)
 	assert.Equal(t, 262144, cfg.FSMCompactionHardThresholdBytes)
 	assert.Equal(t, 5*time.Minute, cfg.FSMCompactionProbeTimeout)
 	assert.True(t, cfg.FSMCompactionPressureOnly)
@@ -166,7 +178,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 0, cfg.SystemOneMaxSeqLen)
 	assert.Equal(t, DefaultSystemOneEmbeddingDims, cfg.SystemOneEmbeddingDims)
 	assert.True(t, cfg.SystemOneEmbeddingsEnabled)
-	assert.True(t, cfg.SystemOneCompactionEnabled)
+	assert.False(t, cfg.SystemOneCompactionEnabled)
 	assert.Equal(t, 0.0, cfg.SystemOneCompactionDeferThreshold)
 	assert.Equal(t, DefaultSystemOneLoopGuardMode, cfg.SystemOneLoopGuardMode)
 	assert.True(t, cfg.SystemOneEpisodesEnabled)
@@ -989,7 +1001,7 @@ func TestFSMCompactionConfig(t *testing.T) {
 		assert.Equal(t, 10, cfg.FSMCompactionMinIterations)
 		assert.Equal(t, 10, cfg.FSMCompactionIntervalIterations)
 		assert.Equal(t, 1, cfg.FSMCompactionTailIterations)
-		assert.Equal(t, 65536, cfg.FSMCompactionSoftThresholdBytes)
+		assert.Equal(t, 131072, cfg.FSMCompactionSoftThresholdBytes)
 		assert.Equal(t, 262144, cfg.FSMCompactionHardThresholdBytes)
 
 		cfg.FSMCompactionSoftThresholdBytes = 100000
@@ -1028,7 +1040,66 @@ func TestLoadFromEnvSystemOne(t *testing.T) {
 		assert.Equal(t, "shadow", cfg.SystemOneLoopGuardMode)
 		assert.False(t, cfg.SystemOneEpisodesEnabled)
 		assert.False(t, cfg.SystemOneFallbackOnError)
+		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "1024")
+		cfg, err = LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, 1024, cfg.LLMReasoningBudgetTokens)
 		require.NoError(t, cfg.Validate(false))
+	})
+
+	t.Run("invalid LLM_REASONING_BUDGET_TOKENS", func(t *testing.T) {
+		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "-1")
+		_, err := LoadFromEnv()
+		assert.ErrorContains(t, err, "LLM_REASONING_BUDGET_TOKENS")
+	})
+
+	t.Run("Qwen4 default reasoning budget and explicit zero override", func(t *testing.T) {
+		modelCases := []struct {
+			model string
+			want  bool
+		}{
+			{model: "qwen4", want: true},
+			{model: "qwen4-35B-A3B", want: true},
+			{model: "Qwen4-35B-A3B-GGUF-UD-IQ4_XS", want: true},
+			{model: "openrouter/qwen/qwen-4-35b", want: true},
+			{model: "qwen_4_instruct", want: true},
+			{model: "qwen40", want: false},
+			{model: "myqwen4test", want: false},
+			{model: "foo-qwen4bar", want: false},
+			{model: "Qwen3.6-35B-A3B-MTP-GGUF", want: false},
+			{model: "gemini-2.5-flash", want: false},
+		}
+		for _, tc := range modelCases {
+			assert.Equal(t, tc.want, IsQwen4Model(tc.model), "model=%q", tc.model)
+		}
+
+		// Single canonical helper resolves request model overrides, explicit zero, and defaults.
+		assert.Equal(t, 1024, ResolveReasoningBudgetTokens(0, false, "qwen4-35B-A3B", "gemini-2.5-flash"))
+		assert.Equal(t, 0, ResolveReasoningBudgetTokens(0, false, "Qwen3.6-35B-A3B-MTP-GGUF", "qwen4-35B-A3B"))
+		assert.Equal(t, 0, ResolveReasoningBudgetTokens(0, true, "qwen4-35B-A3B", "qwen4-35B-A3B"))
+		assert.Equal(t, 512, ResolveReasoningBudgetTokens(512, true, "qwen4-35B-A3B", ""))
+
+		t.Setenv("OPENAI_API_KEY", "test-key")
+		t.Setenv("OPENAI_MODEL", "qwen4-35B-A3B")
+		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "")
+		cfgUnset, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.False(t, cfgUnset.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 1024, cfgUnset.EffectiveLLMReasoningBudgetTokens(""))
+		assert.Equal(t, 0, cfgUnset.EffectiveLLMReasoningBudgetTokens("Qwen3.6-35B-A3B-MTP-GGUF"))
+		assert.Equal(t, 0, cfgUnset.EffectiveLLMReasoningBudgetTokens("qwen40"))
+
+		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "0")
+		cfgExplicitZero, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.True(t, cfgExplicitZero.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 0, cfgExplicitZero.EffectiveLLMReasoningBudgetTokens(""))
+
+		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "512")
+		cfgExplicit512, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.True(t, cfgExplicit512.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 512, cfgExplicit512.EffectiveLLMReasoningBudgetTokens(""))
 	})
 
 	t.Run("invalid SYSTEM1_TIMEOUT", func(t *testing.T) {
@@ -1364,24 +1435,44 @@ func TestWebSearchConfigEnvAndValidation(t *testing.T) {
 		cfg := Defaults()
 		require.NoError(t, cfg.Validate(false))
 		assert.Equal(t, DefaultWebSearchProviders, cfg.WebSearchProviders)
+		assert.Equal(t, []string{WebSearchProviderExa, WebSearchProviderTavily, WebSearchProviderParallel, WebSearchProviderSearXNG, WebSearchProviderWikipedia}, cfg.WebSearchProviders)
+		assert.Equal(t, DefaultExaBaseURL, cfg.ExaBaseURL)
+		assert.Equal(t, DefaultParallelBaseURL, cfg.ParallelBaseURL)
 		assert.Equal(t, DefaultTavilyQuotaCooldown, cfg.TavilyQuotaCooldown)
 		assert.Equal(t, DefaultTavilyRateLimitCooldown, cfg.TavilyRateLimitCooldown)
 		assert.Empty(t, cfg.SearXNGURL)
 	})
 
 	t.Run("env_overrides", func(t *testing.T) {
+		t.Setenv("EXA_API_KEY", "exa-test-key")
+		t.Setenv("EXA_BASE_URL", "https://custom.exa.ai/")
+		t.Setenv("PARALLEL_API_KEY", "parallel-test-key")
+		t.Setenv("PARALLEL_BASE_URL", "https://custom.parallel.ai/")
 		t.Setenv("SEARXNG_URL", "http://127.0.0.1:8088/sub/")
-		t.Setenv("WEB_SEARCH_PROVIDERS", "searxng, wikipedia")
+		t.Setenv("WEB_SEARCH_PROVIDERS", "exa, tavily, parallel, wikipedia")
 		t.Setenv("TAVILY_QUOTA_COOLDOWN", "45m")
 		t.Setenv("TAVILY_RATE_LIMIT_COOLDOWN", "90s")
 
 		cfg, err := LoadFromEnv()
 		require.NoError(t, err)
 		require.NoError(t, cfg.Validate(false))
+		assert.Equal(t, "exa-test-key", cfg.ExaAPIKey)
+		assert.Equal(t, "https://custom.exa.ai", cfg.ExaBaseURL)
+		assert.Equal(t, "parallel-test-key", cfg.ParallelAPIKey)
+		assert.Equal(t, "https://custom.parallel.ai", cfg.ParallelBaseURL)
 		assert.Equal(t, "http://127.0.0.1:8088/sub", cfg.SearXNGURL)
-		assert.Equal(t, []string{"searxng", "wikipedia"}, cfg.WebSearchProviders)
+		assert.Equal(t, []string{"exa", "tavily", "parallel", "wikipedia"}, cfg.WebSearchProviders)
 		assert.Equal(t, 45*time.Minute, cfg.TavilyQuotaCooldown)
 		assert.Equal(t, 90*time.Second, cfg.TavilyRateLimitCooldown)
+		assert.Equal(t, []string{"exa", "parallel", "wikipedia"}, cfg.UsableWebSearchProviders())
+	})
+
+	t.Run("usable_providers_default_chain_order", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.ExaAPIKey = "exa-k"
+		cfg.TavilyAPIKey = "tavily-k"
+		cfg.ParallelAPIKey = "parallel-k"
+		assert.Equal(t, []string{"exa", "tavily", "parallel", "wikipedia"}, cfg.UsableWebSearchProviders())
 	})
 
 	t.Run("env_explicit_empty_providers", func(t *testing.T) {
@@ -1398,6 +1489,16 @@ func TestWebSearchConfigEnvAndValidation(t *testing.T) {
 			mutate func(*Config)
 			errSub string
 		}{
+			{
+				name:   "invalid exa_base_url scheme",
+				mutate: func(c *Config) { c.ExaBaseURL = "ftp://exa.example.com" },
+				errSub: "invalid exa_base_url",
+			},
+			{
+				name:   "invalid parallel_base_url scheme",
+				mutate: func(c *Config) { c.ParallelBaseURL = "ftp://parallel.example.com" },
+				errSub: "invalid parallel_base_url",
+			},
 			{
 				name:   "invalid searxng scheme",
 				mutate: func(c *Config) { c.SearXNGURL = "ftp://example.com" },

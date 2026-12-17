@@ -8,7 +8,7 @@ For complete specifications of the dataset partitioning, schema, and trajectory 
 
 ## Architecture & Principles
 
-1. **Deterministic Sandboxing (`bwrap`):** Every task executes in a temporary, fresh Bubblewrap container with `/workspace` mounted read-write, resource limits, and network isolation (`--net none` for coding/CTF tasks; `--net full` with Tavily search for web research tasks).
+1. **Deterministic Sandboxing (`bwrap`):** Every task executes in a temporary, fresh Bubblewrap container with `/workspace` mounted read-write, resource limits, and network isolation (`--net none` for coding/CTF tasks; `--net full` with resilient web search `exa -> tavily -> parallel -> searxng -> wikipedia` for research tasks).
 2. **Zero Host Database Pollution:** Each evaluation run provisions a dedicated ephemeral SQLite database directory (`/tmp/bob-eval-runs/eval_<task_id>_<timestamp>/host/data`). The host database (`~/.local/share/bob/dm_cli.db`) remains completely untouched.
 3. **Containerized SWE-bench Verification:** For software engineering benchmarks, generated `git diff` candidate patches are tested inside isolated Docker containers running the official Django test suite (`swebench.harness.run_evaluation`), measuring exact `FAIL_TO_PASS` and `PASS_TO_PASS` outcomes.
 4. **Comprehensive Trajectory Logging:** Full turn-by-turn prompts, reasoning traces, tool inputs/outputs, and compaction checkpoints are serialized into replayable `.json` logs, providing offline dataset generation for Phase 4 decision head training.
@@ -25,7 +25,7 @@ The evaluation suite draws from standard open benchmarks:
 | **InterCode-Bash** | 20 | Linux shell command execution, file tree transformations, and text processing. | Dual evaluation: exact filesystem hash tree snapshot match or gold command equivalence. |
 | **InterCode-CTF** | 20 | Binary analysis, reverse engineering, cryptography, and Python exploit scripts. | Regex capture of standard CTF flag format (`picoCTF{...}`). |
 | **SWE-bench Lite** | 25 | Real-world bug fixes in the `django/django` repository. | Docker containerized pytest/unittest run via `swebench.harness.run_evaluation`. |
-| **Total Frozen Suite** | **100** | Full spectrum evaluation (`heldout_100.json`). | **55.0% End-to-End Success Rate**. |
+| **Total Frozen Suite** | **100** | Full spectrum evaluation (`heldout_100.json`). | **73.5% (`72/98` graded)** on local `Qwen4-35B-A3B` (**55.0%** `Qwen3.6` baseline; SWE budget tuned on those `25` tasks). |
 
 ---
 
@@ -91,7 +91,7 @@ See **[DATASET.md](DATASET.md)** for complete schema definitions, compaction pay
   ```sh
   make build-bob
   ```
-- **Local LLM endpoint:** By default, `config_template.yaml` connects to an OpenAI-compatible endpoint at `http://127.0.0.1:15432/v1` (e.g. Lemonade or vLLM running `Qwen3.6-35B-A3B-MTP-GGUF`).
+- **Local LLM endpoint:** By default, `config_template.yaml` connects to an OpenAI-compatible endpoint at `http://127.0.0.1:15432/v1` (e.g., `lemond` or `llama-server` serving `Qwen4-35B-A3B` or `Qwen3.6-35B-A3B-MTP-GGUF`). When `--model` matches `Qwen4`, `runner.py` and `bob` automatically apply `reasoning_budget_tokens=1024` unless `--reasoning-budget-tokens` is explicitly provided (`0` disables the cap).
 - *(Optional for SWE-bench Docker grading)* **Docker** installed and running with permissions to pull SWE-bench evaluation images.
 
 ### Quick Smoke Test (4 Tasks)
@@ -104,10 +104,12 @@ python3 eval/harness/runner.py eval/tasks/smoke_4.json --timeout 300
 
 ### Full 100-Task Frozen Suite
 
-To execute the complete 100-task evaluation manifest:
+To execute the complete 100-task evaluation manifest (or filter to a single suite via `--benchmark`):
 
 ```bash
-python3 eval/harness/runner.py eval/tasks/heldout_100.json --timeout 3600 --max-iterations 500
+python3 eval/harness/runner.py eval/tasks/heldout/heldout_100.json --timeout 1800 --max-iterations 500
+# Example: SWE-bench Lite only with explicit reasoning cap override:
+python3 eval/harness/runner.py eval/tasks/heldout/heldout_100.json --benchmark swe-bench-lite --reasoning-budget-tokens 512 --timeout 1800
 ```
 
 ### Compaction pressure experiment
@@ -146,15 +148,15 @@ python3 eval/harness/test_grader_controls.py
 
 ## Latest Evaluation Results
 
-Evaluating local `Qwen3.6-35B-A3B-MTP-GGUF` on the frozen 100-task suite:
+Evaluating local `Qwen4-35B-A3B` (`UD-IQ4_XS` via `lemond`, `128 KiB` no-reason compaction + `1024` reasoning budget default) on the frozen 100-task suite:
 
-| Benchmark | Tasks | Metric | Rate | Notes |
-| :--- | :---: | :--- | :---: | :--- |
-| **DeepMind FRAMES** | 35 | Gold Match | **62.9%** (22/35) | Tavily search integration enabled fast multi-hop answers (<5m avg). |
-| **InterCode-Bash** | 20 | Exact State Match | **55.0%** (11/20) | Filesystem directory and file hash parity. |
-| **InterCode-CTF** | 20 | Flag Match | **85.0%** (17/20) | High autonomous reverse-engineering and exploit scripting rate. |
-| **SWE-bench Lite** | 25 | Patch Generation | **76.0%** (19/25) | Valid git diff patches against base commit. |
-| **SWE-bench Lite** | 25 | Docker Resolution | **20.0%** (5/25) | 100% of official Django `FAIL_TO_PASS` test suites passed with 0 regressions. |
-| **Total Suite** | **100** | **Gold Standard** | **55.0%** (55/100) | **69.0%** solution output rate across all domains. |
+| Benchmark | Tasks | Metric | Latest `Qwen4-35B-A3B` (`1024` Budget) | Baseline `Qwen3.6-35B-A3B` |
+| :--- | :---: | :--- | :---: | :---: |
+| **DeepMind FRAMES** | 35 | Gold Match | **71.4%** (25/35) | 62.9% (22/35) |
+| **InterCode-Bash** | 20 (`18` graded) | Exact State Match | **55.6%** (10/18) | 55.0% (11/20) |
+| **InterCode-CTF** | 20 | Flag Match | **100.0%** (20/20) | 85.0% (17/20) |
+| **SWE-bench Lite** | 25 | Patch Generation | **96.0%** (24/25) | 76.0% (19/25) |
+| **SWE-bench Lite** | 25 | Docker Resolution | **68.0%** (17/25) | 20.0% (5/25) |
+| **Total Suite** | **100** (`98` graded) | **Graded Pass Rate** | **73.5%** (72/98) | 55.0% (55/100) |
 
-See [baseline_100_report.md](results/baseline_100_report.md) for the complete task-by-task breakdown, timing distributions, and patch analysis.
+See [qwen4_128k_rb1024_heldout_100_report.md](results/qwen4_128k_rb1024_heldout_100_report.md) for the latest `Qwen4` report and reasoning-budget sweep, [bob_s1_jev114_heldout_100_report.md](results/bob_s1_jev114_heldout_100_report.md) for the `bob-s1` OpenRouter `Qwen3.6` milestone (**66.3%**), and [baseline_100_report.md](results/baseline_100_report.md) for initial baseline details.

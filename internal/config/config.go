@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,9 @@ const DefaultMaxAttachmentSizeBytes int64 = 25 * 1024 * 1024
 // DefaultCompactionProbeTimeout is the timeout for an LLM compaction probe.
 const DefaultCompactionProbeTimeout = 5 * time.Minute
 
+// DefaultQwen4ReasoningBudgetTokens is the default per-call thinking token cap applied to Qwen4 models when unset.
+const DefaultQwen4ReasoningBudgetTokens = 1024
+
 // System-1 (bob-s1) inference defaults and bounds.
 const (
 	DefaultSystemOneModel         = "bob-s1-0.8b"
@@ -35,12 +39,21 @@ const (
 	MinSystemOneMaxSeqLen         = 256
 	MaxSystemOneMaxSeqLen         = 262144
 
-	// WebSearchProviderTavily is the primary Tavily web search provider.
+	// WebSearchProviderExa is the Exa search provider.
+	WebSearchProviderExa = "exa"
+	// WebSearchProviderTavily is the Tavily web search provider.
 	WebSearchProviderTavily = "tavily"
+	// WebSearchProviderParallel is the Parallel search provider.
+	WebSearchProviderParallel = "parallel"
 	// WebSearchProviderSearXNG is the optional configured SearXNG JSON provider.
 	WebSearchProviderSearXNG = "searxng"
 	// WebSearchProviderWikipedia is the Wikipedia Action API fallback provider.
 	WebSearchProviderWikipedia = "wikipedia"
+
+	// DefaultExaBaseURL is the default base URL for the Exa Search API.
+	DefaultExaBaseURL = "https://api.exa.ai"
+	// DefaultParallelBaseURL is the default base URL for the Parallel Search API.
+	DefaultParallelBaseURL = "https://api.parallel.ai"
 
 	// DefaultTavilyQuotaCooldown is the suspension window after Tavily HTTP 432/433.
 	DefaultTavilyQuotaCooldown = 30 * time.Minute
@@ -59,7 +72,9 @@ const (
 
 // DefaultWebSearchProviders is the default ordered fallback chain for web_search.
 var DefaultWebSearchProviders = []string{
+	WebSearchProviderExa,
 	WebSearchProviderTavily,
+	WebSearchProviderParallel,
 	WebSearchProviderSearXNG,
 	WebSearchProviderWikipedia,
 }
@@ -78,14 +93,20 @@ type Config struct {
 	LLMRequestTimeout                 time.Duration
 	LLMFirstByteTimeout               time.Duration
 	LLMRetryOnTimeout                 bool
+	LLMReasoningBudgetTokens          int
+	LLMReasoningBudgetExplicit        bool
 	TownhallMaxParagraphs             int
 	DMMaxParagraphs                   int
 	MsgRingBufferSize                 int
 	TownhallToolMaxIterations         int
 	DMToolMaxIterations               int
 	FSMRetentionDays                  int
+	ExaAPIKey                         string
+	ExaBaseURL                        string
 	TavilyAPIKey                      string
 	TavilyBaseURL                     string
+	ParallelAPIKey                    string
+	ParallelBaseURL                   string
 	SearXNGURL                        string
 	WebSearchProviders                []string
 	TavilyQuotaCooldown               time.Duration
@@ -211,6 +232,42 @@ func (c *Config) TrajectoryBucket() string {
 	return c.S3Bucket
 }
 
+var qwen4ModelPattern = regexp.MustCompile(`(?:^|[^a-z0-9])qwen[-_]?4(?:$|[^a-z0-9])`)
+
+// IsQwen4Model reports whether the given model identifier refers to a Qwen4 model.
+func IsQwen4Model(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return m != "" && qwen4ModelPattern.MatchString(m)
+}
+
+// ResolveReasoningBudgetTokens computes the effective per-call thinking token cap
+// from an explicit/configured budget and the request or default model name.
+func ResolveReasoningBudgetTokens(configuredBudget int, explicit bool, requestModel, defaultModel string) int {
+	if configuredBudget > 0 || explicit {
+		if configuredBudget < 0 {
+			return 0
+		}
+		return configuredBudget
+	}
+	model := strings.TrimSpace(requestModel)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
+	}
+	if IsQwen4Model(model) {
+		return DefaultQwen4ReasoningBudgetTokens
+	}
+	return 0
+}
+
+// EffectiveLLMReasoningBudgetTokens returns the active per-call reasoning budget
+// for the target model, applying DefaultQwen4ReasoningBudgetTokens when unset on Qwen4.
+func (c *Config) EffectiveLLMReasoningBudgetTokens(model string) int {
+	if c == nil {
+		return 0
+	}
+	return ResolveReasoningBudgetTokens(c.LLMReasoningBudgetTokens, c.LLMReasoningBudgetExplicit, model, c.OpenAIModel)
+}
+
 // SystemOneEnabled reports whether a System-1 inference endpoint is configured.
 func (c *Config) SystemOneEnabled() bool {
 	return c != nil && strings.TrimSpace(c.SystemOneBaseURL) != ""
@@ -296,7 +353,9 @@ func Defaults() *Config {
 		LLMRequestTimeout:                 10 * time.Minute,
 		LLMFirstByteTimeout:               1 * time.Minute,
 		LLMRetryOnTimeout:                 true,
+		ExaBaseURL:                        DefaultExaBaseURL,
 		TavilyBaseURL:                     "https://api.tavily.com",
+		ParallelBaseURL:                   DefaultParallelBaseURL,
 		SearXNGURL:                        "",
 		WebSearchProviders:                append([]string(nil), DefaultWebSearchProviders...),
 		TavilyQuotaCooldown:               DefaultTavilyQuotaCooldown,
@@ -350,7 +409,7 @@ func Defaults() *Config {
 		FSMCompactionMinIterations:        10,
 		FSMCompactionIntervalIterations:   10,
 		FSMCompactionTailIterations:       1,
-		FSMCompactionSoftThresholdBytes:   65536,
+		FSMCompactionSoftThresholdBytes:   131072,
 		FSMCompactionHardThresholdBytes:   262144,
 		FSMCompactionProbeTimeout:         DefaultCompactionProbeTimeout,
 		FSMCompactionPressureOnly:         true,
@@ -361,7 +420,7 @@ func Defaults() *Config {
 		SystemOneMaxSeqLen:                0,
 		SystemOneEmbeddingDims:            DefaultSystemOneEmbeddingDims,
 		SystemOneEmbeddingsEnabled:        true,
-		SystemOneCompactionEnabled:        true,
+		SystemOneCompactionEnabled:        false,
 		SystemOneCompactionDeferThreshold: 0,
 		SystemOneLoopGuardMode:            DefaultSystemOneLoopGuardMode,
 		SystemOneLoopGuardStallThreshold:  0,
@@ -414,9 +473,22 @@ func LoadFromEnv() (*Config, error) {
 	}
 	cfg.LLMRetryOnTimeout = llmRetryOnTimeout
 
+	if rawBudget, ok := os.LookupEnv("LLM_REASONING_BUDGET_TOKENS"); ok && strings.TrimSpace(rawBudget) != "" {
+		cfg.LLMReasoningBudgetExplicit = true
+	}
+	llmReasoningBudget, err := getEnvNonNegIntStrict("LLM_REASONING_BUDGET_TOKENS", cfg.LLMReasoningBudgetTokens)
+	if err != nil {
+		return nil, err
+	}
+	cfg.LLMReasoningBudgetTokens = llmReasoningBudget
+
 	cfg.BotHandle = getEnvOrDefault("BOT_HANDLE", cfg.BotHandle)
+	cfg.ExaAPIKey = strings.TrimSpace(getEnvOrDefault("EXA_API_KEY", ""))
+	cfg.ExaBaseURL = strings.TrimSuffix(getEnvOrDefault("EXA_BASE_URL", cfg.ExaBaseURL), "/")
 	cfg.TavilyAPIKey = strings.TrimSpace(getEnvOrDefault("TAVILY_API_KEY", ""))
 	cfg.TavilyBaseURL = strings.TrimSuffix(getEnvOrDefault("TAVILY_BASE_URL", cfg.TavilyBaseURL), "/")
+	cfg.ParallelAPIKey = strings.TrimSpace(getEnvOrDefault("PARALLEL_API_KEY", ""))
+	cfg.ParallelBaseURL = strings.TrimSuffix(getEnvOrDefault("PARALLEL_BASE_URL", cfg.ParallelBaseURL), "/")
 	cfg.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(os.Getenv("SEARXNG_URL")), "/")
 
 	if rawProviders, ok := os.LookupEnv("WEB_SEARCH_PROVIDERS"); ok {
@@ -891,6 +963,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if c.LLMFirstByteTimeout == 0 {
 		c.LLMFirstByteTimeout = 1 * time.Minute
 	}
+	if c.LLMReasoningBudgetTokens < 0 {
+		return fmt.Errorf("invalid LLM_REASONING_BUDGET_TOKENS: %d", c.LLMReasoningBudgetTokens)
+	}
 	if c.TownhallMaxParagraphs <= 0 {
 		return fmt.Errorf("invalid TOWNHALL_MAX_PARAGRAPHS: %d", c.TownhallMaxParagraphs)
 	}
@@ -964,7 +1039,7 @@ func (c *Config) Validate(requireAPIKey bool) error {
 		c.FSMCompactionTailIterations = 1
 	}
 	if c.FSMCompactionSoftThresholdBytes <= 0 {
-		c.FSMCompactionSoftThresholdBytes = 65536
+		c.FSMCompactionSoftThresholdBytes = 131072
 	}
 	if c.FSMCompactionHardThresholdBytes <= 0 {
 		c.FSMCompactionHardThresholdBytes = 262144
@@ -1084,6 +1159,18 @@ func (c *Config) validateSystemOne() error {
 }
 
 func (c *Config) validateWebSearch() error {
+	if strings.TrimSpace(c.ExaBaseURL) != "" {
+		c.ExaBaseURL = strings.TrimSuffix(strings.TrimSpace(c.ExaBaseURL), "/")
+		if err := validateURL(c.ExaBaseURL); err != nil {
+			return fmt.Errorf("invalid exa_base_url: %w", err)
+		}
+	}
+	if strings.TrimSpace(c.ParallelBaseURL) != "" {
+		c.ParallelBaseURL = strings.TrimSuffix(strings.TrimSpace(c.ParallelBaseURL), "/")
+		if err := validateURL(c.ParallelBaseURL); err != nil {
+			return fmt.Errorf("invalid parallel_base_url: %w", err)
+		}
+	}
 	if strings.TrimSpace(c.SearXNGURL) != "" {
 		c.SearXNGURL = strings.TrimSuffix(strings.TrimSpace(c.SearXNGURL), "/")
 		if err := validateURL(c.SearXNGURL); err != nil {
@@ -1099,9 +1186,9 @@ func (c *Config) validateWebSearch() error {
 		for _, raw := range c.WebSearchProviders {
 			p := strings.ToLower(strings.TrimSpace(raw))
 			switch p {
-			case WebSearchProviderTavily, WebSearchProviderSearXNG, WebSearchProviderWikipedia:
+			case WebSearchProviderExa, WebSearchProviderTavily, WebSearchProviderParallel, WebSearchProviderSearXNG, WebSearchProviderWikipedia:
 			default:
-				return fmt.Errorf("unknown web_search provider %q: allowed values are tavily, searxng, wikipedia", raw)
+				return fmt.Errorf("unknown web_search provider %q: allowed values are exa, tavily, parallel, searxng, wikipedia", raw)
 			}
 			if _, dup := seen[p]; dup {
 				return fmt.Errorf("duplicate web_search provider %q", p)
@@ -1294,8 +1381,16 @@ func (c *Config) UsableWebSearchProviders() []string {
 	for _, raw := range c.WebSearchProviders {
 		p := strings.ToLower(strings.TrimSpace(raw))
 		switch p {
+		case WebSearchProviderExa:
+			if strings.TrimSpace(c.ExaAPIKey) != "" {
+				usable = append(usable, p)
+			}
 		case WebSearchProviderTavily:
 			if strings.TrimSpace(c.TavilyAPIKey) != "" {
+				usable = append(usable, p)
+			}
+		case WebSearchProviderParallel:
+			if strings.TrimSpace(c.ParallelAPIKey) != "" {
 				usable = append(usable, p)
 			}
 		case WebSearchProviderSearXNG:

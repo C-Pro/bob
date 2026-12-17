@@ -27,16 +27,22 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 try:
-    from eval.harness.train_provenance import QUARANTINED_TASK_IDS
+    from eval.harness.train_provenance import (
+        QUARANTINED_TASK_IDS,
+        list_rollout_json_paths,
+    )
 except ImportError:
-    from train_provenance import QUARANTINED_TASK_IDS
+    from train_provenance import (
+        QUARANTINED_TASK_IDS,
+        list_rollout_json_paths,
+    )
 
 BASE_DIR = Path(__file__).parent.resolve()
 REPO_ROOT = BASE_DIR.parent.parent
 BOB_BIN = REPO_ROOT / "bin" / "bob"
-TEMPLATE_CONFIG = BASE_DIR / "config_template.yaml"
 RESULTS_DIR = BASE_DIR.parent / "results"
 ROLLOUTS_DIR = RESULTS_DIR / "rollouts"
 CTF_ASSETS_DIR = BASE_DIR / "ctf_assets"
@@ -831,31 +837,220 @@ def inject_grade_feedback(
     finally:
         conn.close()
 
-def resolve_tavily_key() -> str:
-    k = os.environ.get("TAVILY_API_KEY", "")
+def _parse_scalar_value(raw_val: str) -> str:
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        idx = 1
+        while idx < len(s):
+            ch = s[idx]
+            if q == '"' and ch == "\\" and idx + 1 < len(s):
+                idx += 2
+                continue
+            if ch == q:
+                return s[1:idx]
+            idx += 1
+        return s[1:].strip()
+    for idx, ch in enumerate(s):
+        if ch == "#" and (idx == 0 or s[idx - 1].isspace()):
+            return s[:idx].strip()
+    return s
+
+
+def _parse_yaml_section_field(yaml_text: str, section: str, field: str) -> str:
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(yaml_text) or {}
+        if isinstance(loaded, dict):
+            sec = loaded.get(section)
+            if isinstance(sec, dict) and field in sec and sec[field] is not None:
+                return str(sec[field]).strip()
+            return ""
+    except ImportError:
+        pass
+
+    current_section = None
+    target_prefix = f"{field}:"
+    for raw_line in yaml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if stripped.endswith(":") and not stripped.startswith("-"):
+                current_section = stripped[:-1].strip().strip('"\'')
+            elif ":" in stripped:
+                current_section = stripped.split(":", 1)[0].strip().strip('"\'')
+            continue
+        if current_section == section and stripped.startswith(target_prefix):
+            val = _parse_scalar_value(stripped.split(":", 1)[1])
+            if val:
+                return val
+    return ""
+
+
+def resolve_web_api_key(env_name: str, yaml_field: str, env_file: Path = None, user_cfg: Path = None) -> str:
+    k = os.environ.get(env_name, "").strip()
     if k:
         return k
-    user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
+    if user_cfg is None:
+        user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
     if user_cfg.exists():
         try:
-            for line in user_cfg.read_text().splitlines():
-                if line.strip().startswith("tavily_api_key:"):
-                    cand = line.split(":", 1)[1].strip().strip('\"').strip('\'')
-                    if cand and not cand.startswith("${"):
-                        return cand
+            cand = _parse_yaml_section_field(user_cfg.read_text(), "web", yaml_field)
+            if cand and not cand.startswith("${"):
+                return cand
         except Exception:
             pass
-    env_file = REPO_ROOT / ".env"
+    if env_file is None:
+        env_file = REPO_ROOT / ".env"
     if env_file.exists():
         try:
-            for line in env_file.read_text().splitlines():
-                if line.startswith("TAVILY_API_KEY="):
-                    cand = line.split("=", 1)[1].strip().strip('\"').strip('\'')
+            for raw_line in env_file.read_text().splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key.strip() == env_name:
+                    cand = _parse_scalar_value(val)
                     if cand:
                         return cand
         except Exception:
             pass
     return ""
+
+
+def resolve_tavily_key() -> str:
+    return resolve_web_api_key("TAVILY_API_KEY", "tavily_api_key")
+
+
+def resolve_exa_key() -> str:
+    return resolve_web_api_key("EXA_API_KEY", "exa_api_key")
+
+
+def resolve_parallel_key() -> str:
+    return resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key")
+
+DEFAULT_QWEN4_REASONING_BUDGET_TOKENS = 1024
+_QWEN4_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])qwen[-_]?4(?:$|[^a-z0-9])")
+
+
+def is_qwen4_model(model: Optional[str]) -> bool:
+    m = (model or "").strip().lower()
+    return bool(m and _QWEN4_MODEL_RE.search(m))
+
+
+def filter_tasks_by_benchmark(tasks: list, benchmark_filter_val: Optional[str]) -> list:
+    if benchmark_filter_val is None:
+        return tasks
+    allowed_benchmarks = {b.strip() for b in str(benchmark_filter_val).split(",") if b.strip()}
+    if not allowed_benchmarks:
+        raise ValueError("--benchmark requires at least one benchmark name")
+    available = {str(t.get("benchmark") or "").strip() for t in tasks if str(t.get("benchmark") or "").strip()}
+    unknown = allowed_benchmarks - available
+    if unknown:
+        valid = ", ".join(sorted(available)) if available else "(none)"
+        raise ValueError(f"Unknown --benchmark selection(s): {', '.join(sorted(unknown))}. Valid choices: {valid}")
+    filtered = [t for t in tasks if str(t.get("benchmark") or "").strip() in allowed_benchmarks]
+    if not filtered:
+        raise ValueError(f"No tasks matched --benchmark={benchmark_filter_val}")
+    return filtered
+
+
+def build_run_config_signature(
+    model: str,
+    reasoning_budget_tokens: int,
+    compaction_pressure_only: bool,
+    compaction_min_iterations: int,
+) -> dict:
+    return {
+        "model": model,
+        "reasoning_budget_tokens": int(reasoning_budget_tokens),
+        "compaction_pressure_only": bool(compaction_pressure_only),
+        "compaction_min_iterations": int(compaction_min_iterations),
+        "compaction_soft_threshold_bytes": 131072,
+        "system1_compaction_enabled": False,
+    }
+
+
+def _compare_run_config(existing: dict, expected: dict, source: str, require_all_keys: bool = False) -> None:
+    keys = tuple(expected.keys())
+    if require_all_keys:
+        missing = [k for k in keys if k not in existing or existing[k] is None]
+        if missing:
+            raise ValueError(
+                f"Incompatible --resume configuration vs {source}: missing field(s) {', '.join(missing)}"
+            )
+    mismatches = []
+    for k in keys:
+        if k in existing and existing[k] is not None and existing[k] != expected[k]:
+            mismatches.append(f"{k}: existing={existing[k]!r} != requested={expected[k]!r}")
+    if mismatches:
+        raise ValueError(f"Incompatible --resume configuration vs {source}: {'; '.join(mismatches)}")
+
+
+def validate_resume_batch_metadata(
+    batch_dir: Path,
+    expected_sig: dict,
+    allow_legacy_resume: bool = False,
+) -> bool:
+    batch_verified = False
+    batch_meta_path = batch_dir / "batch_meta.json"
+    if batch_meta_path.exists():
+        try:
+            meta = json.loads(batch_meta_path.read_text())
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {batch_meta_path}: {e}") from e
+        if not isinstance(meta, dict):
+            raise ValueError(f"Cannot resume: invalid {batch_meta_path}")
+        _compare_run_config(meta, expected_sig, str(batch_meta_path), require_all_keys=True)
+        batch_verified = True
+
+    summary_path = batch_dir / "summary.json"
+    if summary_path.exists():
+        try:
+            summ = json.loads(summary_path.read_text())
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {summary_path}: {e}") from e
+        if isinstance(summ, dict):
+            _compare_run_config(summ, expected_sig, str(summary_path), require_all_keys=False)
+            if all(k in summ and summ[k] is not None for k in expected_sig):
+                batch_verified = True
+
+    unverified_rollouts = []
+    for task_path in list_rollout_json_paths(batch_dir):
+        try:
+            rec = json.loads(task_path.read_text())
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {task_path}: {e}") from e
+        if isinstance(rec, dict) and isinstance(rec.get("run_config"), dict):
+            _compare_run_config(rec["run_config"], expected_sig, str(task_path), require_all_keys=True)
+        else:
+            unverified_rollouts.append(task_path.name)
+
+    if unverified_rollouts and not batch_verified and not allow_legacy_resume:
+        sample = ", ".join(unverified_rollouts[:3])
+        raise ValueError(
+            f"Cannot --resume unverifiable legacy rollout(s) ({sample}) without batch_meta.json or run_config; "
+            "pass --allow-legacy-resume to opt in"
+        )
+    return batch_verified
+
+
+def effective_reasoning_budget_tokens(model: Optional[str], explicit_budget: Optional[int]) -> int:
+    if explicit_budget is not None:
+        return int(explicit_budget)
+    if is_qwen4_model(model):
+        return DEFAULT_QWEN4_REASONING_BUDGET_TOKENS
+    return 0
+
 
 def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = None):
     if not model:
@@ -1058,12 +1253,20 @@ def build_config_yaml(
     swe_sandbox_image: str = None,
     compaction_min_iterations: int = 10,
     docker_socket: str = None,
+    exa_key: str = "",
+    parallel_key: str = "",
+    reasoning_budget_tokens: Optional[int] = None,
 ) -> str:
     if compaction_min_iterations < 1:
         raise ValueError("compaction_min_iterations must be positive")
+    if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) < 0:
+        raise ValueError("reasoning_budget_tokens must be >= 0")
     emb_line = ""
     if embedding_model is not None and str(embedding_model).strip() != "":
         emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
+    reasoning_line = ""
+    if reasoning_budget_tokens is not None:
+        reasoning_line = f"  reasoning_budget_tokens: {int(reasoning_budget_tokens)}\n"
     sandbox_runtime = '  default_driver: "bwrap"\n'
     if swe_sandbox_image:
         image = _yaml_quote(swe_sandbox_image)
@@ -1079,10 +1282,15 @@ def build_config_yaml(
 {emb_line}  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
   request_timeout: {_yaml_quote(request_timeout)}
   retry_on_timeout: {json.dumps(retry_on_timeout)}
+{reasoning_line}
 
 web:
+  exa_api_key: {_yaml_quote(exa_key)}
+  exa_base_url: "https://api.exa.ai"
   tavily_api_key: {_yaml_quote(tavily_key)}
   tavily_base_url: "https://api.tavily.com"
+  parallel_api_key: {_yaml_quote(parallel_key)}
+  parallel_base_url: "https://api.parallel.ai"
 
 data_dir: {_yaml_quote(str(data_dir))}
 
@@ -1098,6 +1306,7 @@ sandbox:
 fsm:
   compaction_min_iterations: {compaction_min_iterations}
   compaction_interval_iterations: 10
+  compaction_soft_threshold_bytes: 131072
   compaction_probe_timeout: {_yaml_quote(compaction_probe_timeout)}
   compaction_pressure_only: {json.dumps(compaction_pressure_only)}
 """
@@ -1109,6 +1318,7 @@ system1:
   base_url: {_yaml_quote(system1_cfg["url"])}
   model: {_yaml_quote(system1_cfg.get("model", "bob-s1-0.8b"))}
   timeout: {_yaml_quote(timeout_val)}
+  compaction_enabled: false
   loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "hybrid"))}
   loop_guard_stall_threshold: {system1_cfg.get("loop_guard_stall_threshold", 0.0)}
   fallback_on_error: {fallback_literal}
@@ -1325,7 +1535,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     compaction_pressure_only: bool = True, shared_data_dir: Path = None,
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
                     embedding_model: str = None, swe_sandbox_image: str = None,
-                    compaction_min_iterations: int = 10) -> dict:
+                    compaction_min_iterations: int = 10,
+                    reasoning_budget_tokens: Optional[int] = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1357,7 +1568,9 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
     pre_run_ids, pre_traj_ids = list_db_run_and_traj_ids(db_path)
 
     cfg_file = host_dir / "config.yaml"
+    exa_key = resolve_exa_key()
     tavily_key = resolve_tavily_key()
+    parallel_key = resolve_parallel_key()
     resolved_model, resolved_base_url, resolved_api_key = resolve_llm_config(model, base_url, api_key)
     resolved_s1 = system1_cfg if system1_cfg is not None else resolve_system1_config()
     cfg_content = build_config_yaml(
@@ -1365,6 +1578,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         resolved_base_url=resolved_base_url,
         resolved_model=resolved_model,
         tavily_key=tavily_key,
+        exa_key=exa_key,
+        parallel_key=parallel_key,
         data_dir=data_dir,
         max_iterations=max_iterations,
         system1_cfg=resolved_s1,
@@ -1378,6 +1593,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         embedding_model=embedding_model,
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
         docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
+        reasoning_budget_tokens=reasoning_budget_tokens,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1546,6 +1762,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "grade_feedback_trajectory_id": feedback_traj_id,
             "stdout": stdout_output,
             "stderr": stderr_output,
+            "run_config": build_run_config_signature(
+                resolved_model,
+                effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens),
+                compaction_pressure_only,
+                compaction_min_iterations,
+            ),
             "trajectory": traj
         }
         
@@ -1570,6 +1792,18 @@ def _extract_cli_value(argv: list, flag: str, default=None):
     prefix = f"{flag}="
     for i, arg in enumerate(argv):
         if arg == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return default
+
+
+def _extract_cli_value_strict(argv: list, flag: str, default=None):
+    prefix = f"{flag}="
+    for i, arg in enumerate(argv):
+        if arg == flag:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError(f"{flag} requires a value")
             return argv[i + 1]
         if arg.startswith(prefix):
             return arg[len(prefix):]
@@ -1650,6 +1884,14 @@ def main():
             print(f"[+] Excluded {len(skipped_ids)} quarantined task(s): {', '.join(skipped_ids)}")
         tasks = filtered_tasks
     
+    try:
+        benchmark_filter_val = _extract_cli_value_strict(sys.argv, "--benchmark")
+        if benchmark_filter_val is not None:
+            tasks = filter_tasks_by_benchmark(tasks, benchmark_filter_val)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(2)
+
     limit_val = _extract_cli_value(sys.argv, "--limit")
     if limit_val is not None:
         tasks = tasks[:int(limit_val)]
@@ -1686,6 +1928,18 @@ def main():
         print("Error: --compaction-min-iterations must be a positive integer")
         sys.exit(2)
 
+    try:
+        raw_rb = _extract_cli_value_strict(sys.argv, "--reasoning-budget-tokens")
+        if raw_rb is not None:
+            reasoning_budget_tokens: Optional[int] = int(raw_rb)
+            if reasoning_budget_tokens < 0:
+                raise ValueError
+        else:
+            reasoning_budget_tokens = None
+    except ValueError:
+        print("Error: --reasoning-budget-tokens must be a non-negative integer")
+        sys.exit(2)
+
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
     system1_loop_guard_mode = _extract_cli_value(sys.argv, "--system1-loop-guard-mode")
@@ -1712,8 +1966,10 @@ def main():
     batch_dir.mkdir(parents=True, exist_ok=True)
     
     resolved_model, resolved_base_url, _ = resolve_llm_config(model, base_url, api_key)
+    eff_reasoning_budget = effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens)
+    rb_suffix = " (default)" if reasoning_budget_tokens is None else ""
     print(f"[+] Loaded {len(tasks)} tasks from {manifest_file} (Timeout: {timeout_sec}s, Max iterations: {max_iterations})")
-    print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url})")
+    print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url}, reasoning_budget_tokens={eff_reasoning_budget}{rb_suffix})")
     if shared_data_dir is not None:
         print(f"[+] Shared data_dir: {shared_data_dir} (inject_grade_feedback={inject_grade_feedback_flag})")
     elif seed_data_dir is not None:
@@ -1743,6 +1999,24 @@ def main():
     swe_patch_count = 0
     swe_resolved_count = 0
     resume = "--resume" in sys.argv
+    allow_legacy_resume = "--allow-legacy-resume" in sys.argv
+    run_sig = build_run_config_signature(
+        resolved_model,
+        eff_reasoning_budget,
+        compaction_pressure_only,
+        compaction_min_iterations,
+    )
+    meta_file = batch_dir / "batch_meta.json"
+    batch_verified = False
+    if resume:
+        try:
+            batch_verified = validate_resume_batch_metadata(
+                batch_dir, run_sig, allow_legacy_resume=allow_legacy_resume,
+            )
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(2)
+    meta_file.write_text(json.dumps({**run_sig, "reasoning_budget_tokens_explicit": reasoning_budget_tokens}, indent=2))
     
     for i, t in enumerate(tasks):
         t_id = t.get("task_id") or t.get("instance_id") or f"{t.get('benchmark')}_{i}"
@@ -1751,6 +2025,18 @@ def main():
             try:
                 with open(out_file) as rf:
                     r = json.load(rf)
+            except Exception as e:
+                print(f"[-] Could not read {out_file}: {e}. Re-running task...")
+            else:
+                if isinstance(r, dict) and isinstance(r.get("run_config"), dict):
+                    try:
+                        _compare_run_config(r["run_config"], run_sig, str(out_file), require_all_keys=True)
+                    except ValueError as e:
+                        print(f"Error: {e}")
+                        sys.exit(2)
+                elif not batch_verified and not allow_legacy_resume:
+                    print(f"Error: Cannot --resume unverifiable legacy rollout {out_file}; pass --allow-legacy-resume to opt in")
+                    sys.exit(2)
                 print(f"\n[{i+1}/{len(tasks)}] Resuming {t_id} (already completed)")
                 results.append(r)
                 if r.get("grading_status") == "graded":
@@ -1763,8 +2049,6 @@ def main():
                     if r.get("resolved"):
                         swe_resolved_count += 1
                 continue
-            except Exception as e:
-                print(f"[-] Could not read {out_file}: {e}. Re-running task...")
 
         print(f"\n[{i+1}/{len(tasks)}]")
         try:
@@ -1783,6 +2067,7 @@ def main():
                 retry_on_timeout=retry_on_timeout,
                 compaction_pressure_only=compaction_pressure_only,
                 compaction_min_iterations=compaction_min_iterations,
+                reasoning_budget_tokens=reasoning_budget_tokens,
             )
             if shared_data_dir is not None:
                 task_kwargs["shared_data_dir"] = shared_data_dir
@@ -1874,6 +2159,10 @@ def main():
             "exclude_quarantined": exclude_quarantined,
             "compaction_pressure_only": compaction_pressure_only,
             "compaction_min_iterations": compaction_min_iterations,
+            "compaction_soft_threshold_bytes": run_sig["compaction_soft_threshold_bytes"],
+            "system1_compaction_enabled": run_sig["system1_compaction_enabled"],
+            "reasoning_budget_tokens": eff_reasoning_budget,
+            "reasoning_budget_tokens_explicit": reasoning_budget_tokens,
             "system1": {
                 **system1_cfg,
                 "healthz": healthz_info,

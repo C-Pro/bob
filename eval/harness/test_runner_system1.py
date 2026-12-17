@@ -105,8 +105,33 @@ class RunnerSystemOneTest(unittest.TestCase):
             yaml_no_s1 = runner.build_config_yaml(
                 "dummy", "http://127.0.0.1:15432/v1", "Qwen3.6", "", data_dir, 30,
                 system1_cfg=runner.resolve_system1_config(),
+                exa_key="exa-dummy",
+                parallel_key="parallel-dummy",
             )
             self.assertNotIn("system1:", yaml_no_s1)
+            self.assertIn('exa_api_key: "exa-dummy"', yaml_no_s1)
+            self.assertIn('parallel_api_key: "parallel-dummy"', yaml_no_s1)
+
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                'export EXA_API_KEY="exa-from-env"\nPARALLEL_API_KEY=\'par-from-env\'\n',
+                encoding="utf-8",
+            )
+            missing_cfg = Path(tmp) / "missing.yaml"
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "exa-from-env",
+                )
+                self.assertEqual(
+                    runner.resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "par-from-env",
+                )
+            with mock.patch.dict(os.environ, {"EXA_API_KEY": "exa-override"}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_path, user_cfg=missing_cfg),
+                    "exa-override",
+                )
 
             s1_cfg = runner.resolve_system1_config(
                 system1_url="http://127.0.0.1:8090/v1",
@@ -144,12 +169,237 @@ class RunnerSystemOneTest(unittest.TestCase):
 
         local_yaml = runner.build_config_yaml(
             *args, retry_on_timeout=False, compaction_probe_timeout="12m", compaction_pressure_only=False,
-            compaction_min_iterations=3,
+            compaction_min_iterations=3, reasoning_budget_tokens=1024,
         )
         self.assertIn("  retry_on_timeout: false\n", local_yaml)
+        self.assertIn("  reasoning_budget_tokens: 1024\n", local_yaml)
+        self.assertIn("  compaction_soft_threshold_bytes: 131072\n", local_yaml)
         self.assertIn('  compaction_probe_timeout: "12m"\n', local_yaml)
         self.assertIn("  compaction_pressure_only: false\n", local_yaml)
         self.assertIn("  compaction_min_iterations: 3\n", local_yaml)
+        self.assertNotIn("reasoning_budget_tokens:", default_yaml)
+
+        zero_yaml = runner.build_config_yaml(*args, reasoning_budget_tokens=0)
+        self.assertIn("  reasoning_budget_tokens: 0\n", zero_yaml)
+
+        self.assertEqual(runner.effective_reasoning_budget_tokens("qwen4-35B-A3B", None), 1024)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("qwen4-35B-A3B", 0), 0)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("openrouter/qwen/qwen-4-35b", None), 1024)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("qwen40", None), 0)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("myqwen4test", None), 0)
+        self.assertEqual(runner.effective_reasoning_budget_tokens("Qwen3.6", None), 0)
+
+    def test_benchmark_filter_validation(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
+        tasks = [
+            {"task_id": "t1", "benchmark": "frames"},
+            {"task_id": "t2", "benchmark": "swe-bench-lite"},
+            {"task_id": "t3", "benchmark": "intercode-ctf"},
+        ]
+        self.assertEqual(len(runner.filter_tasks_by_benchmark(tasks, "swe-bench-lite")), 1)
+        self.assertEqual(len(runner.filter_tasks_by_benchmark(tasks, "frames, intercode-ctf")), 2)
+        with self.assertRaises(ValueError):
+            runner.filter_tasks_by_benchmark(tasks, "swe-bench")
+        with self.assertRaises(ValueError):
+            runner.filter_tasks_by_benchmark(tasks, "frames,invalid-suite")
+        with self.assertRaises(ValueError):
+            runner.filter_tasks_by_benchmark(tasks, " , ")
+
+        # Trailing bare --benchmark or --reasoning-budget-tokens must fail cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text(json.dumps(tasks))
+            for bad_flag in ("--benchmark", "--reasoning-budget-tokens"):
+                with (
+                    mock.patch.object(runner.sys, "argv", ["runner.py", str(manifest), bad_flag]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        runner.main()
+                    self.assertEqual(ctx.exception.code, 2)
+
+    def test_resolve_web_api_key_parsing_and_precedence(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            cfg_file = tmp_path / "config.yaml"
+
+            env_file.write_text(
+                '# comment\n'
+                'export EXA_API_KEY="exa#quoted" # trailing comment\n'
+                'PARALLEL_API_KEY=par_plain # inline comment\n'
+                "TAVILY_API_KEY='tav#single'\n"
+            )
+            # Include decoy key under unrelated llm section before web section.
+            cfg_file.write_text(
+                "llm:\n"
+                "  exa_api_key: decoy-from-llm\n"
+                "web:\n"
+                '  exa_api_key: "yaml#exa" # comment\n'
+            )
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_file, user_cfg=cfg_file),
+                    "yaml#exa",
+                )
+                self.assertEqual(
+                    runner.resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key", env_file=env_file, user_cfg=cfg_file),
+                    "par_plain",
+                )
+                self.assertEqual(
+                    runner.resolve_web_api_key("TAVILY_API_KEY", "tavily_api_key", env_file=env_file, user_cfg=cfg_file),
+                    "tav#single",
+                )
+
+            with mock.patch.dict(os.environ, {"EXA_API_KEY": "env-wins"}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_file, user_cfg=cfg_file),
+                    "env-wins",
+                )
+
+            # Verify matching YAML key in non-web section is ignored.
+            cfg_file.write_text("llm:\n  exa_api_key: decoy-from-llm\nweb:\n  tavily_api_key: t\n")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.resolve_web_api_key("EXA_API_KEY", "exa_api_key", env_file=env_file, user_cfg=cfg_file),
+                    "exa#quoted",
+                )
+
+    def test_resume_rejects_incompatible_budget_or_model(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            manifest = tmp_path / "manifest.json"
+            manifest.write_text(json.dumps([{"task_id": "t1", "benchmark": "frames"}]))
+            out_dir = tmp_path / "out"
+            out_dir.mkdir()
+            (out_dir / "t1.json").write_text(json.dumps({
+                "task_id": "t1",
+                "benchmark": "frames",
+                "grading_status": "graded",
+                "benchmark_reward": 1.0,
+                "run_config": {
+                    "model": "qwen4-35B-A3B",
+                    "reasoning_budget_tokens": 512,
+                    "compaction_pressure_only": True,
+                    "compaction_min_iterations": 10,
+                    "compaction_soft_threshold_bytes": 131072,
+                    "system1_compaction_enabled": False,
+                },
+            }))
+
+            # Mismatched reasoning budget (default 1024 vs recorded 512) must fail.
+            argv_mismatch_rb = ["runner.py", str(manifest), "--output-dir", str(out_dir), "--model", "qwen4-35B-A3B", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_mismatch_rb),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(runner, "run_single_task") as run_task,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+                run_task.assert_not_called()
+
+            # Explicit zero vs recorded 512 must also fail.
+            argv_zero = ["runner.py", str(manifest), "--output-dir", str(out_dir), "--model", "qwen4-35B-A3B", "--reasoning-budget-tokens", "0", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_zero),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            # Matching explicit 512 resumes cleanly without re-running t1.
+            argv_ok = ["runner.py", str(manifest), "--output-dir", str(out_dir), "--model", "qwen4-35B-A3B", "--reasoning-budget-tokens", "512", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_ok),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(runner, "run_single_task") as run_task,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                runner.main()
+                run_task.assert_not_called()
+
+            # Changed model vs batch_meta.json must fail.
+            argv_model = ["runner.py", str(manifest), "--output-dir", str(out_dir), "--model", "Qwen3.6", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_model),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            # Different compaction_soft_threshold_bytes or system1_compaction_enabled must fail.
+            (out_dir / "t1.json").write_text(json.dumps({
+                "task_id": "t1",
+                "benchmark": "frames",
+                "grading_status": "graded",
+                "benchmark_reward": 1.0,
+                "run_config": {
+                    "model": "qwen4-35B-A3B",
+                    "reasoning_budget_tokens": 512,
+                    "compaction_pressure_only": True,
+                    "compaction_min_iterations": 10,
+                    "compaction_soft_threshold_bytes": 65536,
+                    "system1_compaction_enabled": True,
+                },
+            }))
+            (out_dir / "batch_meta.json").unlink()
+            with (
+                mock.patch.object(runner.sys, "argv", argv_ok),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            # Legacy rollout without run_config or batch_meta.json must fail unless --allow-legacy-resume is passed.
+            legacy_dir = tmp_path / "legacy_out"
+            legacy_dir.mkdir()
+            (legacy_dir / "t1.json").write_text(json.dumps({
+                "task_id": "t1",
+                "benchmark": "frames",
+                "grading_status": "graded",
+                "benchmark_reward": 1.0,
+            }))
+            argv_legacy = ["runner.py", str(manifest), "--output-dir", str(legacy_dir), "--model", "qwen4-35B-A3B", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_legacy),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            with (
+                mock.patch.object(runner.sys, "argv", [*argv_legacy, "--allow-legacy-resume"]),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(runner, "run_single_task") as run_task,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                runner.main()
+                run_task.assert_not_called()
 
     def test_swe_actor_image_config_is_opt_in_and_allowlisted(self):
         args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)

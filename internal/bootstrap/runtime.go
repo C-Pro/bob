@@ -473,15 +473,40 @@ func buildWebSearchService(cfg *config.Config, tavilyClient *tavily.Client, http
 		// explicitly configured keyed/self-hosted providers instead of reaching live public fallbacks.
 		// Production/CLI configs loaded via Defaults(), LoadFromEnv(), LoadFromFile(), or Validate()
 		// populate WebSearchProviders explicitly.
-		providerNames = []string{config.WebSearchProviderTavily, config.WebSearchProviderSearXNG}
+		providerNames = []string{
+			config.WebSearchProviderExa,
+			config.WebSearchProviderTavily,
+			config.WebSearchProviderParallel,
+			config.WebSearchProviderSearXNG,
+		}
 	}
 
 	providers := make([]websearch.SearchProvider, 0, len(providerNames))
 	for _, rawName := range providerNames {
 		switch strings.ToLower(strings.TrimSpace(rawName)) {
+		case config.WebSearchProviderExa:
+			if apiKey := strings.TrimSpace(cfg.ExaAPIKey); apiKey != "" {
+				providers = append(providers, websearch.NewExaProvider(websearch.ExaConfig{
+					APIKey:            apiKey,
+					BaseURL:           cfg.ExaBaseURL,
+					HTTPClient:        httpClient,
+					QuotaCooldown:     cfg.TavilyQuotaCooldown,
+					RateLimitCooldown: cfg.TavilyRateLimitCooldown,
+				}))
+			}
 		case config.WebSearchProviderTavily:
 			if tavilyClient != nil {
 				providers = append(providers, websearch.NewTavilyProvider(tavilyClient, websearch.TavilyProviderConfig{
+					QuotaCooldown:     cfg.TavilyQuotaCooldown,
+					RateLimitCooldown: cfg.TavilyRateLimitCooldown,
+				}))
+			}
+		case config.WebSearchProviderParallel:
+			if apiKey := strings.TrimSpace(cfg.ParallelAPIKey); apiKey != "" {
+				providers = append(providers, websearch.NewParallelProvider(websearch.ParallelConfig{
+					APIKey:            apiKey,
+					BaseURL:           cfg.ParallelBaseURL,
+					HTTPClient:        httpClient,
 					QuotaCooldown:     cfg.TavilyQuotaCooldown,
 					RateLimitCooldown: cfg.TavilyRateLimitCooldown,
 				}))

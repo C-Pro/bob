@@ -44,7 +44,7 @@ Both splits draw from four standard benchmark suites representing diverse autono
 
 | Benchmark | Held-Out Count | Train Pool Count | Total Pool | Problem Class & Execution Environment | Metric & Verification |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **DeepMind FRAMES** | 35 | 65 | 100 | Multi-hop reasoning, live web retrieval, tabular analysis, and temporal QA. Network enabled with Tavily search. | Exact normalized match against gold answer strings. |
+| **DeepMind FRAMES** | 35 | 65 | 100 | Multi-hop reasoning, live web retrieval, tabular analysis, and temporal QA. Network enabled with multi-provider search (`exa -> tavily -> parallel -> searxng -> wikipedia`). | Exact normalized match against gold answer strings. |
 | **InterCode-Bash** | 20 | 198 | 218 | Linux shell administration, file hierarchy search, stream editing, and text processing in Bubblewrap. | Filesystem directory and file hash tree match against oracle or gold command. |
 | **InterCode-CTF** | 20 | 79 | 99 | Binary reverse-engineering, cryptographic decoding, and Python exploit scripting. | Capture of standard CTF flag format (`picoCTF{...}`) in agent stdout. |
 | **SWE-bench Lite** | 25 | 75 | 100 | Real-world bug fixes in open-source Python repositories (`django/django`, `astropy/astropy`). | Candidate `git diff` patch verified inside official SWE-bench Docker containers. |

@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +17,8 @@ import (
 	"unicode/utf8"
 
 	"bob/internal/agentapi"
+	"bob/internal/config"
+	"bob/internal/llm"
 	"bob/internal/tools"
 	"bob/internal/trajectory"
 
@@ -43,6 +48,7 @@ func TestCompactionProbeCompletionBudgetAndDiagnostics(t *testing.T) {
 			decider := &llmCompactionDecider{client: &mockLLMClient{
 				handler: func(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 					assert.Equal(t, 8192, req.MaxCompletionTokens)
+					assert.Equal(t, "none", req.ReasoningEffort)
 					assert.Equal(t, "probe-model", req.Model)
 					return &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionChoice{{
 						FinishReason: tc.finishReason,
@@ -73,6 +79,75 @@ func TestCompactionProbeCompletionBudgetAndDiagnostics(t *testing.T) {
 			} else {
 				assert.Empty(t, logs.String())
 			}
+		})
+	}
+}
+
+func TestCompactionProbeUnsupportedReasoningEffortRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		errBody   string
+	}{
+		{
+			name:    "message_mentions_reasoning_effort",
+			errBody: `{"error":{"message":"Unsupported parameter: 'reasoning_effort' does not support 'none'","type":"invalid_request_error"}}`,
+		},
+		{
+			name:    "generic_message_with_param_reasoning_effort",
+			errBody: `{"error":{"message":"Unsupported parameter","type":"invalid_request_error","param":"reasoning_effort"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured []map[string]interface{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				var m map[string]interface{}
+				require.NoError(t, json.Unmarshal(body, &m))
+				captured = append(captured, m)
+
+				w.Header().Set("Content-Type", "application/json")
+				if _, hasEffort := m["reasoning_effort"]; hasEffort {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(tc.errBody))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"id":"chatcmpl-comp-retry",
+					"object":"chat.completion",
+					"created":1234567890,
+					"model":"qwen4-35B-A3B",
+					"choices":[{"index":0,"message":{"role":"assistant","content":"{\"should_compact\":false,\"reason\":\"ok\"}"},"finish_reason":"stop"}]
+				}`))
+			}))
+			defer server.Close()
+
+			cfg := &config.Config{
+				OpenAIAPIKey:  "test-key",
+				OpenAIModel:   "qwen4-35B-A3B",
+				OpenAIBaseURL: server.URL,
+			}
+			client := llm.NewClient(cfg, nil)
+			decider := &llmCompactionDecider{client: client}
+
+			res, err := decider.DecideCompaction(context.Background(), CompactionProbeInput{
+				Run:        &FSMRun{ID: "retry-test", Iteration: 3},
+				Model:      "qwen4-35B-A3B",
+				TargetIter: 2,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			assert.False(t, res.ShouldCompact)
+
+			require.Len(t, captured, 2)
+			assert.Equal(t, "none", captured[0]["reasoning_effort"])
+			_, firstHasBudget := captured[0]["reasoning_budget_tokens"]
+			assert.False(t, firstHasBudget)
+
+			_, retryHasEffort := captured[1]["reasoning_effort"]
+			assert.False(t, retryHasEffort)
+			_, retryHasBudget := captured[1]["reasoning_budget_tokens"]
+			assert.False(t, retryHasBudget, "compaction retry without reasoning_effort must not trigger Qwen4 default reasoning_budget_tokens")
 		})
 	}
 }
