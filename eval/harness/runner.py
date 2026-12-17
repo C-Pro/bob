@@ -31,13 +31,11 @@ from typing import Optional
 
 try:
     from eval.harness.train_provenance import (
-        BATCH_METADATA_FILENAMES,
         QUARANTINED_TASK_IDS,
         list_rollout_json_paths,
     )
 except ImportError:
     from train_provenance import (
-        BATCH_METADATA_FILENAMES,
         QUARANTINED_TASK_IDS,
         list_rollout_json_paths,
     )
