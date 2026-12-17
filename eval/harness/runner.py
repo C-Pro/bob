@@ -30,9 +30,17 @@ from pathlib import Path
 from typing import Optional
 
 try:
-    from eval.harness.train_provenance import QUARANTINED_TASK_IDS
+    from eval.harness.train_provenance import (
+        BATCH_METADATA_FILENAMES,
+        QUARANTINED_TASK_IDS,
+        list_rollout_json_paths,
+    )
 except ImportError:
-    from train_provenance import QUARANTINED_TASK_IDS
+    from train_provenance import (
+        BATCH_METADATA_FILENAMES,
+        QUARANTINED_TASK_IDS,
+        list_rollout_json_paths,
+    )
 
 BASE_DIR = Path(__file__).parent.resolve()
 REPO_ROOT = BASE_DIR.parent.parent
@@ -974,13 +982,14 @@ def build_run_config_signature(
     }
 
 
-def _compare_run_config(existing: dict, expected: dict, source: str) -> None:
-    keys = (
-        "model",
-        "reasoning_budget_tokens",
-        "compaction_pressure_only",
-        "compaction_min_iterations",
-    )
+def _compare_run_config(existing: dict, expected: dict, source: str, require_all_keys: bool = False) -> None:
+    keys = tuple(expected.keys())
+    if require_all_keys:
+        missing = [k for k in keys if k not in existing or existing[k] is None]
+        if missing:
+            raise ValueError(
+                f"Incompatible --resume configuration vs {source}: missing field(s) {', '.join(missing)}"
+            )
     mismatches = []
     for k in keys:
         if k in existing and existing[k] is not None and existing[k] != expected[k]:
@@ -989,26 +998,52 @@ def _compare_run_config(existing: dict, expected: dict, source: str) -> None:
         raise ValueError(f"Incompatible --resume configuration vs {source}: {'; '.join(mismatches)}")
 
 
-def validate_resume_batch_metadata(batch_dir: Path, expected_sig: dict) -> None:
-    for meta_name in ("batch_meta.json", "summary.json"):
-        meta_path = batch_dir / meta_name
-        if not meta_path.exists():
-            continue
+def validate_resume_batch_metadata(
+    batch_dir: Path,
+    expected_sig: dict,
+    allow_legacy_resume: bool = False,
+) -> bool:
+    batch_verified = False
+    batch_meta_path = batch_dir / "batch_meta.json"
+    if batch_meta_path.exists():
         try:
-            meta = json.loads(meta_path.read_text())
+            meta = json.loads(batch_meta_path.read_text())
         except Exception as e:
-            raise ValueError(f"Cannot resume: unreadable {meta_path}: {e}") from e
-        if isinstance(meta, dict):
-            _compare_run_config(meta, expected_sig, str(meta_path))
-    for task_path in sorted(batch_dir.glob("*.json")):
-        if task_path.name in ("batch_meta.json", "summary.json"):
-            continue
+            raise ValueError(f"Cannot resume: unreadable {batch_meta_path}: {e}") from e
+        if not isinstance(meta, dict):
+            raise ValueError(f"Cannot resume: invalid {batch_meta_path}")
+        _compare_run_config(meta, expected_sig, str(batch_meta_path), require_all_keys=True)
+        batch_verified = True
+
+    summary_path = batch_dir / "summary.json"
+    if summary_path.exists():
+        try:
+            summ = json.loads(summary_path.read_text())
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {summary_path}: {e}") from e
+        if isinstance(summ, dict):
+            _compare_run_config(summ, expected_sig, str(summary_path), require_all_keys=False)
+            if all(k in summ and summ[k] is not None for k in expected_sig):
+                batch_verified = True
+
+    unverified_rollouts = []
+    for task_path in list_rollout_json_paths(batch_dir):
         try:
             rec = json.loads(task_path.read_text())
-        except Exception:
-            continue
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {task_path}: {e}") from e
         if isinstance(rec, dict) and isinstance(rec.get("run_config"), dict):
-            _compare_run_config(rec["run_config"], expected_sig, str(task_path))
+            _compare_run_config(rec["run_config"], expected_sig, str(task_path), require_all_keys=True)
+        else:
+            unverified_rollouts.append(task_path.name)
+
+    if unverified_rollouts and not batch_verified and not allow_legacy_resume:
+        sample = ", ".join(unverified_rollouts[:3])
+        raise ValueError(
+            f"Cannot --resume unverifiable legacy rollout(s) ({sample}) without batch_meta.json or run_config; "
+            "pass --allow-legacy-resume to opt in"
+        )
+    return batch_verified
 
 
 def effective_reasoning_budget_tokens(model: Optional[str], explicit_budget: Optional[int]) -> int:
@@ -1765,6 +1800,18 @@ def _extract_cli_value(argv: list, flag: str, default=None):
     return default
 
 
+def _extract_cli_value_strict(argv: list, flag: str, default=None):
+    prefix = f"{flag}="
+    for i, arg in enumerate(argv):
+        if arg == flag:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError(f"{flag} requires a value")
+            return argv[i + 1]
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return default
+
+
 def _extract_cli_bool(argv: list, flag: str, default=None):
     prefix = f"{flag}="
     for i, arg in enumerate(argv):
@@ -1839,13 +1886,13 @@ def main():
             print(f"[+] Excluded {len(skipped_ids)} quarantined task(s): {', '.join(skipped_ids)}")
         tasks = filtered_tasks
     
-    benchmark_filter_val = _extract_cli_value(sys.argv, "--benchmark")
-    if benchmark_filter_val is not None:
-        try:
+    try:
+        benchmark_filter_val = _extract_cli_value_strict(sys.argv, "--benchmark")
+        if benchmark_filter_val is not None:
             tasks = filter_tasks_by_benchmark(tasks, benchmark_filter_val)
-        except ValueError as e:
-            print(f"Error: {e}")
-            sys.exit(2)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(2)
 
     limit_val = _extract_cli_value(sys.argv, "--limit")
     if limit_val is not None:
@@ -1884,7 +1931,7 @@ def main():
         sys.exit(2)
 
     try:
-        raw_rb = _extract_cli_value(sys.argv, "--reasoning-budget-tokens")
+        raw_rb = _extract_cli_value_strict(sys.argv, "--reasoning-budget-tokens")
         if raw_rb is not None:
             reasoning_budget_tokens: Optional[int] = int(raw_rb)
             if reasoning_budget_tokens < 0:
@@ -1954,6 +2001,7 @@ def main():
     swe_patch_count = 0
     swe_resolved_count = 0
     resume = "--resume" in sys.argv
+    allow_legacy_resume = "--allow-legacy-resume" in sys.argv
     run_sig = build_run_config_signature(
         resolved_model,
         eff_reasoning_budget,
@@ -1961,9 +2009,12 @@ def main():
         compaction_min_iterations,
     )
     meta_file = batch_dir / "batch_meta.json"
+    batch_verified = False
     if resume:
         try:
-            validate_resume_batch_metadata(batch_dir, run_sig)
+            batch_verified = validate_resume_batch_metadata(
+                batch_dir, run_sig, allow_legacy_resume=allow_legacy_resume,
+            )
         except ValueError as e:
             print(f"Error: {e}")
             sys.exit(2)
@@ -1981,10 +2032,13 @@ def main():
             else:
                 if isinstance(r, dict) and isinstance(r.get("run_config"), dict):
                     try:
-                        _compare_run_config(r["run_config"], run_sig, str(out_file))
+                        _compare_run_config(r["run_config"], run_sig, str(out_file), require_all_keys=True)
                     except ValueError as e:
                         print(f"Error: {e}")
                         sys.exit(2)
+                elif not batch_verified and not allow_legacy_resume:
+                    print(f"Error: Cannot --resume unverifiable legacy rollout {out_file}; pass --allow-legacy-resume to opt in")
+                    sys.exit(2)
                 print(f"\n[{i+1}/{len(tasks)}] Resuming {t_id} (already completed)")
                 results.append(r)
                 if r.get("grading_status") == "graded":
@@ -2107,6 +2161,8 @@ def main():
             "exclude_quarantined": exclude_quarantined,
             "compaction_pressure_only": compaction_pressure_only,
             "compaction_min_iterations": compaction_min_iterations,
+            "compaction_soft_threshold_bytes": run_sig["compaction_soft_threshold_bytes"],
+            "system1_compaction_enabled": run_sig["system1_compaction_enabled"],
             "reasoning_budget_tokens": eff_reasoning_budget,
             "reasoning_budget_tokens_explicit": reasoning_budget_tokens,
             "system1": {

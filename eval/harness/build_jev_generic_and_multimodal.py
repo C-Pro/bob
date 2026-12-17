@@ -1716,9 +1716,7 @@ def mine_train_control_rows(rollout_dir: Path, certificate: dict, counter: Token
     from eval.harness import build_jev_dataset as source_builder
 
     rows = []
-    for path in sorted(Path(rollout_dir).glob("*.json")):
-        if path.name == "summary.json":
-            continue
+    for path in train_provenance.list_rollout_json_paths(rollout_dir):
         raw = path.read_bytes()
         record = json.loads(raw)
         entry = train_provenance.certify_task(record.get("task_id", ""), certificate, record)

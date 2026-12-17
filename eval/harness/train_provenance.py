@@ -9,7 +9,16 @@ import unicodedata
 
 PARTITIONS = ("train_fit", "train_dev", "train_calibration", "train_acceptance")
 QUARANTINED_TASK_IDS = frozenset({"ic_ctf_005", "ic_ctf_068"})
+BATCH_METADATA_FILENAMES = frozenset({"summary.json", "batch_meta.json"})
 CERTIFICATE_VERSION = "train-allowlist-v1"
+
+
+def list_rollout_json_paths(rollout_dir: str | Path) -> list[Path]:
+    """Return sorted rollout JSON files in a batch directory, excluding batch metadata."""
+    return sorted(
+        p for p in Path(rollout_dir).glob("*.json")
+        if p.name not in BATCH_METADATA_FILENAMES
+    )
 
 
 def _canonical(value):

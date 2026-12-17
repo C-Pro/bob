@@ -389,6 +389,7 @@ def test_end_to_end_files_weights_exclusions_and_pair_isolation(tmp_path, counte
             r["trajectory"]["events"].append(event(0, 6, 2, "probed_skip", reason="probe_error: parse", parent_version=1))
         (source / f"{i:02}.json").write_text(json.dumps(r))
     (source / "summary.json").write_text('{"not_a_task":true}')
+    (source / "batch_meta.json").write_text('{"model":"qwen4-35B-A3B","reasoning_budget_tokens":1024}')
     heldout = tmp_path / "heldout.json"
     heldout.write_text(json.dumps({"tasks": [{"task_id": "heldout", "instruction": "never seen"}]}))
     output = tmp_path / "out"

@@ -190,6 +190,12 @@ class RunnerSystemOneTest(unittest.TestCase):
         self.assertEqual(runner.effective_reasoning_budget_tokens("Qwen3.6", None), 0)
 
     def test_benchmark_filter_validation(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
         tasks = [
             {"task_id": "t1", "benchmark": "frames"},
             {"task_id": "t2", "benchmark": "swe-bench-lite"},
@@ -203,6 +209,19 @@ class RunnerSystemOneTest(unittest.TestCase):
             runner.filter_tasks_by_benchmark(tasks, "frames,invalid-suite")
         with self.assertRaises(ValueError):
             runner.filter_tasks_by_benchmark(tasks, " , ")
+
+        # Trailing bare --benchmark or --reasoning-budget-tokens must fail cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text(json.dumps(tasks))
+            for bad_flag in ("--benchmark", "--reasoning-budget-tokens"):
+                with (
+                    mock.patch.object(runner.sys, "argv", ["runner.py", str(manifest), bad_flag]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        runner.main()
+                    self.assertEqual(ctx.exception.code, 2)
 
     def test_resolve_web_api_key_parsing_and_precedence(self):
         import tempfile
@@ -278,6 +297,8 @@ class RunnerSystemOneTest(unittest.TestCase):
                     "reasoning_budget_tokens": 512,
                     "compaction_pressure_only": True,
                     "compaction_min_iterations": 10,
+                    "compaction_soft_threshold_bytes": 131072,
+                    "system1_compaction_enabled": False,
                 },
             }))
 
@@ -326,6 +347,59 @@ class RunnerSystemOneTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     runner.main()
                 self.assertEqual(ctx.exception.code, 2)
+
+            # Different compaction_soft_threshold_bytes or system1_compaction_enabled must fail.
+            (out_dir / "t1.json").write_text(json.dumps({
+                "task_id": "t1",
+                "benchmark": "frames",
+                "grading_status": "graded",
+                "benchmark_reward": 1.0,
+                "run_config": {
+                    "model": "qwen4-35B-A3B",
+                    "reasoning_budget_tokens": 512,
+                    "compaction_pressure_only": True,
+                    "compaction_min_iterations": 10,
+                    "compaction_soft_threshold_bytes": 65536,
+                    "system1_compaction_enabled": True,
+                },
+            }))
+            (out_dir / "batch_meta.json").unlink()
+            with (
+                mock.patch.object(runner.sys, "argv", argv_ok),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            # Legacy rollout without run_config or batch_meta.json must fail unless --allow-legacy-resume is passed.
+            legacy_dir = tmp_path / "legacy_out"
+            legacy_dir.mkdir()
+            (legacy_dir / "t1.json").write_text(json.dumps({
+                "task_id": "t1",
+                "benchmark": "frames",
+                "grading_status": "graded",
+                "benchmark_reward": 1.0,
+            }))
+            argv_legacy = ["runner.py", str(manifest), "--output-dir", str(legacy_dir), "--model", "qwen4-35B-A3B", "--resume"]
+            with (
+                mock.patch.object(runner.sys, "argv", argv_legacy),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+            with (
+                mock.patch.object(runner.sys, "argv", [*argv_legacy, "--allow-legacy-resume"]),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(runner, "run_single_task") as run_task,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                runner.main()
+                run_task.assert_not_called()
 
     def test_swe_actor_image_config_is_opt_in_and_allowlisted(self):
         args = ("dummy", "http://127.0.0.1:15432/v1", "local", "", Path("data"), 30)

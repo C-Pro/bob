@@ -877,7 +877,7 @@ def build_dataset(rollout_dir, heldout_path, output_dir, counter, seed=42, tail_
     canonical_train = (train_provenance.load_certificate(train_manifest_path=ROOT / "eval/tasks/train/train_pool.json")
                        if loop_teacher is not None else None)
     records = []
-    paths = sorted(p for p in Path(rollout_dir).glob("*.json") if p.name != "summary.json")
+    paths = train_provenance.list_rollout_json_paths(rollout_dir)
     if not paths:
         raise ValueError("No rollout JSON files found")
     for path in paths:

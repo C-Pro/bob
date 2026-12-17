@@ -800,13 +800,18 @@ func isUnsupportedReasoningEffortError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) && (apiErr.HTTPStatusCode == 400 || apiErr.HTTPStatusCode == 422) {
+		if apiErr.Param != nil && strings.EqualFold(strings.TrimSpace(*apiErr.Param), "reasoning_effort") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(apiErr.Message), "reasoning_effort") {
+			return true
+		}
+	}
 	msg := strings.ToLower(err.Error())
 	if !strings.Contains(msg, "reasoning_effort") {
 		return false
-	}
-	var apiErr *openai.APIError
-	if errors.As(err, &apiErr) && (apiErr.HTTPStatusCode == 400 || apiErr.HTTPStatusCode == 422) {
-		return true
 	}
 	for _, marker := range []string{"400", "422", "unsupported", "unknown", "unrecognized", "invalid", "not allowed", "unexpected", "extra inputs"} {
 		if strings.Contains(msg, marker) {

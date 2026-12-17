@@ -32,6 +32,8 @@ def test_certified_train_control_mining_preserves_partitions(tmp_path):
                "trajectory": {"run": {"id": "run_train_task", "context_json": "[]"},
                               "steps": steps, "events": [], "compactions": [], "trajectory": {}}}
     (rollout_dir / "train_task.json").write_text(json.dumps(rollout))
+    (rollout_dir / "summary.json").write_text('{"not_a_task":true}')
+    (rollout_dir / "batch_meta.json").write_text('{"model":"qwen4-35B-A3B","reasoning_budget_tokens":1024}')
     rows = ext.mine_train_control_rows(rollout_dir, certificate, ext.TokenCounter(char_fallback=True))
     compaction = next(row for row in rows if row["row_type"] == "compaction")
     assert compaction["decision_reason"] == "low_byte_growth_or_utility"
