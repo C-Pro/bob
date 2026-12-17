@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -643,6 +644,14 @@ func TestExaProviderRequestParsingCooldownAndErrors(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name: "nonempty_results_with_no_valid_urls",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"results":[{"title":"bad","url":"javascript:alert(1)"},{"title":"empty","url":""}]}`))
+				},
+				reason:    "invalid_response",
+				retryable: true,
+			},
+			{
 				name: "oversized",
 				handler: func(w http.ResponseWriter, _ *http.Request) {
 					_, _ = w.Write(bytes.Repeat([]byte("a"), maxAdapterResponseBytes+10))
@@ -664,6 +673,146 @@ func TestExaProviderRequestParsingCooldownAndErrors(t *testing.T) {
 				assert.Equal(t, tc.retryable, pErr.Retryable)
 			})
 		}
+	})
+}
+
+func TestExaAndParallelRedirectCredentialProtectionAndInvalidResultsFallback(t *testing.T) {
+	t.Run("cross_origin_redirect_does_not_leak_api_key_or_mutate_client", func(t *testing.T) {
+		var secondOriginHits atomic.Int32
+		var leakedKey atomic.Value
+		secondOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secondOriginHits.Add(1)
+			leakedKey.Store(r.Header.Get("x-api-key"))
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		}))
+		defer secondOrigin.Close()
+
+		firstOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, secondOrigin.URL+"/search", http.StatusTemporaryRedirect)
+		}))
+		defer firstOrigin.Close()
+
+		sharedClient := &http.Client{Timeout: 5 * time.Second}
+		exa := NewExaProvider(ExaConfig{APIKey: "secret-exa-key", BaseURL: firstOrigin.URL, HTTPClient: sharedClient})
+		_, err := exa.Search(context.Background(), SearchRequest{Query: "q"})
+		require.Error(t, err)
+		assert.Zero(t, secondOriginHits.Load())
+		assert.Nil(t, leakedKey.Load())
+		assert.Nil(t, sharedClient.CheckRedirect, "caller HTTP client must not be mutated")
+
+		par := NewParallelProvider(ParallelConfig{APIKey: "secret-parallel-key", BaseURL: firstOrigin.URL, HTTPClient: sharedClient})
+		_, err = par.Search(context.Background(), SearchRequest{Query: "q"})
+		require.Error(t, err)
+		assert.Zero(t, secondOriginHits.Load())
+		assert.Nil(t, leakedKey.Load())
+	})
+
+	t.Run("preserves_stricter_caller_redirect_policy_on_same_origin", func(t *testing.T) {
+		var callerPolicyInvoked atomic.Bool
+		var redirectedHits atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/search" {
+				http.Redirect(w, r, "/search-v2", http.StatusTemporaryRedirect)
+				return
+			}
+			redirectedHits.Add(1)
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		}))
+		defer ts.Close()
+
+		callerErr := errors.New("caller blocked redirect")
+		callerClient := ts.Client()
+		callerClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			callerPolicyInvoked.Store(true)
+			return callerErr
+		}
+
+		exa := NewExaProvider(ExaConfig{APIKey: "exa-key", BaseURL: ts.URL, HTTPClient: callerClient})
+		_, err := exa.Search(context.Background(), SearchRequest{Query: "q"})
+		require.Error(t, err)
+		assert.True(t, callerPolicyInvoked.Load())
+		assert.Zero(t, redirectedHits.Load())
+	})
+
+	t.Run("genuine_empty_results_succeeds_without_error", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		}))
+		defer ts.Close()
+
+		exa := NewExaProvider(ExaConfig{APIKey: "exa-key", BaseURL: ts.URL, HTTPClient: ts.Client()})
+		resp, err := exa.Search(context.Background(), SearchRequest{Query: "q"})
+		require.NoError(t, err)
+		assert.Empty(t, resp.Results)
+
+		par := NewParallelProvider(ParallelConfig{APIKey: "par-key", BaseURL: ts.URL, HTTPClient: ts.Client()})
+		resp, err = par.Search(context.Background(), SearchRequest{Query: "q"})
+		require.NoError(t, err)
+		assert.Empty(t, resp.Results)
+	})
+
+	t.Run("recovery_probe_with_all_invalid_urls_extends_cooldown_and_service_falls_back", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		var mu sync.Mutex
+		advance := func(d time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			now = now.Add(d)
+		}
+		nowFn := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		var exaCalls atomic.Int32
+		exaTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if exaCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(`{"results":[{"title":"bad","url":"not-a-url"}]}`))
+		}))
+		defer exaTS.Close()
+
+		parTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"results":[{"title":"Parallel OK","url":"https://parallel.example/ok","excerpts":["valid result"]}]}`))
+		}))
+		defer parTS.Close()
+
+		exa := NewExaProvider(ExaConfig{
+			APIKey:            "exa-key",
+			BaseURL:           exaTS.URL,
+			HTTPClient:        exaTS.Client(),
+			RateLimitCooldown: 30 * time.Second,
+			RateLimitJitter:   -1,
+			ProbeFailureDelay: 20 * time.Second,
+			Now:               nowFn,
+		})
+		par := NewParallelProvider(ParallelConfig{
+			APIKey:     "par-key",
+			BaseURL:    parTS.URL,
+			HTTPClient: parTS.Client(),
+		})
+		svc := NewService([]SearchProvider{exa, par}, ServiceConfig{})
+
+		// 1st call: Exa hits 429 -> Parallel succeeds.
+		resp, err := svc.Search(context.Background(), SearchRequest{Query: "q1"})
+		require.NoError(t, err)
+		assert.Equal(t, ProviderParallel, resp.Provider)
+
+		// Advance past 30s cooldown so recovery probe executes and receives invalid-URL results.
+		advance(35 * time.Second)
+		resp, err = svc.Search(context.Background(), SearchRequest{Query: "q2"})
+		require.NoError(t, err)
+		assert.Equal(t, ProviderParallel, resp.Provider)
+		assert.Equal(t, "exa:invalid_response", resp.FallbackReason)
+
+		// Immediately calling again must still be in extended probe cooldown (Exa call count stays 2).
+		resp, err = svc.Search(context.Background(), SearchRequest{Query: "q3"})
+		require.NoError(t, err)
+		assert.Equal(t, ProviderParallel, resp.Provider)
+		assert.Equal(t, int32(2), exaCalls.Load())
 	})
 }
 
@@ -901,6 +1050,14 @@ func TestParallelProviderRequestRoutingCooldownAndErrors(t *testing.T) {
 				name: "malformed_json",
 				handler: func(w http.ResponseWriter, _ *http.Request) {
 					_, _ = w.Write([]byte(`not-json`))
+				},
+				reason:    "invalid_response",
+				retryable: true,
+			},
+			{
+				name: "nonempty_results_with_no_valid_urls",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"results":[{"title":"bad","url":"ftp://example.com/item"},{"title":"missing"}]}`))
 				},
 				reason:    "invalid_response",
 				retryable: true,

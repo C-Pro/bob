@@ -764,6 +764,11 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 	}
 
 	resp, err := client.CreateChatCompletion(ctx, req)
+	if err != nil && isUnsupportedReasoningEffortError(err) {
+		slog.Debug("compaction backend rejected reasoning_effort=none; retrying without reasoning_effort", "model", input.Model, "error", err)
+		req.ReasoningEffort = ""
+		resp, err = client.CreateChatCompletion(llm.WithSkipReasoningBudget(ctx), req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -789,6 +794,26 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 		aliases.remapStateSourceStepIDs(result.State)
 	}
 	return &result, nil
+}
+
+func isUnsupportedReasoningEffortError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "reasoning_effort") {
+		return false
+	}
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) && (apiErr.HTTPStatusCode == 400 || apiErr.HTTPStatusCode == 422) {
+		return true
+	}
+	for _, marker := range []string{"400", "422", "unsupported", "unknown", "unrecognized", "invalid", "not allowed", "unexpected", "extra inputs"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func renderFullCompactionPromptWithAliases(input CompactionProbeInput) (string, compactionStepAliases) {

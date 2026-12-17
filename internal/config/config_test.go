@@ -1054,11 +1054,30 @@ func TestLoadFromEnvSystemOne(t *testing.T) {
 	})
 
 	t.Run("Qwen4 default reasoning budget and explicit zero override", func(t *testing.T) {
-		assert.True(t, IsQwen4Model("qwen4-35B-A3B"))
-		assert.True(t, IsQwen4Model("Qwen4-35B-A3B-GGUF-UD-IQ4_XS"))
-		assert.True(t, IsQwen4Model("qwen-4"))
-		assert.False(t, IsQwen4Model("Qwen3.6-35B-A3B-MTP-GGUF"))
-		assert.False(t, IsQwen4Model("gemini-2.5-flash"))
+		modelCases := []struct {
+			model string
+			want  bool
+		}{
+			{model: "qwen4", want: true},
+			{model: "qwen4-35B-A3B", want: true},
+			{model: "Qwen4-35B-A3B-GGUF-UD-IQ4_XS", want: true},
+			{model: "openrouter/qwen/qwen-4-35b", want: true},
+			{model: "qwen_4_instruct", want: true},
+			{model: "qwen40", want: false},
+			{model: "myqwen4test", want: false},
+			{model: "foo-qwen4bar", want: false},
+			{model: "Qwen3.6-35B-A3B-MTP-GGUF", want: false},
+			{model: "gemini-2.5-flash", want: false},
+		}
+		for _, tc := range modelCases {
+			assert.Equal(t, tc.want, IsQwen4Model(tc.model), "model=%q", tc.model)
+		}
+
+		// Single canonical helper resolves request model overrides, explicit zero, and defaults.
+		assert.Equal(t, 1024, ResolveReasoningBudgetTokens(0, false, "qwen4-35B-A3B", "gemini-2.5-flash"))
+		assert.Equal(t, 0, ResolveReasoningBudgetTokens(0, false, "Qwen3.6-35B-A3B-MTP-GGUF", "qwen4-35B-A3B"))
+		assert.Equal(t, 0, ResolveReasoningBudgetTokens(0, true, "qwen4-35B-A3B", "qwen4-35B-A3B"))
+		assert.Equal(t, 512, ResolveReasoningBudgetTokens(512, true, "qwen4-35B-A3B", ""))
 
 		t.Setenv("OPENAI_API_KEY", "test-key")
 		t.Setenv("OPENAI_MODEL", "qwen4-35B-A3B")
@@ -1068,6 +1087,7 @@ func TestLoadFromEnvSystemOne(t *testing.T) {
 		assert.False(t, cfgUnset.LLMReasoningBudgetExplicit)
 		assert.Equal(t, 1024, cfgUnset.EffectiveLLMReasoningBudgetTokens(""))
 		assert.Equal(t, 0, cfgUnset.EffectiveLLMReasoningBudgetTokens("Qwen3.6-35B-A3B-MTP-GGUF"))
+		assert.Equal(t, 0, cfgUnset.EffectiveLLMReasoningBudgetTokens("qwen40"))
 
 		t.Setenv("LLM_REASONING_BUDGET_TOKENS", "0")
 		cfgExplicitZero, err := LoadFromEnv()

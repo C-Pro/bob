@@ -175,6 +175,9 @@ func (p *ParallelProvider) Search(ctx context.Context, req SearchRequest) (*Sear
 				break
 			}
 		}
+		if len(apiResp.Results) > 0 && len(results) == 0 {
+			return nil, errors.New("results contained no valid URLs")
+		}
 
 		return &SearchResponse{
 			Query:    req.Query,

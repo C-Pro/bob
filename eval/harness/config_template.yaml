@@ -32,6 +32,7 @@ sandbox:
 fsm:
   compaction_min_iterations: 10
   compaction_interval_iterations: 10
+  compaction_soft_threshold_bytes: 131072
   compaction_pressure_only: true
 
 system1:
@@ -42,7 +43,7 @@ system1:
   timeout: "30s"
   embedding_dims: 384
   embeddings_enabled: true
-  compaction_enabled: true
+  compaction_enabled: false
   compaction_defer_threshold: 0.0
   loop_guard_mode: "hybrid"
   loop_guard_stall_threshold: 0.0

@@ -37,7 +37,6 @@ except ImportError:
 BASE_DIR = Path(__file__).parent.resolve()
 REPO_ROOT = BASE_DIR.parent.parent
 BOB_BIN = REPO_ROOT / "bin" / "bob"
-TEMPLATE_CONFIG = BASE_DIR / "config_template.yaml"
 RESULTS_DIR = BASE_DIR.parent / "results"
 ROLLOUTS_DIR = RESULTS_DIR / "rollouts"
 CTF_ASSETS_DIR = BASE_DIR / "ctf_assets"
@@ -832,6 +831,61 @@ def inject_grade_feedback(
     finally:
         conn.close()
 
+def _parse_scalar_value(raw_val: str) -> str:
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        idx = 1
+        while idx < len(s):
+            ch = s[idx]
+            if q == '"' and ch == "\\" and idx + 1 < len(s):
+                idx += 2
+                continue
+            if ch == q:
+                return s[1:idx]
+            idx += 1
+        return s[1:].strip()
+    for idx, ch in enumerate(s):
+        if ch == "#" and (idx == 0 or s[idx - 1].isspace()):
+            return s[:idx].strip()
+    return s
+
+
+def _parse_yaml_section_field(yaml_text: str, section: str, field: str) -> str:
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(yaml_text) or {}
+        if isinstance(loaded, dict):
+            sec = loaded.get(section)
+            if isinstance(sec, dict) and field in sec and sec[field] is not None:
+                return str(sec[field]).strip()
+            return ""
+    except ImportError:
+        pass
+
+    current_section = None
+    target_prefix = f"{field}:"
+    for raw_line in yaml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if stripped.endswith(":") and not stripped.startswith("-"):
+                current_section = stripped[:-1].strip().strip('"\'')
+            elif ":" in stripped:
+                current_section = stripped.split(":", 1)[0].strip().strip('"\'')
+            continue
+        if current_section == section and stripped.startswith(target_prefix):
+            val = _parse_scalar_value(stripped.split(":", 1)[1])
+            if val:
+                return val
+    return ""
+
+
 def resolve_web_api_key(env_name: str, yaml_field: str, env_file: Path = None, user_cfg: Path = None) -> str:
     k = os.environ.get(env_name, "").strip()
     if k:
@@ -840,12 +894,9 @@ def resolve_web_api_key(env_name: str, yaml_field: str, env_file: Path = None, u
         user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
     if user_cfg.exists():
         try:
-            prefix = f"{yaml_field}:"
-            for line in user_cfg.read_text().splitlines():
-                if line.strip().startswith(prefix):
-                    cand = line.split(":", 1)[1].strip().strip('\"').strip('\'')
-                    if cand and not cand.startswith("${"):
-                        return cand
+            cand = _parse_yaml_section_field(user_cfg.read_text(), "web", yaml_field)
+            if cand and not cand.startswith("${"):
+                return cand
         except Exception:
             pass
     if env_file is None:
@@ -862,7 +913,7 @@ def resolve_web_api_key(env_name: str, yaml_field: str, env_file: Path = None, u
                     continue
                 key, val = line.split("=", 1)
                 if key.strip() == env_name:
-                    cand = val.strip().strip('\"').strip('\'')
+                    cand = _parse_scalar_value(val)
                     if cand:
                         return cand
         except Exception:
@@ -882,11 +933,82 @@ def resolve_parallel_key() -> str:
     return resolve_web_api_key("PARALLEL_API_KEY", "parallel_api_key")
 
 DEFAULT_QWEN4_REASONING_BUDGET_TOKENS = 1024
+_QWEN4_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])qwen[-_]?4(?:$|[^a-z0-9])")
 
 
 def is_qwen4_model(model: Optional[str]) -> bool:
     m = (model or "").strip().lower()
-    return "qwen4" in m or "qwen-4" in m or "qwen_4" in m
+    return bool(m and _QWEN4_MODEL_RE.search(m))
+
+
+def filter_tasks_by_benchmark(tasks: list, benchmark_filter_val: Optional[str]) -> list:
+    if benchmark_filter_val is None:
+        return tasks
+    allowed_benchmarks = {b.strip() for b in str(benchmark_filter_val).split(",") if b.strip()}
+    if not allowed_benchmarks:
+        raise ValueError("--benchmark requires at least one benchmark name")
+    available = {str(t.get("benchmark") or "").strip() for t in tasks if str(t.get("benchmark") or "").strip()}
+    unknown = allowed_benchmarks - available
+    if unknown:
+        valid = ", ".join(sorted(available)) if available else "(none)"
+        raise ValueError(f"Unknown --benchmark selection(s): {', '.join(sorted(unknown))}. Valid choices: {valid}")
+    filtered = [t for t in tasks if str(t.get("benchmark") or "").strip() in allowed_benchmarks]
+    if not filtered:
+        raise ValueError(f"No tasks matched --benchmark={benchmark_filter_val}")
+    return filtered
+
+
+def build_run_config_signature(
+    model: str,
+    reasoning_budget_tokens: int,
+    compaction_pressure_only: bool,
+    compaction_min_iterations: int,
+) -> dict:
+    return {
+        "model": model,
+        "reasoning_budget_tokens": int(reasoning_budget_tokens),
+        "compaction_pressure_only": bool(compaction_pressure_only),
+        "compaction_min_iterations": int(compaction_min_iterations),
+        "compaction_soft_threshold_bytes": 131072,
+        "system1_compaction_enabled": False,
+    }
+
+
+def _compare_run_config(existing: dict, expected: dict, source: str) -> None:
+    keys = (
+        "model",
+        "reasoning_budget_tokens",
+        "compaction_pressure_only",
+        "compaction_min_iterations",
+    )
+    mismatches = []
+    for k in keys:
+        if k in existing and existing[k] is not None and existing[k] != expected[k]:
+            mismatches.append(f"{k}: existing={existing[k]!r} != requested={expected[k]!r}")
+    if mismatches:
+        raise ValueError(f"Incompatible --resume configuration vs {source}: {'; '.join(mismatches)}")
+
+
+def validate_resume_batch_metadata(batch_dir: Path, expected_sig: dict) -> None:
+    for meta_name in ("batch_meta.json", "summary.json"):
+        meta_path = batch_dir / meta_name
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text())
+        except Exception as e:
+            raise ValueError(f"Cannot resume: unreadable {meta_path}: {e}") from e
+        if isinstance(meta, dict):
+            _compare_run_config(meta, expected_sig, str(meta_path))
+    for task_path in sorted(batch_dir.glob("*.json")):
+        if task_path.name in ("batch_meta.json", "summary.json"):
+            continue
+        try:
+            rec = json.loads(task_path.read_text())
+        except Exception:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("run_config"), dict):
+            _compare_run_config(rec["run_config"], expected_sig, str(task_path))
 
 
 def effective_reasoning_budget_tokens(model: Optional[str], explicit_budget: Optional[int]) -> int:
@@ -1607,6 +1729,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "grade_feedback_trajectory_id": feedback_traj_id,
             "stdout": stdout_output,
             "stderr": stderr_output,
+            "run_config": build_run_config_signature(
+                resolved_model,
+                effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens),
+                compaction_pressure_only,
+                compaction_min_iterations,
+            ),
             "trajectory": traj
         }
         
@@ -1712,9 +1840,12 @@ def main():
         tasks = filtered_tasks
     
     benchmark_filter_val = _extract_cli_value(sys.argv, "--benchmark")
-    if benchmark_filter_val:
-        allowed_benchmarks = {b.strip() for b in benchmark_filter_val.split(",") if b.strip()}
-        tasks = [t for t in tasks if str(t.get("benchmark") or "").strip() in allowed_benchmarks]
+    if benchmark_filter_val is not None:
+        try:
+            tasks = filter_tasks_by_benchmark(tasks, benchmark_filter_val)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(2)
 
     limit_val = _extract_cli_value(sys.argv, "--limit")
     if limit_val is not None:
@@ -1823,6 +1954,20 @@ def main():
     swe_patch_count = 0
     swe_resolved_count = 0
     resume = "--resume" in sys.argv
+    run_sig = build_run_config_signature(
+        resolved_model,
+        eff_reasoning_budget,
+        compaction_pressure_only,
+        compaction_min_iterations,
+    )
+    meta_file = batch_dir / "batch_meta.json"
+    if resume:
+        try:
+            validate_resume_batch_metadata(batch_dir, run_sig)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(2)
+    meta_file.write_text(json.dumps({**run_sig, "reasoning_budget_tokens_explicit": reasoning_budget_tokens}, indent=2))
     
     for i, t in enumerate(tasks):
         t_id = t.get("task_id") or t.get("instance_id") or f"{t.get('benchmark')}_{i}"
@@ -1831,6 +1976,15 @@ def main():
             try:
                 with open(out_file) as rf:
                     r = json.load(rf)
+            except Exception as e:
+                print(f"[-] Could not read {out_file}: {e}. Re-running task...")
+            else:
+                if isinstance(r, dict) and isinstance(r.get("run_config"), dict):
+                    try:
+                        _compare_run_config(r["run_config"], run_sig, str(out_file))
+                    except ValueError as e:
+                        print(f"Error: {e}")
+                        sys.exit(2)
                 print(f"\n[{i+1}/{len(tasks)}] Resuming {t_id} (already completed)")
                 results.append(r)
                 if r.get("grading_status") == "graded":
@@ -1843,8 +1997,6 @@ def main():
                     if r.get("resolved"):
                         swe_resolved_count += 1
                 continue
-            except Exception as e:
-                print(f"[-] Could not read {out_file}: {e}. Re-running task...")
 
         print(f"\n[{i+1}/{len(tasks)}]")
         try:

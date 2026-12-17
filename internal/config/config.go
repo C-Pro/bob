@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -231,10 +232,31 @@ func (c *Config) TrajectoryBucket() string {
 	return c.S3Bucket
 }
 
+var qwen4ModelPattern = regexp.MustCompile(`(?:^|[^a-z0-9])qwen[-_]?4(?:$|[^a-z0-9])`)
+
 // IsQwen4Model reports whether the given model identifier refers to a Qwen4 model.
 func IsQwen4Model(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(m, "qwen4") || strings.Contains(m, "qwen-4") || strings.Contains(m, "qwen_4")
+	return m != "" && qwen4ModelPattern.MatchString(m)
+}
+
+// ResolveReasoningBudgetTokens computes the effective per-call thinking token cap
+// from an explicit/configured budget and the request or default model name.
+func ResolveReasoningBudgetTokens(configuredBudget int, explicit bool, requestModel, defaultModel string) int {
+	if configuredBudget > 0 || explicit {
+		if configuredBudget < 0 {
+			return 0
+		}
+		return configuredBudget
+	}
+	model := strings.TrimSpace(requestModel)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
+	}
+	if IsQwen4Model(model) {
+		return DefaultQwen4ReasoningBudgetTokens
+	}
+	return 0
 }
 
 // EffectiveLLMReasoningBudgetTokens returns the active per-call reasoning budget
@@ -243,16 +265,7 @@ func (c *Config) EffectiveLLMReasoningBudgetTokens(model string) int {
 	if c == nil {
 		return 0
 	}
-	if c.LLMReasoningBudgetTokens > 0 || c.LLMReasoningBudgetExplicit {
-		return c.LLMReasoningBudgetTokens
-	}
-	if strings.TrimSpace(model) == "" {
-		model = c.OpenAIModel
-	}
-	if IsQwen4Model(model) {
-		return DefaultQwen4ReasoningBudgetTokens
-	}
-	return 0
+	return ResolveReasoningBudgetTokens(c.LLMReasoningBudgetTokens, c.LLMReasoningBudgetExplicit, model, c.OpenAIModel)
 }
 
 // SystemOneEnabled reports whether a System-1 inference endpoint is configured.

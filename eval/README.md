@@ -25,7 +25,7 @@ The evaluation suite draws from standard open benchmarks:
 | **InterCode-Bash** | 20 | Linux shell command execution, file tree transformations, and text processing. | Dual evaluation: exact filesystem hash tree snapshot match or gold command equivalence. |
 | **InterCode-CTF** | 20 | Binary analysis, reverse engineering, cryptography, and Python exploit scripts. | Regex capture of standard CTF flag format (`picoCTF{...}`). |
 | **SWE-bench Lite** | 25 | Real-world bug fixes in the `django/django` repository. | Docker containerized pytest/unittest run via `swebench.harness.run_evaluation`. |
-| **Total Frozen Suite** | **100** | Full spectrum evaluation (`heldout_100.json`). | **73.5% (`72/98` graded)** on local `Qwen4-35B-A3B` (**55.0%** `Qwen3.6` baseline). |
+| **Total Frozen Suite** | **100** | Full spectrum evaluation (`heldout_100.json`). | **73.5% (`72/98` graded)** on local `Qwen4-35B-A3B` (**55.0%** `Qwen3.6` baseline; SWE budget tuned on those `25` tasks). |
 
 ---
 

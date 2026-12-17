@@ -185,15 +185,65 @@ type keyedCooldownConfig struct {
 	Logger            *slog.Logger
 }
 
+func sameRedirectOrigin(orig, target *url.URL) bool {
+	if orig == nil || target == nil {
+		return false
+	}
+	if !strings.EqualFold(orig.Scheme, target.Scheme) {
+		return false
+	}
+	return strings.EqualFold(effectiveOriginHostPort(orig), effectiveOriginHostPort(target))
+}
+
+func effectiveOriginHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
+}
+
+func newRestrictedRedirectClient(base *http.Client) *http.Client {
+	var cloned http.Client
+	if base != nil {
+		cloned = *base
+	} else {
+		cloned.Timeout = DefaultProviderTimeout
+	}
+	prevCheck := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 {
+			orig := via[0].URL
+			if !sameRedirectOrigin(orig, req.URL) || (strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")) {
+				return errors.New("websearch: cross-origin or insecure redirect blocked")
+			}
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cloned
+}
+
 func newKeyedCooldownClient(cfg keyedCooldownConfig) *keyedCooldownClient {
 	userAgent := strings.TrimSpace(cfg.UserAgent)
 	if userAgent == "" {
 		userAgent = config.DefaultUserAgent
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: DefaultProviderTimeout}
-	}
+	httpClient := newRestrictedRedirectClient(cfg.HTTPClient)
 	quotaCooldown := cfg.QuotaCooldown
 	if quotaCooldown <= 0 {
 		quotaCooldown = DefaultQuotaCooldown

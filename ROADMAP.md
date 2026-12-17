@@ -250,7 +250,7 @@ The evaluation runner ([`eval/harness/runner.py`](eval/harness/runner.py)) provi
 
 ### 3.3 Evaluation Results (`heldout_100`)
 
-- **Latest Local `Qwen4-35B-A3B` (`UD-IQ4_XS` via `lemond`, `128 KiB` no-reason compaction + `1024` reasoning budget default):** **73.5%** overall graded pass (`72 / 98`: `71.4%` FRAMES `25/35`, `55.6%` InterCode-Bash `10/18`, `100.0%` InterCode-CTF `20/20`, `68.0%` SWE-bench Lite Docker resolution `17/25` / `96.0%` patched `24/25`). See [qwen4_128k_rb1024_heldout_100_report.md](eval/results/qwen4_128k_rb1024_heldout_100_report.md).
+- **Latest Local `Qwen4-35B-A3B` (`UD-IQ4_XS` via `lemond`, `128 KiB` no-reason compaction + `1024` reasoning budget default):** **73.5%** overall graded pass (`72 / 98`: `71.4%` FRAMES `25/35`, `55.6%` InterCode-Bash `10/18`, `100.0%` InterCode-CTF `20/20`, `68.0%` SWE-bench Lite Docker resolution `17/25` / `96.0%` patched `24/25`; note the `1024` cap was selected via sweep on those `25` SWE tasks—see [qwen4_128k_rb1024_heldout_100_report.md](eval/results/qwen4_128k_rb1024_heldout_100_report.md)).
 - **Historical Local Baseline (`Qwen3.6-35B-A3B-MTP-GGUF`):** **55.0%** (`55 / 100`: `62.9%` FRAMES, `55.0%` InterCode-Bash, `85.0%` InterCode-CTF, `20.0%` SWE-bench Lite Docker resolution / `76.0%` patched). See [baseline_100_report.md](eval/results/baseline_100_report.md).
 
 ---

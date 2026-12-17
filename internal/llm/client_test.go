@@ -1053,6 +1053,64 @@ func TestGeminiTransport_ReasoningBudgetInjection(t *testing.T) {
 		assert.Equal(t, float64(512), captured[0]["reasoning_budget_tokens"])
 	})
 
+	t.Run("WithSkipReasoningBudget suppresses Qwen4 default injection", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:  "test-key",
+			OpenAIModel:   "qwen4-35B-A3B",
+			OpenAIBaseURL: server.URL,
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(WithSkipReasoningBudget(context.Background()), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Compact retry"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 1)
+		_, exists := captured[0]["reasoning_budget_tokens"]
+		assert.False(t, exists)
+	})
+
+	t.Run("request model override beats defaultModel when unset", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:  "test-key",
+			OpenAIModel:   "qwen4-35B-A3B",
+			OpenAIBaseURL: server.URL,
+		}
+		client := NewClient(cfg, nil)
+
+		// Unrelated or non-qwen4 request model suppresses Qwen4 default injection.
+		for _, m := range []string{"Qwen3.6-35B-A3B-MTP-GGUF", "qwen40", "myqwen4test"} {
+			_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+				Model:    m,
+				Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Override"}},
+			})
+			require.NoError(t, err)
+		}
+		// Alias matching qwen4 still gets default 1024 even if defaultModel is non-Qwen4.
+		cfgNonQwen := &config.Config{
+			OpenAIAPIKey:  "test-key",
+			OpenAIModel:   "gemini-2.5-flash",
+			OpenAIBaseURL: server.URL,
+		}
+		clientNonQwen := NewClient(cfgNonQwen, nil)
+		_, err := clientNonQwen.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "openrouter/qwen/qwen-4-35b",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Alias"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 4)
+		for idx := 0; idx < 3; idx++ {
+			_, exists := captured[idx]["reasoning_budget_tokens"]
+			assert.False(t, exists, "model=%v should not get Qwen4 default", captured[idx]["model"])
+		}
+		assert.Equal(t, float64(1024), captured[3]["reasoning_budget_tokens"])
+	})
+
 	t.Run("non-qwen4 unset does not inject", func(t *testing.T) {
 		captured = nil
 		cfg := &config.Config{

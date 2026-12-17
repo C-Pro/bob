@@ -78,6 +78,22 @@ type Client struct {
 	firstByteTimeout time.Duration
 }
 
+type skipReasoningBudgetContextKey struct{}
+
+// WithSkipReasoningBudget returns a context marked to skip automatic reasoning-budget
+// injection (used, for example, when compaction retries without reasoning_effort).
+func WithSkipReasoningBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipReasoningBudgetContextKey{}, true)
+}
+
+func shouldSkipReasoningBudget(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipReasoningBudgetContextKey{}).(bool)
+	return skip
+}
+
 // geminiTransport preserves thought_signatures and extra_content metadata required by Google Gemini models during multi-turn tool calling.
 type geminiTransport struct {
 	base                    http.RoundTripper
@@ -109,7 +125,7 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			var bodyMap map[string]interface{}
 			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
 				sigChanged := g.injectThoughtSignatures(bodyMap)
-				budgetChanged := g.injectReasoningBudget(bodyMap)
+				budgetChanged := !shouldSkipReasoningBudget(req.Context()) && g.injectReasoningBudget(bodyMap)
 				if sigChanged || budgetChanged {
 					if newBytes, err := json.Marshal(bodyMap); err == nil {
 						bodyBytes = newBytes
@@ -246,16 +262,8 @@ func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}) 
 	if _, exists := bodyMap["reasoning_budget_tokens"]; exists {
 		return false
 	}
-	budget := g.reasoningBudgetTokens
-	if budget <= 0 && !g.reasoningBudgetExplicit {
-		modelName, _ := bodyMap["model"].(string)
-		if strings.TrimSpace(modelName) == "" {
-			modelName = g.defaultModel
-		}
-		if config.IsQwen4Model(modelName) {
-			budget = config.DefaultQwen4ReasoningBudgetTokens
-		}
-	}
+	modelName, _ := bodyMap["model"].(string)
+	budget := config.ResolveReasoningBudgetTokens(g.reasoningBudgetTokens, g.reasoningBudgetExplicit, modelName, g.defaultModel)
 	if budget <= 0 {
 		return false
 	}
