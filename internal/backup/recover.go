@@ -66,6 +66,10 @@ func RecoverDBsIfMissing(ctx context.Context, cfg *config.Config, obj *objectsto
 		slog.Info("no existing backup manifest found in object storage; starting fresh")
 		return false, nil
 	}
+	// Temporary fail-closed guard until Phase 5 switches recovery to BOBB v2.
+	if strings.TrimSpace(cfg.Secret) == "" {
+		return false, fmt.Errorf("legacy backup decryption secret is required until v2 recovery is enabled")
+	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return false, fmt.Errorf("failed to create data directory %s: %w", cfg.DataDir, err)

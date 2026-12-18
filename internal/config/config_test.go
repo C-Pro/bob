@@ -1,8 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -379,9 +388,9 @@ func TestConfigValidation(t *testing.T) {
 
 	cfg.S3Endpoint = "http://localhost:9000"
 	err = cfg.Validate(false)
-	assert.ErrorContains(t, err, "SECRET (or AUTH_SECRET) is required")
+	assert.ErrorContains(t, err, "BACKUP_ENCRYPTION_KEY (or BACKUP_ENCRYPTION_KEY_FILE) is required")
 
-	cfg.Secret = "my-secret-key"
+	cfg.BackupEncryptionKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 	err = cfg.Validate(false)
 	assert.ErrorContains(t, err, "S3_ACCESS_KEY and S3_SECRET_KEY are required")
 
@@ -1676,6 +1685,343 @@ func TestSleepConfigEnvAndValidation(t *testing.T) {
 				tc.mutate(cfg)
 				assert.ErrorContains(t, cfg.Validate(false), tc.errSub)
 			})
+		}
+	})
+}
+
+func testB64Key(fill byte) string {
+	raw := bytes.Repeat([]byte{fill}, BackupKeyLen)
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func TestBackupKeyConfigurationAndValidation(t *testing.T) {
+	t.Run("LoadFromEnvAndDeterministicKID", func(t *testing.T) {
+		kActive := testB64Key(0x11)
+		kOld1 := testB64Key(0x22)
+		decJSON, err := json.Marshal([]string{kOld1})
+		require.NoError(t, err)
+
+		t.Setenv("BACKUP_ENCRYPTION_KEY", kActive)
+		t.Setenv("BACKUP_ENCRYPTION_KEY_FILE", "")
+		t.Setenv("BACKUP_DECRYPTION_KEYS", string(decJSON))
+		t.Setenv("BACKUP_DECRYPTION_KEYS_FILE", "")
+		t.Setenv("BACKUP_ALLOW_LEGACY_V1", "true")
+		t.Setenv("BACKUP_ALLOW_LEGACY_CI", "true")
+		t.Setenv("BACKUP_REQUIRE_EXISTING", "true")
+		t.Setenv("SECRET", "legacy-v1-secret")
+		t.Setenv("S3_ENDPOINT", "http://127.0.0.1:9000")
+		t.Setenv("S3_BUCKET", "bob-backups")
+		t.Setenv("S3_ACCESS_KEY", "ak")
+		t.Setenv("S3_SECRET_KEY", "sk")
+
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate(false))
+		require.NotNil(t, cfg.BackupKeyring)
+		assert.True(t, cfg.BackupKeyring.HasActive)
+		assert.Len(t, cfg.BackupKeyring.Decryption, 1)
+		assert.True(t, cfg.BackupAllowLegacyV1)
+		assert.True(t, cfg.BackupAllowLegacyCI)
+		assert.True(t, cfg.BackupRequireExisting)
+
+		// Verify deterministic kid = SHA256("bob/backup/v2/kid" || key)[0:16]
+		rawKey := bytes.Repeat([]byte{0x11}, BackupKeyLen)
+		h := sha256.New()
+		_, _ = h.Write([]byte("bob/backup/v2/kid"))
+		_, _ = h.Write(rawKey)
+		var wantID [BackupKeyIDLen]byte
+		copy(wantID[:], h.Sum(nil)[:BackupKeyIDLen])
+		assert.Equal(t, wantID, cfg.BackupKeyring.Active.ID)
+		assert.Equal(t, wantID, ComputeBackupKeyID(rawKey))
+
+		got, ok := cfg.BackupKeyring.Lookup(wantID)
+		assert.True(t, ok)
+		assert.Equal(t, cfg.BackupKeyring.Active, got)
+
+		oldID := ComputeBackupKeyID(bytes.Repeat([]byte{0x22}, BackupKeyLen))
+		gotOld, ok := cfg.BackupKeyring.Lookup(oldID)
+		assert.True(t, ok)
+		assert.Equal(t, oldID, gotOld.ID)
+
+		// Redaction checks (%v, %#v, json.Marshal, slog.NewTextHandler)
+		assert.NotContains(t, cfg.BackupKeyring.Active.String(), kActive)
+		assert.Contains(t, cfg.BackupKeyring.Active.String(), cfg.BackupKeyring.Active.IDHex())
+		assert.NotContains(t, fmt.Sprintf("%#v", cfg.BackupKeyring.Active), kActive)
+		assert.NotContains(t, fmt.Sprintf("%#v", cfg.BackupKeyring.Active), fmt.Sprintf("%#v", rawKey))
+		assert.Contains(t, fmt.Sprintf("%#v", cfg.BackupKeyring.Active), cfg.BackupKeyring.Active.IDHex())
+
+		jsonKey, err := json.Marshal(cfg.BackupKeyring.Active)
+		require.NoError(t, err)
+		assert.NotContains(t, string(jsonKey), kActive)
+		assert.NotContains(t, string(jsonKey), "17,17,17")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		logger.Info("backup key", "key", cfg.BackupKeyring.Active)
+		assert.NotContains(t, logBuf.String(), kActive)
+		assert.Contains(t, logBuf.String(), cfg.BackupKeyring.Active.IDHex())
+
+		// Unknown kid and nil keyring lookup
+		var unknownID [BackupKeyIDLen]byte
+		unknownID[0] = 0xff
+		_, foundUnknown := cfg.BackupKeyring.Lookup(unknownID)
+		assert.False(t, foundUnknown)
+		var nilKR *BackupKeyring
+		_, foundNil := nilKR.Lookup(wantID)
+		assert.False(t, foundNil)
+	})
+
+	t.Run("FileLoadingPermissionsAndNewlineTrim", func(t *testing.T) {
+		dir := t.TempDir()
+		k1 := testB64Key(0x33)
+		k2 := testB64Key(0x44)
+
+		for _, tc := range []struct {
+			name    string
+			content string
+			perm    os.FileMode
+			wantErr string
+		}{
+			{name: "0600SingleLF", content: k1 + "\n", perm: 0o600},
+			{name: "0400SingleCRLF", content: k1 + "\r\n", perm: 0o400},
+			{name: "DoubleLFRejected", content: k1 + "\n\n", perm: 0o600, wantErr: "newline"},
+			{name: "Insecure0644", content: k1 + "\n", perm: 0o644, wantErr: "insecure permissions"},
+			{name: "Insecure0640", content: k1 + "\n", perm: 0o640, wantErr: "insecure permissions"},
+			{name: "Insecure0604", content: k1 + "\n", perm: 0o604, wantErr: "insecure permissions"},
+			{name: "Insecure0004", content: k1 + "\n", perm: 0o004, wantErr: "insecure permissions"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if runtime.GOOS == "windows" && strings.HasPrefix(tc.name, "Insecure") {
+					t.Skip("POSIX permission bits are Unix-specific")
+				}
+				p := filepath.Join(dir, tc.name+".key")
+				require.NoError(t, os.WriteFile(p, []byte(tc.content), 0o600))
+				require.NoError(t, os.Chmod(p, tc.perm))
+
+				cfg := Defaults()
+				cfg.BackupEncryptionKeyFile = p
+				kr, err := cfg.LoadBackupKeyring()
+				if tc.wantErr != "" {
+					require.Error(t, err)
+					assert.ErrorContains(t, err, tc.wantErr)
+					assert.NotContains(t, err.Error(), k1)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, kr)
+				assert.True(t, kr.HasActive)
+			})
+		}
+
+		// Decryption keys file with 0600 and trailing newline
+		decBytes, err := json.Marshal([]string{k2})
+		require.NoError(t, err)
+		decPath := filepath.Join(dir, "dec.json")
+		require.NoError(t, os.WriteFile(decPath, append(decBytes, '\n'), 0o600))
+
+		cfg := Defaults()
+		cfg.BackupDecryptionKeysFile = decPath
+		kr, err := cfg.LoadBackupKeyring()
+		require.NoError(t, err)
+		require.NotNil(t, kr)
+		assert.False(t, kr.HasActive)
+		assert.Len(t, kr.Decryption, 1)
+
+		// Symlink rejected
+		target := filepath.Join(dir, "real.key")
+		require.NoError(t, os.WriteFile(target, []byte(k1), 0o600))
+		link := filepath.Join(dir, "link.key")
+		require.NoError(t, os.Symlink(target, link))
+		cfgLink := Defaults()
+		cfgLink.BackupEncryptionKeyFile = link
+		_, err = cfgLink.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "symlink")
+
+		// Directory rejected
+		cfgDir := Defaults()
+		cfgDir.BackupEncryptionKeyFile = dir
+		_, err = cfgDir.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "regular file")
+
+		// Oversized file > 64 KiB rejected
+		bigPath := filepath.Join(dir, "big.key")
+		require.NoError(t, os.WriteFile(bigPath, bytes.Repeat([]byte("A"), int(MaxBackupKeyFileBytes)+1), 0o600))
+		cfgBig := Defaults()
+		cfgBig.BackupEncryptionKeyFile = bigPath
+		_, err = cfgBig.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "exceeds")
+	})
+
+	t.Run("MutualExclusivityAndInvalidKeyMaterial", func(t *testing.T) {
+		valid := testB64Key(0x55)
+
+		cfg := Defaults()
+		cfg.BackupEncryptionKey = valid
+		cfg.BackupEncryptionKeyFile = "/tmp/some-file"
+		assert.ErrorContains(t, cfg.Validate(false), "mutually exclusive")
+
+		cfg = Defaults()
+		cfg.BackupDecryptionKeys = "[]"
+		cfg.BackupDecryptionKeysFile = "/tmp/some-file"
+		assert.ErrorContains(t, cfg.Validate(false), "mutually exclusive")
+
+		unpadded := strings.TrimRight(valid, "=")
+		shortKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x55}, 16))
+		allZero := base64.StdEncoding.EncodeToString(make([]byte, BackupKeyLen))
+		// Noncanonical padding bits in final base64 char before '=' (for 32 bytes, 32*8=256 bits -> 43 chars + '='; last char has 2 pad bits)
+		nonCanonical := valid[:len(valid)-2] + "B="
+
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "InvalidBase64", raw: "not!valid!base64!"},
+			{name: "UnpaddedBase64", raw: unpadded},
+			{name: "NonCanonicalPadding", raw: nonCanonical},
+			{name: "WrongLength", raw: shortKey},
+			{name: "AllZeroKey", raw: allZero},
+			{name: "InlineNewline", raw: valid + "\n"},
+			{name: "WhitespaceOnly", raw: "   "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := Defaults()
+				c.BackupEncryptionKey = tc.raw
+				err := c.Validate(false)
+				require.Error(t, err)
+				if strings.TrimSpace(tc.raw) != "" {
+					assert.NotContains(t, err.Error(), strings.TrimSpace(tc.raw))
+				}
+			})
+		}
+	})
+
+	t.Run("KeyringLimitsDuplicatesAndCollisions", func(t *testing.T) {
+		// Exactly 8 decryption keys succeeds
+		keys8 := make([]string, MaxBackupDecryptionKeys)
+		for i := range keys8 {
+			keys8[i] = testB64Key(byte(0x10 + i))
+		}
+		raw8, err := json.Marshal(keys8)
+		require.NoError(t, err)
+
+		cfg := Defaults()
+		cfg.BackupEncryptionKey = testB64Key(0x99)
+		cfg.BackupDecryptionKeys = string(raw8)
+		kr, err := cfg.LoadBackupKeyring()
+		require.NoError(t, err)
+		assert.Len(t, kr.Decryption, MaxBackupDecryptionKeys)
+
+		// 9 keys rejected
+		keys9 := append(keys8, testB64Key(0x88))
+		raw9, err := json.Marshal(keys9)
+		require.NoError(t, err)
+		cfg.BackupDecryptionKeys = string(raw9)
+		_, err = cfg.LoadBackupKeyring()
+		assert.ErrorContains(t, err, fmt.Sprintf("at most %d keys", MaxBackupDecryptionKeys))
+
+		// Duplicate within decryption list rejected
+		dupDec, _ := json.Marshal([]string{testB64Key(0x21), testB64Key(0x21)})
+		cfg.BackupDecryptionKeys = string(dupDec)
+		_, err = cfg.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "duplicate backup encryption key")
+
+		// Duplicate matching active key rejected
+		sameAsActive, _ := json.Marshal([]string{testB64Key(0x99)})
+		cfg.BackupDecryptionKeys = string(sameAsActive)
+		_, err = cfg.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "duplicate backup encryption key")
+
+		// JSON null and trailing data rejected, empty [] accepted
+		cfg.BackupEncryptionKey = ""
+		cfg.BackupDecryptionKeys = "null"
+		_, err = cfg.LoadBackupKeyring()
+		assert.Error(t, err)
+
+		cfg.BackupDecryptionKeys = "[] {}"
+		_, err = cfg.LoadBackupKeyring()
+		assert.ErrorContains(t, err, "trailing JSON")
+
+		cfg.BackupDecryptionKeys = "[]"
+		krEmpty, err := cfg.LoadBackupKeyring()
+		require.NoError(t, err)
+		assert.Nil(t, krEmpty)
+
+		// Synthetic kid collision check
+		kA := BackupKey{ID: [BackupKeyIDLen]byte{1, 2, 3}, Key: [BackupKeyLen]byte{1}}
+		kB := BackupKey{ID: [BackupKeyIDLen]byte{1, 2, 3}, Key: [BackupKeyLen]byte{2}}
+		err = validateKeyringCollisions(&BackupKeyring{Active: kA, HasActive: true, Decryption: []BackupKey{kB}})
+		assert.ErrorContains(t, err, "collision")
+	})
+
+	t.Run("S3RequiresKeyButTrajectoryOnlyDoesNot", func(t *testing.T) {
+		// Trajectory-only config succeeds without BACKUP_ENCRYPTION_KEY
+		trajCfg := Defaults()
+		trajCfg.TrajectoryEnabled = true
+		trajCfg.TrajectoryS3Bucket = "traj-bucket"
+		trajCfg.S3Bucket = ""
+		trajCfg.S3Endpoint = "http://127.0.0.1:9000"
+		trajCfg.S3AccessKey = "ak"
+		trajCfg.S3SecretKey = "sk"
+		assert.NoError(t, trajCfg.Validate(false))
+
+		// S3 enabled with legacy V1 requires SECRET
+		s3Cfg := Defaults()
+		s3Cfg.S3Endpoint = "http://127.0.0.1:9000"
+		s3Cfg.S3Bucket = "bob-backups"
+		s3Cfg.S3AccessKey = "ak"
+		s3Cfg.S3SecretKey = "sk"
+		s3Cfg.BackupEncryptionKey = testB64Key(0xaa)
+		s3Cfg.BackupAllowLegacyV1 = true
+		s3Cfg.Secret = ""
+		assert.ErrorContains(t, s3Cfg.Validate(false), "SECRET (or AUTH_SECRET) is required when BACKUP_ALLOW_LEGACY_V1 is enabled")
+
+		s3Cfg.Secret = "legacy-secret"
+		assert.NoError(t, s3Cfg.Validate(false))
+
+		// Missing active key with populated historical keys and valid SECRET must still fail under S3
+		histOnly := Defaults()
+		histOnly.S3Endpoint = "http://127.0.0.1:9000"
+		histOnly.S3Bucket = "bob-backups"
+		histOnly.S3AccessKey = "ak"
+		histOnly.S3SecretKey = "sk"
+		histOnly.Secret = "legacy-secret"
+		histJSON, _ := json.Marshal([]string{testB64Key(0xbb)})
+		histOnly.BackupDecryptionKeys = string(histJSON)
+		assert.ErrorContains(t, histOnly.Validate(false), "BACKUP_ENCRYPTION_KEY (or BACKUP_ENCRYPTION_KEY_FILE) is required")
+	})
+
+	t.Run("MalformedHistoricalJSONAndBooleanEnvDefaults", func(t *testing.T) {
+		badZero, _ := json.Marshal([]string{base64.StdEncoding.EncodeToString(make([]byte, BackupKeyLen))})
+		badNewline, _ := json.Marshal([]string{testB64Key(0x12) + "\n"})
+
+		for _, raw := range []string{
+			`["not-base64!"]`,
+			string(badZero),
+			`[123]`,
+			string(badNewline),
+		} {
+			cfg := Defaults()
+			cfg.BackupDecryptionKeys = raw
+			_, err := cfg.LoadBackupKeyring()
+			require.Error(t, err)
+		}
+
+		// Default false booleans
+		t.Setenv("BACKUP_ALLOW_LEGACY_V1", "")
+		t.Setenv("BACKUP_ALLOW_LEGACY_CI", "")
+		t.Setenv("BACKUP_REQUIRE_EXISTING", "")
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.False(t, cfg.BackupAllowLegacyV1)
+		assert.False(t, cfg.BackupAllowLegacyCI)
+		assert.False(t, cfg.BackupRequireExisting)
+
+		// Invalid boolean env values rejected
+		for _, envName := range []string{"BACKUP_ALLOW_LEGACY_V1", "BACKUP_ALLOW_LEGACY_CI", "BACKUP_REQUIRE_EXISTING"} {
+			t.Setenv(envName, "maybe")
+			_, err := LoadFromEnv()
+			require.Error(t, err)
+			t.Setenv(envName, "")
 		}
 	})
 }

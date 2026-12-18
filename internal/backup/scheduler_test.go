@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,4 +107,49 @@ func TestSchedulerDoBackup(t *testing.T) {
 		}
 	}
 	assert.True(t, foundBackup, "expected backup file in S3 for bob.db")
+}
+
+func TestSchedulerDoBackupRejectsEmptyLegacySecret(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "bob.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec("CREATE TABLE test (id INTEGER PRIMARY KEY);")
+	require.NoError(t, err)
+
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client, err := objectstore.New(objectstore.Config{
+		Endpoint:  srv.URL,
+		Region:    "us-east-1",
+		Bucket:    "testbucket",
+		AccessKey: "AK",
+		SecretKey: "SK",
+		PathStyle: true,
+	})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		DataDir:             tempDir,
+		BackupEncryptionKey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+		Secret:              "",
+		S3BackupPrefix:      "bob_agent/",
+		S3BackupKeep:        5,
+		S3BackupInterval:    time.Hour,
+	}
+
+	scheduler := NewScheduler(cfg, client, func() map[string]*sql.DB {
+		return map[string]*sql.DB{"bob.db": db}
+	})
+
+	err = scheduler.DoBackup(context.Background())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "empty")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&requests))
 }

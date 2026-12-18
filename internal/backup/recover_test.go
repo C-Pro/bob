@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,4 +193,69 @@ func TestRecoverDBsCorruptOrWrongSecret(t *testing.T) {
 
 	_, err = RecoverDBsIfMissing(context.Background(), cfg, client, false)
 	assert.Error(t, err)
+}
+
+func TestRecoverDBsRejectsEmptyLegacySecret(t *testing.T) {
+	tempDir := t.TempDir()
+	destDir := filepath.Join(tempDir, "dest")
+
+	manifest := NewManifest()
+	manifest.Databases["bob.db"] = DBBackupEntry{
+		Key:       "bob_agent/bob.db/20260831T100000Z.bk",
+		Timestamp: time.Now().UTC(),
+		Size:      100,
+	}
+
+	var storedManifest []byte
+	var artifactGets int32
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path[len("/testbucket/"):]
+		switch r.Method {
+		case "PUT":
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			storedManifest = data
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "GET":
+			if key == "bob_agent/manifest.json" {
+				mu.Lock()
+				data := storedManifest
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+				return
+			}
+			atomic.AddInt32(&artifactGets, 1)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := objectstore.New(objectstore.Config{
+		Endpoint:  srv.URL,
+		Region:    "us-east-1",
+		Bucket:    "testbucket",
+		AccessKey: "AK",
+		SecretKey: "SK",
+		PathStyle: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, PutManifest(context.Background(), client, "bob_agent/", manifest))
+
+	cfg := &config.Config{
+		DataDir:             destDir,
+		BackupEncryptionKey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+		Secret:              "",
+		S3BackupPrefix:      "bob_agent/",
+	}
+
+	recovered, err := RecoverDBsIfMissing(context.Background(), cfg, client, false)
+	require.Error(t, err)
+	assert.False(t, recovered)
+	assert.ErrorContains(t, err, "secret")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&artifactGets))
+	assert.NoFileExists(t, filepath.Join(destDir, "bob.db"))
 }

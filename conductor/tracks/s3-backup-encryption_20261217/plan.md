@@ -15,12 +15,12 @@ All changes follow small, test-green increments per `GEMINI.md` and implement [`
   - [x] Write unit tests in `internal/objectstore/{client_test,sigv4_test}.go` covering `NoSuchKey` vs `NoSuchBucket`, pagination loop rejection, conditional SigV4 signing, and `412 Precondition Failed` handling
 
 ## Phase 2 (`config-keys-and-rotation`): Backup Encryption Key Configuration & Rotation Validation
-- [ ] Task: Add dedicated `BACKUP_*` configuration and keyring loading in `internal/config`
-  - [ ] Add `BACKUP_ENCRYPTION_KEY`, `BACKUP_ENCRYPTION_KEY_FILE`, `BACKUP_DECRYPTION_KEYS`, `BACKUP_DECRYPTION_KEYS_FILE`, `BACKUP_ALLOW_LEGACY_V1`, `BACKUP_ALLOW_LEGACY_CI`, and `BACKUP_REQUIRE_EXISTING` to `internal/config/config.go`
-  - [ ] Enforce mutual exclusivity of inline vs `*_FILE`, private Unix permissions (`0600`/`0400`, reject `0077`), bounded file read (`<= 64 KiB`), single terminal newline/CRLF trim, strict 32-byte standard base64 decoding, and all-zero rejection
-  - [ ] Parse up to `8` historical keys into a keyring, rejecting duplicates and `kid` collisions, and compute deterministic `kid = SHA256("bob/backup/v2/kid" || key)[0:16]`
-  - [ ] Require `BACKUP_ENCRYPTION_KEY(_FILE)` whenever `S3Enabled()` is true while preserving trajectory-only configs (`TRAJECTORY_ENABLED=true`, `S3_BUCKET=""`)
-  - [ ] Write unit tests in `internal/config/config_test.go` covering validation failures, file permissions, symlink/non-regular file rejection, keyring limits, and secret redaction in errors
+- [x] Task: Add dedicated `BACKUP_*` configuration and keyring loading in `internal/config`
+  - [x] Add `BACKUP_ENCRYPTION_KEY`, `BACKUP_ENCRYPTION_KEY_FILE`, `BACKUP_DECRYPTION_KEYS`, `BACKUP_DECRYPTION_KEYS_FILE`, `BACKUP_ALLOW_LEGACY_V1`, `BACKUP_ALLOW_LEGACY_CI`, and `BACKUP_REQUIRE_EXISTING` to `internal/config/config.go`
+  - [x] Enforce mutual exclusivity of inline vs `*_FILE`, private Unix permissions (`0600`/`0400`, reject `0077`), bounded file read (`<= 64 KiB`), single terminal newline/CRLF trim, strict 32-byte standard base64 decoding, and all-zero rejection
+  - [x] Parse up to `8` historical keys into a keyring, rejecting duplicates and `kid` collisions, and compute deterministic `kid = SHA256("bob/backup/v2/kid" || key)[0:16]`
+  - [x] Require `BACKUP_ENCRYPTION_KEY(_FILE)` whenever `S3Enabled()` is true while preserving trajectory-only configs (`TRAJECTORY_ENABLED=true`, `S3_BUCKET=""`)
+  - [x] Write unit tests in `internal/config/config_test.go` covering validation failures, file permissions, symlink/non-regular file rejection, keyring limits, and secret redaction in errors
 
 ## Phase 3 (`bobb-v2-wire-and-aead`): `BOBB` v2 Wire Format, `HKDF-SHA256`, Full AAD & Legacy v1 Hardening
 - [ ] Task: Implement `BOBB` v2 header codec & `Keyring` in `internal/backup`

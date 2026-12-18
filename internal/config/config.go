@@ -117,7 +117,15 @@ type Config struct {
 	DataDir                           string
 	EmbeddingModel                    string
 	EmbeddingPrecision                string
-	Secret                            string
+	Secret                            string         `json:"-"`
+	BackupEncryptionKey               string         `json:"-"`
+	BackupEncryptionKeyFile           string
+	BackupDecryptionKeys              string         `json:"-"`
+	BackupDecryptionKeysFile          string
+	BackupAllowLegacyV1               bool
+	BackupAllowLegacyCI               bool
+	BackupRequireExisting             bool
+	BackupKeyring                     *BackupKeyring `json:"-"`
 	S3Endpoint                        string
 	S3Region                          string
 	S3Bucket                          string
@@ -643,6 +651,29 @@ func LoadFromEnv() (*Config, error) {
 	cfg.S3SecretKey = os.Getenv("S3_SECRET_KEY")
 	cfg.S3BackupKeep = getEnvIntOrDefault("S3_BACKUP_KEEP", cfg.S3BackupKeep)
 
+	cfg.BackupEncryptionKey = os.Getenv("BACKUP_ENCRYPTION_KEY")
+	cfg.BackupEncryptionKeyFile = strings.TrimSpace(os.Getenv("BACKUP_ENCRYPTION_KEY_FILE"))
+	cfg.BackupDecryptionKeys = os.Getenv("BACKUP_DECRYPTION_KEYS")
+	cfg.BackupDecryptionKeysFile = strings.TrimSpace(os.Getenv("BACKUP_DECRYPTION_KEYS_FILE"))
+
+	backupAllowLegacyV1, err := getEnvBoolOrDefault("BACKUP_ALLOW_LEGACY_V1", cfg.BackupAllowLegacyV1)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BackupAllowLegacyV1 = backupAllowLegacyV1
+
+	backupAllowLegacyCI, err := getEnvBoolOrDefault("BACKUP_ALLOW_LEGACY_CI", cfg.BackupAllowLegacyCI)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BackupAllowLegacyCI = backupAllowLegacyCI
+
+	backupRequireExisting, err := getEnvBoolOrDefault("BACKUP_REQUIRE_EXISTING", cfg.BackupRequireExisting)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BackupRequireExisting = backupRequireExisting
+
 	trajEnabled, err := getEnvBoolOrDefault("TRAJECTORY_ENABLED", cfg.TrajectoryEnabled)
 	if err != nil {
 		return nil, err
@@ -1056,10 +1087,10 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if c.S3Bucket == "" && (!c.TrajectoryEnabled || c.TrajectoryBucket() == "") && c.S3Endpoint != "" {
 		return errors.New("S3_BUCKET and S3_ENDPOINT must be set together")
 	}
+	if err := c.ValidateBackupEncryption(); err != nil {
+		return err
+	}
 	if c.S3Enabled() {
-		if strings.TrimSpace(c.Secret) == "" {
-			return errors.New("SECRET (or AUTH_SECRET) is required when S3 backup is enabled")
-		}
 		if strings.TrimSpace(c.S3AccessKey) == "" || strings.TrimSpace(c.S3SecretKey) == "" {
 			return errors.New("S3_ACCESS_KEY and S3_SECRET_KEY are required when S3 backup is enabled")
 		}

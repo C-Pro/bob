@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,6 +84,10 @@ func (s *Scheduler) DoBackup(ctx context.Context) error {
 
 	if s.obj == nil {
 		return fmt.Errorf("object storage is not configured")
+	}
+	// Temporary fail-closed guard until Phase 4 switches Scheduler to the BOBB v2 writer.
+	if strings.TrimSpace(s.cfg.Secret) == "" {
+		return fmt.Errorf("legacy backup encryption secret is empty")
 	}
 
 	var dbs map[string]*sql.DB
