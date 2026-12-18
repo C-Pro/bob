@@ -237,11 +237,16 @@ func TestSchedule_EndToEndLifecycle(t *testing.T) {
 	}
 	assert.True(t, hasExec, "sandbox_exec should be exposed to pre-approved run")
 
-	// Verify schedule run count and next_run_at updated
-	updatedSched, err := st.GetSchedule(ctx, sched.ID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, updatedSched.RunCount)
-	assert.Equal(t, "SUCCESS", updatedSched.LastStatus)
+	// Verify schedule run count and next_run_at updated (RecordExecutionResult runs after ExecuteSchedule returns)
+	var updatedSched *scheduler.Schedule
+	require.Eventually(t, func() bool {
+		s, getErr := st.GetSchedule(ctx, sched.ID)
+		if getErr != nil {
+			return false
+		}
+		updatedSched = s
+		return s.RunCount == 1 && s.LastStatus == "SUCCESS"
+	}, 3*time.Second, 20*time.Millisecond, "expected schedule execution result to be recorded")
 	assert.True(t, updatedSched.NextRunAt > time.Now().Unix())
 
 	// 5. User cancels schedule via /schedule cancel db_backup
@@ -434,8 +439,8 @@ func TestSchedule_NoSandbox_RequiresApproval(t *testing.T) {
 	assert.Contains(t, resultMsg.Content, "⏱️ **Scheduled Task [daily_brief] completed:**")
 	assert.Contains(t, resultMsg.Content, "Daily brief completed without sandbox.")
 
-	updatedSched, err := st.GetSchedule(ctx, sched.ID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, updatedSched.RunCount)
-	assert.Equal(t, "SUCCESS", updatedSched.LastStatus)
+	require.Eventually(t, func() bool {
+		updatedSched, getErr := st.GetSchedule(ctx, sched.ID)
+		return getErr == nil && updatedSched.RunCount == 1 && updatedSched.LastStatus == "SUCCESS"
+	}, 3*time.Second, 20*time.Millisecond, "expected schedule execution result to be recorded")
 }
