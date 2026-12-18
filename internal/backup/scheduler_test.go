@@ -22,6 +22,7 @@ import (
 )
 
 func TestSchedulerDoBackup(t *testing.T) {
+	withFastArgon2(t)
 	tempDir := t.TempDir()
 	dbPath := filepath.Join(tempDir, "bob.db")
 

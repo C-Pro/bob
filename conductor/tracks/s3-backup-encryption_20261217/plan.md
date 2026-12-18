@@ -23,19 +23,19 @@ All changes follow small, test-green increments per `GEMINI.md` and implement [`
   - [x] Write unit tests in `internal/config/config_test.go` covering validation failures, file permissions, symlink/non-regular file rejection, keyring limits, and secret redaction in errors
 
 ## Phase 3 (`bobb-v2-wire-and-aead`): `BOBB` v2 Wire Format, `HKDF-SHA256`, Full AAD & Legacy v1 Hardening
-- [ ] Task: Implement `BOBB` v2 header codec & `Keyring` in `internal/backup`
-  - [ ] Define fixed 108-byte `HeaderV2` (`Magic`, `Version=2`, `ArtifactType`, `CipherSuite=1`, `KDF=1`, `Compression`, `Flags=0`, `HeaderLen=108`, `ChunkSize=65536`, zero Argon2 fields/reserved bytes, 16-byte `KeyID`, 16-byte `Salt`, 12-byte `BaseNonce`, 16-byte `GenerationID`, 16-byte `ObjectID`) in `internal/backup/header.go`
-  - [ ] Implement strict header parsing rejecting unknown versions, invalid type/compression pairings (`snapshot` requires `gzip`, `manifest` requires `none`), non-zero reserved/Argon2 fields, and wrong lengths
-  - [ ] Implement `crypto/hkdf` key derivation (`bob/backup/v2/artifact || type || genID || objID`) and `Keyring` lookup by `kid` in `internal/backup/crypto.go`
-- [ ] Task: Implement authenticated chunk writer/reader with canonical AAD & strict EOF
-  - [ ] Pass full AAD (`"bob/backup/v2/chunk" || rawHeader || chunkIndex || ciphertextLen || finalFlag || len(logicalName) || logicalName`) to `AES-256-GCM` `Seal`/`Open`
-  - [ ] Enforce `finalFlag ∈ {0,1}`, exact `65536`-byte non-final plaintext chunks, `0..65535`-byte final chunk (empty final chunk on exact multiple), chunk index overflow protection, single final chunk, and physical `io.EOF` with zero trailing bytes
-  - [ ] Update `internal/backup/pipeline.go` to drain authenticated AEAD stream on `gzip.Reader` `EOF`, reject concatenated gzip members, enforce `5 GiB` plaintext limit with `limit+1` + EOF check on both encode and decode, and compute artifact SHA-256 + ciphertext size during streaming
-- [ ] Task: Harden legacy `BOBB` v1 read-only decoder
-  - [ ] Remove `init()` `os.Getenv("CI")` downgrade from `internal/backup/crypto.go`; replace with an explicit test-only parameter hook in `*_test.go` so CI stays fast without timing out on repeated `(15, 65536, 4)` Argon2id derivations
-  - [ ] Enforce strict `hdr[4] ∈ {0,1}`, trailing-byte rejection, and full gzip/AEAD drain for v1 reads
-  - [ ] Implement gated `BACKUP_ALLOW_LEGACY_CI` chunk-0 replay fallback `(1, 16384, 1)` after `(15, 65536, 4)` auth failure
-  - [ ] Write unit + mutation tests in `internal/backup/{header,crypto,pipeline}_test.go` covering every header byte/reserved field, AAD tampering, cross-DB/cross-gen swap, chunk reordering, truncation, trailing bytes, concatenated gzip, `5 GiB` boundary, key rotation, injected-fast-param v1 tests, and a single minimal golden v1 `(15, 65536, 4)` + legacy CI `(1, 16384, 1)` fixture test (avoiding repeated full-cost Argon2id runs under CI timeouts)
+- [x] Task: Implement `BOBB` v2 header codec & `Keyring` in `internal/backup`
+  - [x] Define fixed 108-byte `HeaderV2` (`Magic`, `Version=2`, `ArtifactType`, `CipherSuite=1`, `KDF=1`, `Compression`, `Flags=0`, `HeaderLen=108`, `ChunkSize=65536`, zero Argon2 fields/reserved bytes, 16-byte `KeyID`, 16-byte `Salt`, 12-byte `BaseNonce`, 16-byte `GenerationID`, 16-byte `ObjectID`) in `internal/backup/header.go`
+  - [x] Implement strict header parsing rejecting unknown versions, invalid type/compression pairings (`snapshot` requires `gzip`, `manifest` requires `none`), non-zero reserved/Argon2 fields, and wrong lengths
+  - [x] Implement `crypto/hkdf` key derivation (`bob/backup/v2/artifact || type || genID || objID`) and `Keyring` lookup by `kid` in `internal/backup/crypto.go`
+- [x] Task: Implement authenticated chunk writer/reader with canonical AAD & strict EOF
+  - [x] Pass full AAD (`"bob/backup/v2/chunk" || rawHeader || chunkIndex || ciphertextLen || finalFlag || len(logicalName) || logicalName`) to `AES-256-GCM` `Seal`/`Open`
+  - [x] Enforce `finalFlag ∈ {0,1}`, exact `65536`-byte non-final plaintext chunks, `0..65535`-byte final chunk (empty final chunk on exact multiple), chunk index overflow protection, single final chunk, and physical `io.EOF` with zero trailing bytes
+  - [x] Update `internal/backup/pipeline.go` to drain authenticated AEAD stream on `gzip.Reader` `EOF`, reject concatenated gzip members, enforce `5 GiB` plaintext limit with `limit+1` + EOF check on both encode and decode, and compute artifact SHA-256 + ciphertext size during streaming
+- [x] Task: Harden legacy `BOBB` v1 read-only decoder
+  - [x] Remove `init()` `os.Getenv("CI")` downgrade from `internal/backup/crypto.go`; replace with an explicit test-only parameter hook in `*_test.go` so CI stays fast without timing out on repeated `(15, 65536, 4)` Argon2id derivations
+  - [x] Enforce strict `hdr[4] ∈ {0,1}`, trailing-byte rejection, and full gzip/AEAD drain for v1 reads
+  - [x] Implement gated `BACKUP_ALLOW_LEGACY_CI` chunk-0 replay fallback `(1, 16384, 1)` after `(15, 65536, 4)` auth failure
+  - [x] Write unit + mutation tests in `internal/backup/{header,crypto,pipeline}_test.go` covering every header byte/reserved field, AAD tampering, cross-DB/cross-gen swap, chunk reordering, truncation, trailing bytes, concatenated gzip, `5 GiB` boundary, key rotation, injected-fast-param v1 tests, and a single minimal golden v1 `(15, 65536, 4)` + legacy CI `(1, 16384, 1)` fixture test (avoiding repeated full-cost Argon2id runs under CI timeouts)
 
 ## Phase 4 (`encrypted-manifest-and-publication`): Encrypted `manifest.bobb`, Opaque Keys, Conditional Publication & Retention
 - [ ] Task: Implement encrypted `manifest.bobb` codec & validator

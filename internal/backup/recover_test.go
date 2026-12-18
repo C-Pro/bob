@@ -23,6 +23,7 @@ import (
 )
 
 func TestRecoverDBsIfMissing(t *testing.T) {
+	withFastArgon2(t)
 	tempDir := t.TempDir()
 	sourceDir := filepath.Join(tempDir, "source")
 	destDir := filepath.Join(tempDir, "dest")
