@@ -1097,8 +1097,8 @@ func (c *Config) Validate(requireAPIKey bool) error {
 		if c.S3BackupInterval <= 0 {
 			return errors.New("S3_BACKUP_INTERVAL must be greater than 0")
 		}
-		if c.S3BackupKeep <= 0 {
-			return errors.New("S3_BACKUP_KEEP must be greater than 0")
+		if c.S3BackupKeep <= 0 || c.S3BackupKeep > MaxBackupKeep {
+			return fmt.Errorf("S3_BACKUP_KEEP must be between 1 and %d", MaxBackupKeep)
 		}
 	}
 	if c.TrajectoryEnabled {

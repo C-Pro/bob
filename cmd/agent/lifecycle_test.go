@@ -259,6 +259,8 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 
 		var mu sync.Mutex
 		storedObjects := make(map[string][]byte)
+		etags := make(map[string]string)
+		seq := 0
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
@@ -269,7 +271,21 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 				data, _ := io.ReadAll(r.Body)
 				path := r.URL.Path
 				key := path[len("/testbucket/"):]
+				if r.Header.Get("If-None-Match") == "*" {
+					if _, exists := storedObjects[key]; exists {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
+				}
+				if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && etags[key] != ifMatch {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				seq++
+				etag := fmt.Sprintf(`"etag-%d"`, seq)
 				storedObjects[key] = data
+				etags[key] = etag
+				w.Header().Set("ETag", etag)
 				w.WriteHeader(http.StatusOK)
 			case "GET":
 				path := r.URL.Path
@@ -277,7 +293,7 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 					w.Header().Set("Content-Type", "application/xml")
 					_, _ = fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
 					for key, data := range storedObjects {
-						_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size></Contents>`, key, len(data))
+						_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>`, key, len(data), etags[key])
 					}
 					_, _ = fmt.Fprint(w, `</ListBucketResult>`)
 					return
@@ -289,6 +305,7 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 					_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 					return
 				}
+				w.Header().Set("ETag", etags[key])
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(data)
 			}
@@ -301,7 +318,6 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 		cmd := exec.CommandContext(ctx, binPath, "-backup", "-data-dir="+dataDir)
 		cmd.Env = append(os.Environ(),
 			"BESEDKA_URL=http://127.0.0.1:59999",
-			"SECRET=test-backup-secret",
 			"BACKUP_ENCRYPTION_KEY=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
 			"S3_ENDPOINT="+srv.URL,
 			"S3_BUCKET=testbucket",
@@ -317,7 +333,16 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 
 		mu.Lock()
 		defer mu.Unlock()
-		assert.NotEmpty(t, storedObjects["bob_agent/manifest.json"])
+		assert.NotEmpty(t, storedObjects["bob_agent/manifest.bobb"])
+		assert.Empty(t, storedObjects["bob_agent/manifest.json"])
+		var foundV2Blob bool
+		for k := range storedObjects {
+			if strings.HasPrefix(k, "bob_agent/v2/") && strings.HasSuffix(k, ".bk") {
+				foundV2Blob = true
+				assert.NotContains(t, k, "bob.db")
+			}
+		}
+		assert.True(t, foundV2Blob, "expected opaque v2 snapshot key")
 	})
 
 	t.Run("Startup recovery restores database from S3 when missing locally", func(t *testing.T) {

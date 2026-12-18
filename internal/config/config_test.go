@@ -399,7 +399,11 @@ func TestConfigValidation(t *testing.T) {
 	cfg.S3BackupInterval = 1 * time.Hour
 	cfg.S3BackupKeep = 0
 	err = cfg.Validate(false)
-	assert.ErrorContains(t, err, "S3_BACKUP_KEEP must be greater than 0")
+	assert.ErrorContains(t, err, "S3_BACKUP_KEEP must be between 1 and")
+
+	cfg.S3BackupKeep = MaxBackupKeep + 1
+	err = cfg.Validate(false)
+	assert.ErrorContains(t, err, "S3_BACKUP_KEEP must be between 1 and")
 
 	cfg.S3BackupKeep = 7
 	cfg.S3BackupInterval = 0

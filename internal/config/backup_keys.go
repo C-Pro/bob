@@ -21,6 +21,8 @@ const (
 	BackupKeyIDLen = 16
 	// MaxBackupDecryptionKeys is the maximum number of historical decryption keys in rotation.
 	MaxBackupDecryptionKeys = 8
+	// MaxBackupKeep is the maximum number of retained backup generations in manifest.bobb.
+	MaxBackupKeep = 1000
 	// MaxBackupKeyFileBytes bounds key file reads from *_FILE variables.
 	MaxBackupKeyFileBytes int64 = 64 << 10
 

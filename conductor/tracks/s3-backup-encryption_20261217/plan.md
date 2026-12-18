@@ -38,16 +38,16 @@ All changes follow small, test-green increments per `GEMINI.md` and implement [`
   - [x] Write unit + mutation tests in `internal/backup/{header,crypto,pipeline}_test.go` covering every header byte/reserved field, AAD tampering, cross-DB/cross-gen swap, chunk reordering, truncation, trailing bytes, concatenated gzip, `5 GiB` boundary, key rotation, injected-fast-param v1 tests, and a single minimal golden v1 `(15, 65536, 4)` + legacy CI `(1, 16384, 1)` fixture test (avoiding repeated full-cost Argon2id runs under CI timeouts)
 
 ## Phase 4 (`encrypted-manifest-and-publication`): Encrypted `manifest.bobb`, Opaque Keys, Conditional Publication & Retention
-- [ ] Task: Implement encrypted `manifest.bobb` codec & validator
-  - [ ] Define v2 manifest schema (`version`, `revision`, `updated_at`, `current_generation`, `generations[]`, `databases[]` with `plaintext_size`, `ciphertext_size`, `sha256`) in `internal/backup/manifest.go`
-  - [ ] Encrypt/decrypt `manifest.bobb` using `BOBB` v2 (`ArtifactType=2`, `Compression=0`, `logicalName="manifest.bobb"`) with `16 MiB` ciphertext/plaintext caps
-  - [ ] Enforce schema invariants (valid UUIDv4s, validated DB names via `^bob\.db$|^townhall\.db$|^dm_[A-Za-z0-9_-]+\.db$`, unique names/IDs, monotonic revision, newest-first order, header/manifest `kid` & `generation_id` & `object_id` consistency)
-- [ ] Task: Harden snapshot discovery and publication/pruning pipeline
-  - [ ] Update `internal/backup/snapshot.go` to restrict targets to recognized DB patterns, reject symlinks/non-regular files, propagate `os.ReadDir` errors, verify SQLite magic header on all DBs, and respect `ctx`
-  - [ ] Implement context-aware local advisory lock (`DATA_DIR/.bob-backup.lock`) shared by daemon and `--backup`
-  - [ ] Update `internal/backup/scheduler.go` to remove skipped first tick, join background scheduler cleanly before shutdown backup, check `artF.Close()` errors, generate fresh `GenerationID`/`ObjectID` UUIDs for `<prefix>v2/<gen-uuid>/<obj-uuid>.bk`, publish `manifest.bobb` via `If-Match`/`If-None-Match` *before* pruning, handle ambiguous timeouts by re-reading `manifest.bobb`, and prune only generations dropped from the newly confirmed manifest
-  - [ ] Implement safe orphan GC (`24h` grace period, strictly matching `v2/<uuid>/<uuid>.bk`, authenticated manifest + complete listing precondition, aborts on revision change or pagination anomaly, never runs during shutdown)
-  - [ ] Write unit + fault-injection tests in `internal/backup/{manifest,snapshot,prune,scheduler}_test.go` covering `keep=1` upload failure, conditional PUT `412` conflict, ambiguous timeout recovery, deleted DB retention across generations, and orphan GC guards
+- [x] Task: Implement encrypted `manifest.bobb` codec & validator
+  - [x] Define v2 manifest schema (`version`, `revision`, `updated_at`, `current_generation`, `generations[]`, `databases[]` with `plaintext_size`, `ciphertext_size`, `sha256`) in `internal/backup/manifest.go`
+  - [x] Encrypt/decrypt `manifest.bobb` using `BOBB` v2 (`ArtifactType=2`, `Compression=0`, `logicalName="manifest.bobb"`) with `16 MiB` ciphertext/plaintext caps
+  - [x] Enforce schema invariants (valid UUIDv4s, validated DB names via `^bob\.db$|^townhall\.db$|^dm_[A-Za-z0-9_-]+\.db$`, unique names/IDs, monotonic revision, newest-first order, header/manifest `kid` & `generation_id` & `object_id` consistency)
+- [x] Task: Harden snapshot discovery and publication/pruning pipeline
+  - [x] Update `internal/backup/snapshot.go` to restrict targets to recognized DB patterns, reject symlinks/non-regular files, propagate `os.ReadDir` errors, verify SQLite magic header on all DBs, and respect `ctx`
+  - [x] Implement context-aware local advisory lock (`DATA_DIR/.bob-backup.lock`) shared by daemon and `--backup`
+  - [x] Update `internal/backup/scheduler.go` to remove skipped first tick, join background scheduler cleanly before shutdown backup, check `artF.Close()` errors, generate fresh `GenerationID`/`ObjectID` UUIDs for `<prefix>v2/<gen-uuid>/<obj-uuid>.bk`, publish `manifest.bobb` via `If-Match`/`If-None-Match` *before* pruning, handle ambiguous timeouts by re-reading `manifest.bobb`, and prune only generations dropped from the newly confirmed manifest
+  - [x] Implement safe orphan GC (`24h` grace period, strictly matching `v2/<uuid>/<uuid>.bk`, authenticated manifest + complete listing precondition, aborts on revision change or pagination anomaly, never runs during shutdown)
+  - [x] Write unit + fault-injection tests in `internal/backup/{manifest,snapshot,prune,scheduler}_test.go` covering `keep=1` upload failure, conditional PUT `412` conflict, ambiguous timeout recovery, deleted DB retention across generations, and orphan GC guards
 
 ## Phase 5 (`crash-safe-recovery-and-migration`): Crash-Safe Staged Recovery, Downgrade Protection & Offline Verify
 - [ ] Task: Implement crash-safe staged restore & downgrade guards in `internal/backup/recover.go`
