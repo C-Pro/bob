@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"bob/internal/backup"
+	"bob/internal/config"
 	"bob/internal/objectstore"
 	"bob/internal/store"
 
@@ -345,13 +346,12 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 		assert.True(t, foundV2Blob, "expected opaque v2 snapshot key")
 	})
 
-	t.Run("Startup recovery restores database from S3 when missing locally", func(t *testing.T) {
+	t.Run("Startup recovery restores v2 database and verify-backup CLI works", func(t *testing.T) {
 		tempDir := t.TempDir()
 		sourceDir := filepath.Join(tempDir, "source")
 		dataDir := filepath.Join(tempDir, "data")
 		require.NoError(t, os.MkdirAll(sourceDir, 0755))
 
-		secret := "recovery-secret"
 		srcDBFile := filepath.Join(sourceDir, "bob.db")
 		srcDB, err := sql.Open("sqlite", srcDBFile)
 		require.NoError(t, err)
@@ -365,32 +365,44 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 		require.NoError(t, err)
 		require.NoError(t, srcDB.Close())
 
-		var buf bytes.Buffer
-		err = backup.EncodeSnapshot(srcDBFile, secret, &buf)
-		require.NoError(t, err)
-		artifact := buf.Bytes()
-
-		manifest := backup.NewManifest()
-		manifest.Databases["bob.db"] = backup.DBBackupEntry{
-			Key:       "bob_agent/bob.db/20260831T100000Z.bk",
-			Timestamp: time.Now().UTC(),
-			Size:      int64(len(artifact)),
-		}
-
 		var mu sync.Mutex
 		storedObjects := make(map[string][]byte)
-		storedObjects["bob_agent/bob.db/20260831T100000Z.bk"] = artifact
+		etags := make(map[string]string)
+		seq := 0
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			defer mu.Unlock()
 
 			path := r.URL.Path
+			if (path == "/testbucket" || path == "/testbucket/") && r.Method == "GET" {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
+				for key, data := range storedObjects {
+					_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>`, key, len(data), etags[key])
+				}
+				_, _ = fmt.Fprint(w, `</ListBucketResult>`)
+				return
+			}
 			key := path[len("/testbucket/"):]
 			switch r.Method {
 			case "PUT":
 				data, _ := io.ReadAll(r.Body)
+				if r.Header.Get("If-None-Match") == "*" {
+					if _, exists := storedObjects[key]; exists {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
+				}
+				if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && etags[key] != ifMatch {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				seq++
+				etag := fmt.Sprintf(`"etag-%d"`, seq)
 				storedObjects[key] = data
+				etags[key] = etag
+				w.Header().Set("ETag", etag)
 				w.WriteHeader(http.StatusOK)
 			case "GET":
 				data, ok := storedObjects[key]
@@ -399,13 +411,13 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 					_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 					return
 				}
+				w.Header().Set("ETag", etags[key])
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(data)
 			}
 		}))
 		defer srv.Close()
 
-		// Upload manifest to mock S3 using objectstore client
 		osClient, err := objectstore.New(objectstore.Config{
 			Endpoint:  srv.URL,
 			Region:    "us-east-1",
@@ -415,13 +427,20 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 			PathStyle: true,
 		})
 		require.NoError(t, err)
-		require.NoError(t, backup.PutManifest(context.Background(), osClient, "bob_agent/", manifest))
 
-		// Start agent in dataDir (where no DB exists)
+		const backupKeyB64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+		seedCfg := &config.Config{
+			DataDir:             sourceDir,
+			BackupEncryptionKey: backupKeyB64,
+			S3BackupPrefix:      "bob_agent/",
+			S3BackupKeep:        3,
+			S3BackupInterval:    time.Hour,
+		}
+		require.NoError(t, backup.NewScheduler(seedCfg, osClient, nil).DoBackup(context.Background()))
+
 		env := append(os.Environ(),
 			"BESEDKA_URL=http://127.0.0.1:59999",
-			"SECRET="+secret,
-			"BACKUP_ENCRYPTION_KEY=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+			"BACKUP_ENCRYPTION_KEY="+backupKeyB64,
 			"OPENAI_API_KEY=test-key",
 			"OPENAI_MODEL=test-model",
 			"EMBEDDING_MODEL=test-model",
@@ -431,11 +450,29 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 			"S3_SECRET_KEY=secret",
 			"S3_BACKUP_PREFIX=bob_agent/",
 		)
-		outputStr := runAgentUntilOutput(t, binPath, []string{"-data-dir=" + dataDir}, env, "database recovery from object storage completed", 5*time.Second)
 
+		// Verify backup offline + restore into explicit directory
+		verifyOutDir := filepath.Join(tempDir, "verified")
+		vCtx, vCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer vCancel()
+		vCmd := exec.CommandContext(vCtx, binPath, "-verify-backup", "-restore-backup-dir="+verifyOutDir)
+		vCmd.Env = env
+		vOut, err := vCmd.CombinedOutput()
+		require.NoError(t, err, "-verify-backup failed: %s", string(vOut))
+		assert.Contains(t, string(vOut), "backup verification completed successfully")
+		assert.FileExists(t, filepath.Join(verifyOutDir, "bob.db"))
+
+		// Passing -restore-backup-dir without -verify-backup exits with code 2
+		badCmd := exec.CommandContext(vCtx, binPath, "-restore-backup-dir="+verifyOutDir)
+		badCmd.Env = env
+		badOut, badErr := badCmd.CombinedOutput()
+		require.Error(t, badErr)
+		assert.Contains(t, string(badOut), "-restore-backup-dir requires -verify-backup")
+
+		// Start agent in empty dataDir -> recovers from S3 v2 backup
+		outputStr := runAgentUntilOutput(t, binPath, []string{"-data-dir=" + dataDir}, env, "database recovery from object storage completed", 5*time.Second)
 		assert.Contains(t, outputStr, "database recovery from object storage completed")
 
-		// Verify database was restored and has the table data
 		restoredDBFile := filepath.Join(dataDir, "bob.db")
 		assert.FileExists(t, restoredDBFile)
 

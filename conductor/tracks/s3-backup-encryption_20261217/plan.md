@@ -50,14 +50,14 @@ All changes follow small, test-green increments per `GEMINI.md` and implement [`
   - [x] Write unit + fault-injection tests in `internal/backup/{manifest,snapshot,prune,scheduler}_test.go` covering `keep=1` upload failure, conditional PUT `412` conflict, ambiguous timeout recovery, deleted DB retention across generations, and orphan GC guards
 
 ## Phase 5 (`crash-safe-recovery-and-migration`): Crash-Safe Staged Recovery, Downgrade Protection & Offline Verify
-- [ ] Task: Implement crash-safe staged restore & downgrade guards in `internal/backup/recover.go`
-  - [ ] Reconcile empty-installation check (treat recognized `.db`, `-wal`, `-shm` as existing local state; unrelated `.db` files neither trigger backup nor suppress restore; warn if `bob.db` missing alongside existing DM DBs)
-  - [ ] Enforce fail-closed downgrade protection: only confirmed `NoSuchKey` on `manifest.bobb` permits legacy v1 (`BACKUP_ALLOW_LEGACY_V1=true` + zero `v2/` objects) or fresh install (unless `BACKUP_REQUIRE_EXISTING=true`)
-  - [ ] Implement `0700` staging dir (`DATA_DIR/.restore-staging`), `0600` temp files, exact `ciphertext_size` + `sha256` + `plaintext_size` verification, SQLite magic + read-only `PRAGMA quick_check` (`"ok"`), durable `.restore-journal.json` resume/reconcile on restart, atomic promotion, and directory `Sync()`
-  - [ ] Write unit + crash-injection tests in `internal/backup/recover_test.go` covering path traversal (`../`), prefix escape, `NoSuchBucket` vs `NoSuchKey`, v2-objects-present downgrade block, partial-promotion restart recovery, `quick_check` failure, and legacy v1 migration
-- [ ] Task: Wire config, CLI verification & documentation updates
-  - [ ] Update `cmd/agent/main.go` to pass updated config/recovery options, ensure clean scheduler shutdown before final backup, and add minimal offline verify/decrypt flag (`--verify-backup` / `--restore-backup-dir` checking `manifest.bobb` + `PRAGMA integrity_check`)
-  - [ ] Update `README.md` and `ROADMAP.md` to fix encryption descriptions (`AES-256-GCM / HKDF-SHA256`, `BOBB` v2, new `BACKUP_*` env vars) and document key rotation, key-loss recovery, and v1->v2 migration
+- [x] Task: Implement crash-safe staged restore & downgrade guards in `internal/backup/recover.go`
+  - [x] Reconcile empty-installation check (treat recognized `.db`, `-wal`, `-shm` as existing local state; unrelated `.db` files neither trigger backup nor suppress restore; warn if `bob.db` missing alongside existing DM DBs)
+  - [x] Enforce fail-closed downgrade protection: only confirmed `NoSuchKey` on `manifest.bobb` permits legacy v1 (`BACKUP_ALLOW_LEGACY_V1=true` + zero `v2/` objects) or fresh install (unless `BACKUP_REQUIRE_EXISTING=true`)
+  - [x] Implement `0700` staging dir (`DATA_DIR/.restore-staging`), `0600` temp files, exact `ciphertext_size` + `sha256` + `plaintext_size` verification, SQLite magic + read-only `PRAGMA quick_check` (`"ok"`), durable `.restore-journal.json` resume/reconcile on restart, atomic promotion, and directory `Sync()`
+  - [x] Write unit + crash-injection tests in `internal/backup/recover_test.go` covering path traversal (`../`), prefix escape, `NoSuchBucket` vs `NoSuchKey`, v2-objects-present downgrade block, partial-promotion restart recovery, `quick_check` failure, and legacy v1 migration
+- [x] Task: Wire config, CLI verification & documentation updates
+  - [x] Update `cmd/agent/main.go` to pass updated config/recovery options, ensure clean scheduler shutdown before final backup, and add minimal offline verify/decrypt flag (`--verify-backup` / `--restore-backup-dir` checking `manifest.bobb` + `PRAGMA integrity_check`)
+  - [x] Update `README.md` and `ROADMAP.md` to fix encryption descriptions (`AES-256-GCM / HKDF-SHA256`, `BOBB` v2, new `BACKUP_*` env vars) and document key rotation, key-loss recovery, and v1->v2 migration
 
 ## Phase 6 (`verification-and-minio-ci`): End-to-End MinIO Integration & `make check`
 - [ ] Task: Expand integration & lifecycle tests

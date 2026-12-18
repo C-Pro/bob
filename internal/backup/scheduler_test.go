@@ -732,4 +732,46 @@ func TestSchedulerFaultInjection(t *testing.T) {
 		_, err = AcquireBackupLock(waitCtx, dir)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	})
+
+	t.Run("PendingRestoreJournalBlocksDoBackup", func(t *testing.T) {
+		now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+		s3 := newMockS3Server(func() time.Time { return now })
+		defer s3.close()
+		client := s3.client(t)
+
+		tempDir := t.TempDir()
+		createTestSQLiteFile(t, filepath.Join(tempDir, "bob.db"))
+		cfg := newTestConfig(tempDir, 1)
+		s := NewScheduler(cfg, client, nil)
+		s.now = func() time.Time { return now }
+
+		// Establish initial valid generation
+		require.NoError(t, s.DoBackup(context.Background()))
+		first, err := FetchManifestV2(context.Background(), client, "bob_agent/", cfg.BackupKeyring)
+		require.NoError(t, err)
+
+		// Write a pending restore journal into tempDir
+		require.NoError(t, saveRestoreJournal(tempDir, &RestoreJournal{
+			Version:      1,
+			GenerationID: first.Manifest.CurrentGeneration,
+			Files: []RestoreJournalFile{
+				{Name: "bob.db", PlaintextSize: 4096, PlainSHA256: strings.Repeat("a", 64)},
+			},
+		}))
+
+		var puts int32
+		s3.onPut = func(key string, r *http.Request, data []byte, srv *mockS3Server) (bool, int) {
+			atomic.AddInt32(&puts, 1)
+			return false, 0
+		}
+
+		err = s.DoBackup(context.Background())
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "restore journal")
+		assert.Equal(t, int32(0), atomic.LoadInt32(&puts))
+
+		after, err := FetchManifestV2(context.Background(), client, "bob_agent/", cfg.BackupKeyring)
+		require.NoError(t, err)
+		assert.Equal(t, first.Manifest.CurrentGeneration, after.Manifest.CurrentGeneration)
+	})
 }

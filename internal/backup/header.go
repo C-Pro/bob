@@ -277,36 +277,6 @@ func WriteHeaderV2(w io.Writer, h HeaderV2) ([HeaderV2Len]byte, error) {
 	return raw, nil
 }
 
-// WriteHeader writes the legacy v1 backup artifact header to w. If payload is provided, it is appended to w.
-func WriteHeader(w io.Writer, h Header, payload ...[]byte) error {
-	if len(h.Salt) > 255 {
-		return fmt.Errorf("backup: salt too long: %d", len(h.Salt))
-	}
-	version := h.Version
-	if version == 0 {
-		version = HeaderVersion1
-	}
-	if version != HeaderVersion1 {
-		return fmt.Errorf("backup: unsupported header version %d", version)
-	}
-
-	var buf bytes.Buffer
-	buf.Write(Magic[:])
-	buf.WriteByte(version)
-	buf.WriteByte(byte(len(h.Salt)))
-	buf.Write(h.Salt)
-
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	for _, p := range payload {
-		if _, err := w.Write(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // ReadHeaderFrom reads and parses the legacy v1 Header from r.
 func ReadHeaderFrom(r io.Reader) (Header, error) {
 	const fixedLen = 4 + 1 + 1 // magic (4) + version (1) + saltLen (1)

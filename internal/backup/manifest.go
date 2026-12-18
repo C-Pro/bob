@@ -437,25 +437,3 @@ func FetchManifest(ctx context.Context, obj *objectstore.Client, prefix string) 
 
 	return &m, nil
 }
-
-// PutManifest serializes and uploads the legacy v1 manifest to object storage (retired from production in Phase 5).
-func PutManifest(ctx context.Context, obj *objectstore.Client, prefix string, m *Manifest) error {
-	if obj == nil {
-		return fmt.Errorf("objectstore client is nil")
-	}
-	if m == nil {
-		return fmt.Errorf("manifest is nil")
-	}
-
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal manifest: %w", err)
-	}
-
-	key := prefix + ManifestFile
-	if err := obj.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
-		return fmt.Errorf("failed to upload manifest: %w", err)
-	}
-
-	return nil
-}

@@ -42,6 +42,8 @@ func main() {
 	reembedFlag := flag.Bool("reembed", false, "Alias for -regenerate-vectors")
 	initDBFlag := flag.Bool("init-db", false, "Skip S3 database recovery on startup and initialize fresh empty databases")
 	backupFlag := flag.Bool("backup", false, "Trigger an immediate full backup of all databases to S3 and exit")
+	verifyBackupFlag := flag.Bool("verify-backup", false, "Download, decrypt, and integrity-check the latest S3 backup generation and exit")
+	restoreBackupDirFlag := flag.String("restore-backup-dir", "", "With -verify-backup, write verified decrypted databases into an empty target directory")
 	sleepFlag := flag.Bool("sleep", false, "Run a one-shot non-parametric sleep consolidation and maintenance pass across active databases and exit")
 	sleepDryRunFlag := flag.Bool("sleep-dry-run", false, "Run read-only sleep inspection without writing to any database or invoking an LLM")
 	sleepRetryFailedFlag := flag.Bool("sleep-retry-failed", false, "With -sleep (or -sleep-dry-run), reset failed consolidation trajectories for retry")
@@ -149,6 +151,36 @@ func main() {
 		}
 	}
 
+	if strings.TrimSpace(*restoreBackupDirFlag) != "" && !*verifyBackupFlag {
+		slog.Error("-restore-backup-dir requires -verify-backup")
+		os.Exit(2)
+	}
+
+	// On-demand backup verification / offline restore via CLI flag
+	if *verifyBackupFlag {
+		if objClient == nil {
+			slog.Error("S3 object storage is not configured; cannot verify database backup")
+			os.Exit(1)
+		}
+		if err := cfg.Validate(false); err != nil {
+			slog.Error("configuration validation failed for backup verification", "error", err)
+			os.Exit(1)
+		}
+
+		slog.Info("verifying latest database backup generation in object storage", "bucket", cfg.S3Bucket, "prefix", cfg.S3BackupPrefix)
+		manifest, err := backup.VerifyBackup(ctx, cfg, objClient, strings.TrimSpace(*restoreBackupDirFlag))
+		if err != nil {
+			slog.Error("backup verification failed", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("backup verification completed successfully",
+			"revision", manifest.Revision,
+			"generation", manifest.CurrentGeneration,
+			"databases", len(manifest.Generations[0].Databases),
+		)
+		return
+	}
+
 	// On-demand backup execution via CLI flag
 	if *backupFlag {
 		if objClient == nil {
@@ -198,7 +230,7 @@ func main() {
 		"schedulerMaxMaxTurns", cfg.SchedulerMaxMaxTurns,
 	)
 
-	// Recover databases from object storage if missing locally
+	// Recover databases from object storage if missing locally (or enforce pending restore journal)
 	if objClient != nil {
 		recovered, err := backup.RecoverDBsIfMissing(ctx, cfg, objClient, *initDBFlag)
 		if err != nil {
@@ -207,6 +239,9 @@ func main() {
 		} else if recovered {
 			slog.Info("database recovery from object storage completed", "dataDir", cfg.DataDir)
 		}
+	} else if err := backup.CheckNoPendingRestoreJournal(cfg.DataDir); err != nil {
+		slog.Error("pending restore journal blocks startup without S3 configuration", "error", err)
+		os.Exit(1)
 	}
 
 	// Initialize SQLite database storage
@@ -254,6 +289,8 @@ func main() {
 
 	// Start periodic backup scheduler if S3 is enabled
 	var scheduler *backup.Scheduler
+	var schedCancel context.CancelFunc
+	var schedulerDone chan struct{}
 	if objClient != nil {
 		activeDBsProvider := func() map[string]*sql.DB {
 			active := map[string]*sql.DB{
@@ -266,9 +303,13 @@ func main() {
 			}
 			return active
 		}
+		var schedCtx context.Context
+		schedCtx, schedCancel = context.WithCancel(ctx)
+		schedulerDone = make(chan struct{})
 		scheduler = backup.NewScheduler(cfg, objClient, activeDBsProvider)
 		go func() {
-			if err := scheduler.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			defer close(schedulerDone)
+			if err := scheduler.Run(schedCtx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Error("backup scheduler stopped with error", "error", err)
 			}
 		}()
@@ -331,11 +372,15 @@ func main() {
 		flushCancel()
 	}
 
-	// Perform final database backup on shutdown
+	// Stop background scheduler and perform final database backup on shutdown
 	if scheduler != nil {
+		slog.Info("stopping background backup scheduler...")
+		schedCancel()
+		<-schedulerDone
+
 		slog.Info("performing final database backup on shutdown...")
 		bCtx, bCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := scheduler.DoBackup(bCtx); err != nil {
+		if err := scheduler.DoShutdownBackup(bCtx); err != nil {
 			slog.Error("final shutdown database backup failed", "error", err)
 		} else {
 			slog.Info("final shutdown database backup completed")

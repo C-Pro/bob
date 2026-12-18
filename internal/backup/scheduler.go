@@ -205,6 +205,10 @@ func (s *Scheduler) DoBackupWithOptions(ctx context.Context, runOrphanGC bool) e
 		}
 	}()
 
+	if err := CheckNoPendingRestoreJournal(s.cfg.DataDir); err != nil {
+		return fmt.Errorf("backup refused: %w", err)
+	}
+
 	keyring := s.cfg.BackupKeyring
 	if keyring == nil {
 		keyring, err = s.cfg.LoadBackupKeyring()

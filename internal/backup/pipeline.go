@@ -203,51 +203,6 @@ func decodeGzipStreamAtomic(ctx context.Context, decReader io.Reader, destPath s
 	return n, nil
 }
 
-// EncodeSnapshot reads a SQLite snapshot file, compresses it with gzip,
-// encrypts it with legacy BOBB v1 AES-256-GCM using a key derived from secret,
-// and streams the assembled artifact directly to w via chained writers.
-func EncodeSnapshot(snapshotPath string, secret string, w io.Writer) error {
-	snapFile, err := os.Open(snapshotPath)
-	if err != nil {
-		return fmt.Errorf("failed to open snapshot file: %w", err)
-	}
-	defer func() { _ = snapFile.Close() }()
-
-	crypter, err := NewCrypter([]byte(secret), nil)
-	if err != nil {
-		return fmt.Errorf("failed to initialize crypter: %w", err)
-	}
-
-	h := Header{
-		Version: HeaderVersion1,
-		Salt:    crypter.Salt(),
-	}
-	if err := WriteHeader(w, h); err != nil {
-		return fmt.Errorf("failed to write artifact header: %w", err)
-	}
-
-	encWriter, err := crypter.EncryptWriter(w)
-	if err != nil {
-		return fmt.Errorf("failed to initialize encrypt writer: %w", err)
-	}
-
-	gw := gzip.NewWriter(encWriter)
-	if _, err := io.Copy(gw, snapFile); err != nil {
-		_ = gw.Close()
-		_ = encWriter.Close()
-		return fmt.Errorf("gzip compression failed: %w", err)
-	}
-	if err := gw.Close(); err != nil {
-		_ = encWriter.Close()
-		return fmt.Errorf("gzip writer close failed: %w", err)
-	}
-	if err := encWriter.Close(); err != nil {
-		return fmt.Errorf("encrypt writer close failed: %w", err)
-	}
-
-	return nil
-}
-
 // DecodeSnapshot parses a legacy BOBB v1 artifact from r, decrypts it using secret,
 // decompresses the gzip payload, and streams the resulting SQLite database atomically to destPath.
 func DecodeSnapshot(r io.Reader, secret string, destPath string) error {

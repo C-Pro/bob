@@ -432,24 +432,6 @@ func (c *Crypter) Salt() []byte {
 	return saltCopy
 }
 
-// EncryptWriter returns an io.WriteCloser that encrypts written data in 64 KiB AES-256-GCM chunks to w.
-func (c *Crypter) EncryptWriter(w io.Writer) (io.WriteCloser, error) {
-	var baseNonce [nonceLen]byte
-	if _, err := rand.Read(baseNonce[:]); err != nil {
-		return nil, fmt.Errorf("failed to generate nonce: %w", err)
-	}
-	if _, err := w.Write(baseNonce[:]); err != nil {
-		return nil, fmt.Errorf("failed to write nonce: %w", err)
-	}
-
-	return &encryptWriter{
-		w:         w,
-		aead:      c.aead,
-		baseNonce: baseNonce,
-		buf:       make([]byte, 0, chunkSize),
-	}, nil
-}
-
 // DecryptReader returns an io.Reader that streams and decrypts 64 KiB AES-256-GCM chunks from r.
 func (c *Crypter) DecryptReader(r io.Reader) (io.Reader, error) {
 	var baseNonce [nonceLen]byte
@@ -494,68 +476,6 @@ func NewLegacyV1DecryptReader(r io.Reader, secret, salt []byte, allowLegacyCI bo
 		dr.fallbackSalt = append([]byte(nil), salt...)
 	}
 	return dr, nil
-}
-
-type encryptWriter struct {
-	w          io.Writer
-	aead       cipher.AEAD
-	baseNonce  [nonceLen]byte
-	chunkIndex uint64
-	buf        []byte
-	closed     bool
-}
-
-func (ew *encryptWriter) Write(p []byte) (int, error) {
-	if ew.closed {
-		return 0, fmt.Errorf("write on closed encryptWriter")
-	}
-	total := len(p)
-	for len(p) > 0 {
-		avail := chunkSize - len(ew.buf)
-		if avail > len(p) {
-			avail = len(p)
-		}
-		ew.buf = append(ew.buf, p[:avail]...)
-		p = p[avail:]
-		if len(ew.buf) == chunkSize {
-			if err := ew.flushChunk(false); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return total, nil
-}
-
-func (ew *encryptWriter) Close() error {
-	if ew.closed {
-		return nil
-	}
-	ew.closed = true
-	return ew.flushChunk(true)
-}
-
-func (ew *encryptWriter) flushChunk(isLast bool) error {
-	nonce := deriveChunkNonce(ew.baseNonce, ew.chunkIndex)
-	ew.chunkIndex++
-
-	ciphertext := ew.aead.Seal(nil, nonce[:], ew.buf, nil)
-	ew.buf = ew.buf[:0]
-
-	var hdr [5]byte
-	binary.BigEndian.PutUint32(hdr[:4], uint32(len(ciphertext)))
-	if isLast {
-		hdr[4] = 1
-	} else {
-		hdr[4] = 0
-	}
-
-	if _, err := ew.w.Write(hdr[:]); err != nil {
-		return fmt.Errorf("failed to write chunk header: %w", err)
-	}
-	if _, err := ew.w.Write(ciphertext); err != nil {
-		return fmt.Errorf("failed to write chunk ciphertext: %w", err)
-	}
-	return nil
 }
 
 type decryptReader struct {
@@ -705,24 +625,7 @@ func deriveKey(secret, salt []byte) []byte {
 	return deriveKeyWithParams(secret, salt, activeArgon2Params)
 }
 
-// Encrypt encrypts data into a byte slice using the streaming chunked AEAD format.
-func (c *Crypter) Encrypt(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	ew, err := c.EncryptWriter(&buf)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ew.Write(data); err != nil {
-		_ = ew.Close()
-		return nil, err
-	}
-	if err := ew.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// Decrypt decrypts ciphertext produced by Encrypt.
+// Decrypt decrypts legacy v1 ciphertext.
 func (c *Crypter) Decrypt(data []byte) ([]byte, error) {
 	dr, err := c.DecryptReader(bytes.NewReader(data))
 	if err != nil {

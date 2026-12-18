@@ -9,7 +9,7 @@ Bob is an AI agent for the [Besedka](https://github.com/c-pro/besedka) self-host
 - **Long-term isolated memory & RAG (`recall_memory`)** — persistent SQLite vector and FTS5 memory per chat with watermark tracking, background indexing upon ring buffer eviction, startup sequence catch-up, and strict privacy isolation (Townhall searches townhall memory; DMs search own DM + townhall memory)
 - **Multimodal image & file attachments** — automatic ingestion and base64 encoding of image thumbnails via OpenAI `image_url` payloads, plus inlined markdown code blocks for text-based code/config attachments
 - **Isolated sandbox execution (`bash_exec`, `file_manage`)** — secure tool-assisted command execution and per-user workspace file management with multi-driver support (Bubblewrap `bwrap` or Docker `docker`), fine-grained submounts, resource limits (CPU, memory, timeouts), and restricted network modes with an egress filtering proxy
-- **Automated S3 / object storage backups** — periodic snapshots of SQLite databases uploaded to S3-compatible storage (AWS S3, MinIO, Cloudflare R2, GCS) with retention management and optional database encryption
+- **Automated S3 / object storage backups** — periodic snapshots of SQLite databases encrypted client-side (`BOBB` v2: `AES-256-GCM` with `HKDF-SHA256`, authenticated headers/chunks/filenames, encrypted `manifest.bobb`, and opaque `v2/<gen>/<obj>.bk` keys) uploaded to S3-compatible storage (AWS S3, MinIO, Cloudflare R2, GCS) with generation-level retention management and crash-safe staged recovery
 - **Live web search** with resilient ordered fallback (`exa -> tavily -> parallel -> searxng -> wikipedia`, skipping unconfigured providers)
 - **Web page fetch & extraction** with readability parsing and dynamic rendering fallback
 - **Durable FSM & resilient tool loop** — SQLite-backed finite state machine executing tool loops with channel iteration caps (10 in Townhall, 20 in DMs), parallel read-only dispatch, ordered sequential mutating dispatch, per-step timeouts, exponential backoff retries for transient errors, delayed transition polling (`resume_at`), startup crash recovery, and automated retention pruning with incremental vacuuming
@@ -67,7 +67,7 @@ BOT_HANDLE=@botname
 | `DATA_DIR` | `./data` | Directory for SQLite databases, user workspaces, and models |
 | `EMBEDDING_MODEL` | `""` *(local MiniLM-L12-v2)* | HuggingFace embedding model ID or empty for local embedding |
 | `EMBEDDING_PRECISION` | `bf16` | Precision mode for local embeddings (`bf16`, `fp32`, `int8`) |
-| `SECRET` / `AUTH_SECRET` | `""` | Secret key used for database backup encryption |
+| `SECRET` / `AUTH_SECRET` | `""` | Legacy passphrase used solely for read-only `BOBB` v1 migration when `BACKUP_ALLOW_LEGACY_V1=true` |
 
 #### User-Validated Skills & Structured Memory
 
@@ -96,7 +96,7 @@ BOT_HANDLE=@botname
 
 #### S3-Compatible Automated Backups
 
-Bob can automatically create and upload snapshots of chat SQLite databases to S3-compatible object storage:
+Bob automatically creates and uploads client-side encrypted snapshots (`BOBB` v2 `AES-256-GCM` / `HKDF-SHA256`, encrypted `manifest.bobb`, opaque `v2/<gen-uuid>/<obj-uuid>.bk` keys) of recognized SQLite databases (`bob.db`, `townhall.db`, `dm_*.db`) to S3-compatible object storage. Backup publication assumes a **single writer host per S3 prefix/repository** (coordinated locally on Unix via `DATA_DIR/.bob-backup.lock`).
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -107,8 +107,22 @@ Bob can automatically create and upload snapshots of chat SQLite databases to S3
 | `S3_SECRET_KEY` | `""` | Object storage secret access key |
 | `S3_PATH_STYLE` | `true` | Use path-style S3 addressing (`true` or `false`) |
 | `S3_BACKUP_INTERVAL` | `1h` | Duration between automatic backup snapshots (e.g. `30m`, `1h`, `24h`) |
-| `S3_BACKUP_KEEP` | `7` | Number of most recent backups to retain in storage |
+| `S3_BACKUP_KEEP` | `7` | Number of most recent complete generations to retain in storage (`1..1000`) |
 | `S3_BACKUP_PREFIX` | `bob_agent/` | S3 key prefix for uploaded backup archives |
+| `BACKUP_ENCRYPTION_KEY` | `""` | *(Required when S3 backups enabled)* Standard base64-encoded 32-byte master key (`openssl rand -base64 32`) |
+| `BACKUP_ENCRYPTION_KEY_FILE` | `""` | Path to a private (`0600`/`0400`, non-symlink) file containing the active 32-byte base64 key (mutually exclusive with `BACKUP_ENCRYPTION_KEY`) |
+| `BACKUP_DECRYPTION_KEYS` | `""` | Optional JSON array of up to `8` historical base64 32-byte master keys for key rotation decryption |
+| `BACKUP_DECRYPTION_KEYS_FILE` | `""` | Path to a private (`0600`/`0400`, non-symlink) file containing the historical JSON key array (mutually exclusive with `BACKUP_DECRYPTION_KEYS`) |
+| `BACKUP_ALLOW_LEGACY_V1` | `false` | Permit read-only recovery from legacy `manifest.json` + `BOBB` v1 archives using `SECRET`/`AUTH_SECRET` when `manifest.bobb` and `v2/` objects are absent |
+| `BACKUP_ALLOW_LEGACY_CI` | `false` | Permit fallback to historical CI Argon2id parameters `(1, 16384, 1)` on chunk `0` during legacy v1 decryption |
+| `BACKUP_REQUIRE_EXISTING` | `false` | Disaster-recovery strict mode: fail startup if `manifest.bobb` is missing (`NoSuchKey`), taking precedence over fresh start and `BACKUP_ALLOW_LEGACY_V1` |
+
+##### Backup Operations: Verification, Key Rotation, Key Loss & Legacy v1 Migration
+
+- **Offline verification & restore check:** Run `go run ./cmd/agent -verify-backup` to fetch `manifest.bobb`, verify sizes, SHA-256 digests, AEAD/AAD tags, and SQLite `PRAGMA integrity_check` in a temporary directory (add `-restore-backup-dir /path/to/empty-dir` to keep the verified decrypted databases).
+- **Key rotation:** Add the outgoing active key to `BACKUP_DECRYPTION_KEYS` (or `*_FILE`), set the newly generated 32-byte key in `BACKUP_ENCRYPTION_KEY` (or `*_FILE`), and restart or run `-backup`. Retire the old key only after retained generations using its `kid` age out past `S3_BACKUP_KEEP`.
+- **Key loss:** `BOBB` v2 provides zero key-escrow or recovery backdoors. Losing both `BACKUP_ENCRYPTION_KEY` and the matching `BACKUP_DECRYPTION_KEYS` entry permanently renders encrypted `manifest.bobb` and `v2/` snapshots unrecoverable.
+- **Legacy v1 -> v2 migration:** On a clean `DATA_DIR`, start Bob with `BACKUP_ENCRYPTION_KEY` set, `BACKUP_ALLOW_LEGACY_V1=true`, and your previous `SECRET` (plus `BACKUP_ALLOW_LEGACY_CI=true` only if migrating archives written with old CI parameters). Bob stages and restores the legacy v1 databases, then publishes a fresh `BOBB` v2 generation and `manifest.bobb` on its next/shutdown backup. Once confirmed (via `-verify-backup`), remove `BACKUP_ALLOW_LEGACY_V1` and `SECRET`.
 
 #### Sandbox Execution (`bash_exec`, `file_manage`)
 
@@ -137,6 +151,12 @@ go run ./cmd/agent
 
 # Regenerate all vector embeddings across all chat databases (e.g. after changing embedding models)
 go run ./cmd/agent -regenerate-vectors
+
+# Trigger an immediate encrypted BOBB v2 backup
+go run ./cmd/agent -backup
+
+# Verify latest S3 backup generation (decrypt + SHA-256 + PRAGMA integrity_check)
+go run ./cmd/agent -verify-backup
 ```
 
 #### Standalone CLI One-Shot Frontend (`bob -p`)

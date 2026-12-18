@@ -38,7 +38,7 @@ The following subsystems are already implemented and tested in the repository:
   (`internal/chatcontext`), canonical SQLite storage (`internal/store`,
   `internal/agentstore`), conversational memory indexing and regeneration
   (`internal/memory`), local SIMD embeddings (`internal/llm/local_embedder.go`),
-  and Argon2id/Blake2b encrypted S3 backups (`internal/backup`).
+  and `BOBB` v2 `AES-256-GCM` / `HKDF-SHA256` encrypted S3 backups with encrypted `manifest.bobb` and opaque object keys (`internal/backup`).
 - **User-Validated Skills & Structured Memory:** Relational + CortexDB hybrid
   knowledge store (`internal/knowledge`), budget-bounded agent discovery/loading/
   proposal tools (`propose_*`, `discover_*`, `load_*` in
