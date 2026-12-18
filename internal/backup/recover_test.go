@@ -73,6 +73,7 @@ func TestRecoverDBsIfMissing(t *testing.T) {
 			data, ok := stored[key]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -163,6 +164,7 @@ func TestRecoverDBsCorruptOrWrongSecret(t *testing.T) {
 			data, ok := stored[key]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 				return
 			}
 			w.WriteHeader(http.StatusOK)

@@ -286,6 +286,7 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 				data, ok := storedObjects[key]
 				if !ok {
 					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 					return
 				}
 				w.WriteHeader(http.StatusOK)
@@ -369,6 +370,7 @@ insert into schema_version(version, description, is_current) values(-1, 'ancient
 				data, ok := storedObjects[key]
 				if !ok {
 					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 					return
 				}
 				w.WriteHeader(http.StatusOK)

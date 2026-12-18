@@ -93,16 +93,46 @@ func (c *Client) sign(req *http.Request, payloadHash string, now time.Time) {
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 
-	host := req.Host
+	host := strings.TrimSpace(req.Host)
 	if host == "" {
-		host = req.URL.Host
+		host = strings.TrimSpace(req.URL.Host)
 	}
 
-	// Signed headers: host, x-amz-content-sha256, x-amz-date (sorted, lowercase).
-	canonicalHeaders := "host:" + host + "\n" +
-		"x-amz-content-sha256:" + payloadHash + "\n" +
-		"x-amz-date:" + amzDate + "\n"
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	// Signed headers in strict lexicographical order:
+	// host, optional if-match, optional if-none-match, x-amz-content-sha256, x-amz-date.
+	var canonicalBuilder strings.Builder
+	signedNames := make([]string, 0, 5)
+
+	canonicalBuilder.WriteString("host:")
+	canonicalBuilder.WriteString(host)
+	canonicalBuilder.WriteByte('\n')
+	signedNames = append(signedNames, "host")
+
+	if ifMatch := strings.TrimSpace(req.Header.Get("If-Match")); ifMatch != "" {
+		canonicalBuilder.WriteString("if-match:")
+		canonicalBuilder.WriteString(ifMatch)
+		canonicalBuilder.WriteByte('\n')
+		signedNames = append(signedNames, "if-match")
+	}
+	if ifNoneMatch := strings.TrimSpace(req.Header.Get("If-None-Match")); ifNoneMatch != "" {
+		canonicalBuilder.WriteString("if-none-match:")
+		canonicalBuilder.WriteString(ifNoneMatch)
+		canonicalBuilder.WriteByte('\n')
+		signedNames = append(signedNames, "if-none-match")
+	}
+
+	canonicalBuilder.WriteString("x-amz-content-sha256:")
+	canonicalBuilder.WriteString(payloadHash)
+	canonicalBuilder.WriteByte('\n')
+	signedNames = append(signedNames, "x-amz-content-sha256")
+
+	canonicalBuilder.WriteString("x-amz-date:")
+	canonicalBuilder.WriteString(amzDate)
+	canonicalBuilder.WriteByte('\n')
+	signedNames = append(signedNames, "x-amz-date")
+
+	canonicalHeaders := canonicalBuilder.String()
+	signedHeaders := strings.Join(signedNames, ";")
 
 	canonicalURI := encodePath(req.URL.Path)
 	if canonicalURI == "" {

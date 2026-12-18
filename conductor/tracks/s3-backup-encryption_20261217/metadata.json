@@ -1,0 +1,8 @@
+{
+  "track_id": "s3-backup-encryption_20261217",
+  "type": "feature",
+  "status": "in_progress",
+  "created_at": "2026-12-17T14:55:42Z",
+  "updated_at": "2026-12-17T14:55:42Z",
+  "description": "Hardened BOBB v2 backup encryption at rest with authenticated chunk/header AAD, encrypted manifest.bobb, opaque S3 object keys, dedicated master key + rotation keyring, conditional publication, and crash-safe staged recovery."
+}

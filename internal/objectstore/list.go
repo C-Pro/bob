@@ -23,10 +23,24 @@ type listBucketResult struct {
 
 // List returns all objects whose key starts with prefix, following pagination.
 func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
+	limit := c.maxListResponseBytes
+	if limit <= 0 {
+		limit = defaultMaxListResponseBytes
+	}
+	maxPages := c.maxListPages
+	if maxPages <= 0 {
+		maxPages = defaultMaxListPages
+	}
+
 	var objects []Object
 	var continuation string
+	seenTokens := make(map[string]struct{})
 
-	for {
+	for page := 0; ; page++ {
+		if page >= maxPages {
+			return nil, fmt.Errorf("objectstore: list exceeded maximum page count (%d)", maxPages)
+		}
+
 		q := url.Values{}
 		q.Set("list-type", "2")
 		if prefix != "" {
@@ -38,15 +52,18 @@ func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
 
 		u, host := c.bucketURL(q.Encode())
 
-		resp, err := c.doRequest(ctx, "GET", u, host, 0, nil)
+		resp, err := c.doRequest(ctx, "GET", u, host, nil, 0, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("objectstore: failed to read list response: %w", err)
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("objectstore: list response exceeds %d byte limit", limit)
 		}
 
 		var result listBucketResult
@@ -63,9 +80,16 @@ func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
 			})
 		}
 
-		if !result.IsTruncated || result.NextContinuationToken == "" {
+		if !result.IsTruncated {
 			break
 		}
+		if result.NextContinuationToken == "" {
+			return nil, fmt.Errorf("objectstore: list response is truncated with empty NextContinuationToken")
+		}
+		if _, seen := seenTokens[result.NextContinuationToken]; seen {
+			return nil, fmt.Errorf("objectstore: duplicate continuation token in list response")
+		}
+		seenTokens[result.NextContinuationToken] = struct{}{}
 		continuation = result.NextContinuationToken
 	}
 

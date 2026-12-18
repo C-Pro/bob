@@ -60,6 +60,7 @@ func TestSchedulerDoBackup(t *testing.T) {
 			data, ok := storedObjects[key]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 				return
 			}
 			w.WriteHeader(http.StatusOK)

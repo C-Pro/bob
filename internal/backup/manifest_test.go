@@ -25,6 +25,7 @@ func TestManifestFetchAndPut(t *testing.T) {
 		case "GET":
 			if storedManifest == nil {
 				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<Error><Code>NoSuchKey</Code></Error>"))
 				return
 			}
 			w.WriteHeader(http.StatusOK)

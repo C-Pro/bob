@@ -14,12 +14,23 @@ import (
 	"time"
 )
 
-// ErrNotFound is returned by Get when the object does not exist (HTTP 404).
+// ErrNotFound is returned when the requested object key does not exist (NoSuchKey).
 var ErrNotFound = errors.New("objectstore: not found")
+
+// ErrNoSuchBucket is returned when the target bucket does not exist (NoSuchBucket).
+var ErrNoSuchBucket = errors.New("objectstore: no such bucket")
+
+// ErrPreconditionFailed is returned on HTTP 412 conditional request failure.
+var ErrPreconditionFailed = errors.New("objectstore: precondition failed")
 
 // maxSinglePut is the S3 limit for a single PUT (5 GiB). Larger objects require
 // multipart upload, which is intentionally not implemented.
 const maxSinglePut = 5 << 30
+
+const (
+	defaultMaxListResponseBytes int64 = 16 << 20
+	defaultMaxListPages               = 10000
+)
 
 // Config holds connection settings for an S3-compatible endpoint.
 type Config struct {
@@ -34,9 +45,11 @@ type Config struct {
 
 // Client is a configured S3-compatible object storage client.
 type Client struct {
-	cfg        Config
-	endpoint   *url.URL
-	httpClient *http.Client
+	cfg                  Config
+	endpoint             *url.URL
+	httpClient           *http.Client
+	maxListResponseBytes int64
+	maxListPages         int
 	// now returns the current time; overridable in tests.
 	now func() time.Time
 }
@@ -77,10 +90,12 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		cfg:        cfg,
-		endpoint:   ep,
-		httpClient: hc,
-		now:        time.Now,
+		cfg:                  cfg,
+		endpoint:             ep,
+		httpClient:           hc,
+		maxListResponseBytes: defaultMaxListResponseBytes,
+		maxListPages:         defaultMaxListPages,
+		now:                  time.Now,
 	}, nil
 }
 
@@ -127,8 +142,13 @@ type bodyFunc func() (body io.ReadCloser, payloadHash string, err error)
 // nil for bodyless requests (an empty payload hash is used). contentLength is
 // the body size in bytes (0 for bodyless requests); it is set explicitly so Go
 // never falls back to chunked transfer encoding.
-func (c *Client) doRequest(ctx context.Context, method string, u *url.URL, host string, contentLength int64, newBody bodyFunc) (*http.Response, error) {
-	const maxAttempts = 3
+func (c *Client) doRequest(ctx context.Context, method string, u *url.URL, host string, headers http.Header, contentLength int64, newBody bodyFunc) (*http.Response, error) {
+	maxAttempts := 3
+	if headers != nil && (headers.Get("If-Match") != "" || headers.Get("If-None-Match") != "") {
+		// Conditional requests must not auto-retry on ambiguous 5xx/transport errors:
+		// a committed attempt followed by a retry would spuriously return 412.
+		maxAttempts = 1
+	}
 	var lastErr error
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -150,11 +170,19 @@ func (c *Client) doRequest(ctx context.Context, method string, u *url.URL, host 
 
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 		if err != nil {
+			if body != nil {
+				_ = body.Close()
+			}
 			return nil, err
 		}
 		req.Host = host
 		req.ContentLength = contentLength
 		req.URL.RawPath = encodePath(req.URL.Path)
+		for k, vals := range headers {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
 
 		c.sign(req, payloadHash, c.now())
 
@@ -197,6 +225,22 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("objectstore: status %d: %s: %s", e.StatusCode, e.Code, e.Message)
 	}
 	return fmt.Sprintf("objectstore: status %d", e.StatusCode)
+}
+
+// Unwrap returns the matching sentinel error for classified S3 error codes.
+func (e *APIError) Unwrap() error {
+	switch e.StatusCode {
+	case http.StatusNotFound:
+		switch e.Code {
+		case "NoSuchKey":
+			return ErrNotFound
+		case "NoSuchBucket":
+			return ErrNoSuchBucket
+		}
+	case http.StatusPreconditionFailed:
+		return ErrPreconditionFailed
+	}
+	return nil
 }
 
 // parseAPIError reads (and closes) the error body and returns a typed error.

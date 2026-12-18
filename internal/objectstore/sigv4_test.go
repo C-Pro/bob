@@ -3,9 +3,85 @@ package objectstore
 import (
 	"encoding/hex"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestSignConditionalHeaders(t *testing.T) {
+	c := &Client{cfg: Config{
+		Region:    "us-east-1",
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		Bucket:    "examplebucket",
+	}}
+	ts := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
+	amzDate := "20130524T000000Z"
+	scope := "20130524/us-east-1/s3/aws4_request"
+	signingKey := deriveSigningKey(c.cfg.SecretKey, "20130524", "us-east-1", "s3")
+
+	t.Run("IfMatch", func(t *testing.T) {
+		req, err := http.NewRequest("PUT", "https://examplebucket.s3.amazonaws.com/manifest.bobb", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "examplebucket.s3.amazonaws.com"
+		req.Header.Set("If-Match", `"abc123"`)
+
+		c.sign(req, emptyPayloadHash, ts)
+
+		canonicalReq := strings.Join([]string{
+			"PUT",
+			"/manifest.bobb",
+			"",
+			"host:examplebucket.s3.amazonaws.com\n" +
+				"if-match:\"abc123\"\n" +
+				"x-amz-content-sha256:" + emptyPayloadHash + "\n" +
+				"x-amz-date:" + amzDate + "\n",
+			"host;if-match;x-amz-content-sha256;x-amz-date",
+			emptyPayloadHash,
+		}, "\n")
+		stringToSign := strings.Join([]string{algorithm, amzDate, scope, sha256Hex([]byte(canonicalReq))}, "\n")
+		wantSig := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
+		wantAuth := algorithm + " Credential=AKIAIOSFODNN7EXAMPLE/" + scope +
+			", SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date, Signature=" + wantSig
+
+		if got := req.Header.Get("Authorization"); got != wantAuth {
+			t.Errorf("Authorization mismatch:\n got: %q\nwant: %q", got, wantAuth)
+		}
+	})
+
+	t.Run("IfNoneMatch", func(t *testing.T) {
+		req, err := http.NewRequest("PUT", "https://examplebucket.s3.amazonaws.com/manifest.bobb", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "examplebucket.s3.amazonaws.com"
+		req.Header.Set("If-None-Match", "*")
+
+		c.sign(req, emptyPayloadHash, ts)
+
+		canonicalReq := strings.Join([]string{
+			"PUT",
+			"/manifest.bobb",
+			"",
+			"host:examplebucket.s3.amazonaws.com\n" +
+				"if-none-match:*\n" +
+				"x-amz-content-sha256:" + emptyPayloadHash + "\n" +
+				"x-amz-date:" + amzDate + "\n",
+			"host;if-none-match;x-amz-content-sha256;x-amz-date",
+			emptyPayloadHash,
+		}, "\n")
+		stringToSign := strings.Join([]string{algorithm, amzDate, scope, sha256Hex([]byte(canonicalReq))}, "\n")
+		wantSig := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
+		wantAuth := algorithm + " Credential=AKIAIOSFODNN7EXAMPLE/" + scope +
+			", SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=" + wantSig
+
+		if got := req.Header.Get("Authorization"); got != wantAuth {
+			t.Errorf("Authorization mismatch:\n got: %q\nwant: %q", got, wantAuth)
+		}
+	})
+}
 
 func TestSignKnownVector(t *testing.T) {
 	c := &Client{
