@@ -60,9 +60,9 @@ All changes follow small, test-green increments per `GEMINI.md` and implement [`
   - [x] Update `README.md` and `ROADMAP.md` to fix encryption descriptions (`AES-256-GCM / HKDF-SHA256`, `BOBB` v2, new `BACKUP_*` env vars) and document key rotation, key-loss recovery, and v1->v2 migration
 
 ## Phase 6 (`verification-and-minio-ci`): End-to-End MinIO Integration & `make check`
-- [ ] Task: Expand integration & lifecycle tests
-  - [ ] Update `internal/backup/integration_test.go` (build tag `integration`) against MinIO: v2 roundtrip (using fast `HKDF-SHA256` raw keys), opaque key listing verification (no `dm_*.db` names in bucket keys), conditional PUT `If-Match` conflict verification, key rotation + old key retirement, v1->v2 migration (using injected fast Argon2id params in CI), and interrupted-restore restart
-  - [ ] Update `cmd/agent/lifecycle_test.go` for new `BACKUP_ENCRYPTION_KEY` config and offline verify CLI tests
-- [ ] Task: Run full verification suite
-  - [ ] Run `go test -tags=integration -race ./internal/backup/...` against MinIO
-  - [ ] Run `make check` (`golangci-lint`, `go test -race`, `semgrep`, `osv-scanner`) and confirm 0 errors
+- [x] Task: Expand integration & lifecycle tests
+  - [x] Update `internal/backup/integration_test.go` (build tag `integration`) against MinIO: v2 roundtrip (using fast `HKDF-SHA256` raw keys), opaque key listing verification (no `dm_*.db` names in bucket keys), conditional PUT `If-Match` conflict verification, key rotation + old key retirement, v1->v2 migration (using injected fast Argon2id params in CI), and interrupted-restore restart
+  - [x] Update `cmd/agent/lifecycle_test.go` for new `BACKUP_ENCRYPTION_KEY` config and offline verify CLI tests
+- [x] Task: Run full verification suite
+  - [x] Run `go test -tags=integration -race ./internal/backup/...` against MinIO
+  - [x] Run `make check` (`golangci-lint`, `go test -race`, `semgrep`, `osv-scanner`) and confirm 0 errors

@@ -108,5 +108,5 @@
 
 ---
 
-- [~] **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)**
+- [x] **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)**
 *Link: [./tracks/s3-backup-encryption_20261217/](./tracks/s3-backup-encryption_20261217/) (Fixed 108-byte `BOBB` v2 envelope with `HKDF-SHA256` & full header/chunk/logical-name AAD, encrypted `manifest.bobb`, opaque `v2/<gen>/<obj>.bk` keys, `BACKUP_ENCRYPTION_KEY` + rotation keyring, conditional publication, and crash-safe staged recovery)*

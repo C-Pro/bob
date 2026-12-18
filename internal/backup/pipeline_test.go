@@ -173,7 +173,7 @@ func TestDecodeSnapshotV2SecurityRejections(t *testing.T) {
 
 	var exactGZBuf bytes.Buffer
 	gwExact := gzip.NewWriter(&exactGZBuf)
-	gwExact.Header.Extra = bytes.Repeat([]byte("X"), extraNeeded)
+	gwExact.Extra = bytes.Repeat([]byte("X"), extraNeeded)
 	_, err = gwExact.Write([]byte("exact-chunk-boundary-sqlite-payload"))
 	require.NoError(t, err)
 	require.NoError(t, gwExact.Close())

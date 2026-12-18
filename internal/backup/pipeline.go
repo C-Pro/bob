@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -169,8 +170,8 @@ func decodeGzipStreamAtomic(ctx context.Context, decReader io.Reader, destPath s
 		_ = os.Remove(tmpName)
 	}()
 
-	n, err := io.Copy(tmpFile, io.LimitReader(&contextReader{ctx: ctx, r: gr}, maxSnapshotBytes+1))
-	if err != nil {
+	n, err := io.CopyN(tmpFile, &contextReader{ctx: ctx, r: gr}, maxSnapshotBytes+1)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, fmt.Errorf("failed to write decompressed data: %w", err)
 	}
 	if n > maxSnapshotBytes {
