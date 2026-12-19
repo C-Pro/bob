@@ -1099,4 +1099,36 @@ func TestSystemOneClient_JevRetrySecurityAndProtocolIsolation(t *testing.T) {
 
 		assert.Equal(t, []string{"/v1/chat/completions", "/v1/systemone"}, paths)
 	})
+
+	t.Run("multi-question jev response keeps usage at request level without duplicating per entry", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model":"clef",
+				"answers":{
+					"compaction":{"type":"choice","choice":"skip","probabilities":{"skip":0.7,"compact":0.3}},
+					"outcome_prefix":{"type":"choice","choice":"passed","probabilities":{"failed":0.2,"passed":0.8}}
+				},
+				"usage":{"input_tokens":500,"output_tokens":20}
+			}`))
+		}))
+		defer srv.Close()
+
+		jev, err := NewSystemOneClient(testJevSystemOneConfig(srv.URL), srv.Client())
+		require.NoError(t, err)
+		resp, err := jev.Decide(context.Background(), DecisionRequest{
+			State: "s",
+			Decisions: []DecisionSpec{
+				{ID: "compaction", Task: SystemOneTaskCompaction},
+				{ID: "outcome_prefix", Task: SystemOneTaskOutcomePrefix},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 500, resp.PromptTokens)
+		require.Len(t, resp.Decisions, 2)
+		assert.Equal(t, 0, resp.Decisions[0].PrefixTokens)
+		assert.Equal(t, 0, resp.Decisions[0].SuffixTokens)
+		assert.Equal(t, 0, resp.Decisions[1].PrefixTokens)
+		assert.Equal(t, 0, resp.Decisions[1].SuffixTokens)
+	})
 }

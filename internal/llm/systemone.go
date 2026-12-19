@@ -896,6 +896,12 @@ func (c *SystemOneClient) decideJev(ctx context.Context, req DecisionRequest) (*
 			taskPtr = &t
 		}
 		prof := profileName
+		inputTokens := 0
+		outputTokens := 0
+		if len(resolvedList) == 1 {
+			inputTokens = max(0, parsed.Usage.InputTokens)
+			outputTokens = max(0, parsed.Usage.OutputTokens)
+		}
 		entries = append(entries, DecisionResultEntry{
 			ID:              r.id,
 			Task:            taskPtr,
@@ -908,13 +914,15 @@ func (c *SystemOneClient) decideJev(ctx context.Context, req DecisionRequest) (*
 				Profile: &prof,
 				Applied: true,
 			},
+			PrefixTokens: inputTokens,
+			SuffixTokens: outputTokens,
 		})
 	}
 
 	return &DecisionResponse{
 		Protocol:     config.SystemOneProtocolJev,
 		Decisions:    entries,
-		PromptTokens: parsed.Usage.InputTokens,
+		PromptTokens: max(0, parsed.Usage.InputTokens),
 		Latency:      latency,
 	}, nil
 }

@@ -2358,6 +2358,22 @@ func TestEmbeddingConfig_EnvAndEffectiveResolution(t *testing.T) {
 		assert.NotContains(t, body, "secret-embedding-value")
 		assert.NotContains(t, body, "secret-system1-value")
 	})
+
+	t.Run("HasDedicatedEmbeddingEndpoint", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1/"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingBaseURL = "https://openrouter.ai/api/v1"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		assert.True(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingModel = "none"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+	})
 }
 
 func TestSystemOneProtocol_ValidationAndURLNormalization(t *testing.T) {

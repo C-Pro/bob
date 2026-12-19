@@ -1327,6 +1327,19 @@ func (c *Config) HasActiveEmbeddingModel() bool {
 	return modelSetting != "" && modelSetting != "none" && modelSetting != "disabled" && modelSetting != "off"
 }
 
+// HasDedicatedEmbeddingEndpoint reports whether an active remote embedding model is routed
+// to an explicit EMBEDDING_BASE_URL distinct from the primary LLM base URL.
+func (c *Config) HasDedicatedEmbeddingEndpoint() bool {
+	if c == nil || !c.HasActiveEmbeddingModel() {
+		return false
+	}
+	embBase := strings.TrimSpace(c.EmbeddingBaseURL)
+	if embBase == "" {
+		return false
+	}
+	return strings.TrimRight(embBase, "/") != strings.TrimRight(c.primaryLLMBaseURL(), "/")
+}
+
 // EffectiveEmbeddingConfig resolves the effective base URL and API key for OpenAI-compatible
 // embedding requests, enforcing cross-origin secret isolation.
 func (c *Config) EffectiveEmbeddingConfig() (baseURL, apiKey string, err error) {

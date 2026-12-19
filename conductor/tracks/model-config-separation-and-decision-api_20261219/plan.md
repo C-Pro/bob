@@ -26,13 +26,13 @@
   - [x] Write unit tests in `internal/llm/systemone_test.go` covering `DecideCompaction`, `DecideLoopGuard`, `DecideOutcomePrefix`, `DecideCustom`, multimodal image validation, malformed/missing probability rejection, HTTP 429/5xx retry, and protocol isolation
 
 ## Phase 3 (`fsm-calibration-and-runtime-wiring`): FSM Calibration Compatibility & Integration Tests
-- [ ] Task: Accept `provider_calibrated` responses safely in FSM gating
-  - [ ] Update `validateCompactionCalibration` and `resolveEffectiveDeferThreshold` in `internal/fsm/compaction.go` to accept `ProbabilityKind == "provider_calibrated"` when `Calibration.Applied == true` without requiring `bob-s1`'s `RiskThreshold5Pct`, while preserving strict `calibrated_affine` enforcement for `bob-s1`
-  - [ ] Verify `internal/fsm/loop_guard.go` (`StallProbability()` and default threshold resolution) handles `provider_calibrated` entries cleanly across `shadow`, `hybrid`, `warn`, and `enforce` modes
-  - [ ] Log `system1Protocol` and whether a dedicated embedding endpoint is active during startup in `cmd/agent/main.go` (without logging API keys)
-- [ ] Task: Add end-to-end mock-server integration tests
-  - [ ] Test compaction gate, loop guard, and episode classification against a mock `POST /v1/systemone` server in `internal/fsm/` and `internal/memory/`
-  - [ ] Verify telemetry payloads (`SystemOneDecisionPayload`) record provider-calibrated probabilities, choice, tokens, and latency cleanly
+- [x] Task: Accept `provider_calibrated` responses safely in FSM gating
+  - [x] Update `validateCompactionCalibration` and `resolveEffectiveDeferThreshold` in `internal/fsm/compaction.go` to accept `ProbabilityKind == "provider_calibrated"` when `Calibration.Applied == true` without requiring `bob-s1`'s `RiskThreshold5Pct`, while preserving strict `calibrated_affine` enforcement for `bob-s1`
+  - [x] Verify `internal/fsm/loop_guard.go` (`StallProbability()` and default threshold resolution) handles `provider_calibrated` entries cleanly across `shadow`, `hybrid`, `warn`, and `enforce` modes
+  - [x] Log `system1Protocol` and whether a dedicated embedding endpoint is active during startup in `cmd/agent/main.go` (without logging API keys)
+- [x] Task: Add end-to-end mock-server integration tests
+  - [x] Test compaction gate, loop guard, and episode classification against a mock `POST /v1/systemone` server in `internal/fsm/` and `internal/memory/`
+  - [x] Verify telemetry payloads (`SystemOneDecisionPayload`) record provider-calibrated probabilities, choice, tokens, and latency cleanly
 
 ## Phase 4 (`docs-and-verification`): Documentation & Full Verification
 - [ ] Task: Update docs and templates
