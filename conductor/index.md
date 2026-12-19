@@ -105,3 +105,8 @@
 
 - [x] **Track: Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)**
 *Link: [./tracks/non-parametric-sleep_20261202/](./tracks/non-parametric-sleep_20261202/) (Phase 2.1 trajectory consolidation tracking, Phase 2.2 GEPA reflective skill proposer, Phase 2.3 archival memory & CortexDB garbage collection, scheduled sleep worker, `/sleep` command & CLI triggers)*
+
+---
+
+- [x] **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)**
+*Link: [./tracks/s3-backup-encryption_20261217/](./tracks/s3-backup-encryption_20261217/) (Fixed 108-byte `BOBB` v2 envelope with `HKDF-SHA256` & full header/chunk/logical-name AAD, encrypted `manifest.bobb`, opaque `v2/<gen>/<obj>.bk` keys, `BACKUP_ENCRYPTION_KEY` + rotation keyring, conditional publication, and crash-safe staged recovery)*
