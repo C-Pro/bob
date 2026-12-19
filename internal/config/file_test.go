@@ -997,3 +997,92 @@ func TestLoadFromFile_ReasoningEffort(t *testing.T) {
 	require.NoError(t, err)
 	assert.ErrorContains(t, cfgBad.ValidateCLI(), "LLM_REASONING_EFFORT")
 }
+
+func TestLoadFromFile_EmbeddingSectionAndPrecedence(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("top-level embedding overrides llm fallback", func(t *testing.T) {
+		p := filepath.Join(tempDir, "override.yaml")
+		content := `
+llm:
+  api_key: "or-secret"
+  base_url: "https://openrouter.ai/api/v1"
+  model: "qwen/qwen4-35b-a3b"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  base_url: "  https://generativelanguage.googleapis.com/v1beta/openai/  "
+  api_key: "  gm-emb-secret  "
+  model: "  gemini-embedding-2  "
+  precision: " INT8 "
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.EmbeddingBaseURL)
+		assert.Equal(t, "gm-emb-secret", cfg.EmbeddingAPIKey)
+		assert.Equal(t, "gemini-embedding-2", cfg.EmbeddingModel)
+		assert.Equal(t, "int8", cfg.EmbeddingPrecision)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("llm fallback preserved when embedding omits model and precision", func(t *testing.T) {
+		p := filepath.Join(tempDir, "partial.yaml")
+		content := `
+llm:
+  api_key: "or-secret"
+  base_url: "https://openrouter.ai/api/v1"
+  model: "qwen/qwen4-35b-a3b"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: "gm-emb-secret"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "legacy-embed", cfg.EmbeddingModel)
+		assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("ValidateCLI rejects invalid embedding URL and cross-origin missing key", func(t *testing.T) {
+		badURL := filepath.Join(tempDir, "bad_url.yaml")
+		require.NoError(t, os.WriteFile(badURL, []byte("llm:\n  api_key: k\n  model: m\nembedding:\n  base_url: \"ftp://bad\"\n"), 0600))
+		cfgBadURL, err := LoadFromFile(badURL)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgBadURL.ValidateCLI(), "invalid EMBEDDING_BASE_URL")
+
+		missingKey := filepath.Join(tempDir, "missing_key.yaml")
+		require.NoError(t, os.WriteFile(missingKey, []byte("llm:\n  api_key: or-k\n  base_url: \"https://openrouter.ai/api/v1\"\n  model: m\nembedding:\n  base_url: \"https://generativelanguage.googleapis.com/v1beta/openai/\"\n  model: \"gemini-embedding-2\"\n"), 0600))
+		cfgMissingKey, err := LoadFromFile(missingKey)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgMissingKey.ValidateCLI(), "EMBEDDING_API_KEY is required")
+
+		loopback := filepath.Join(tempDir, "loopback.yaml")
+		require.NoError(t, os.WriteFile(loopback, []byte("llm:\n  api_key: or-k\n  base_url: \"https://openrouter.ai/api/v1\"\n  model: m\nembedding:\n  base_url: \"http://127.0.0.1:11434/v1\"\n  model: \"nomic-embed-text\"\n"), 0600))
+		cfgLoopback, err := LoadFromFile(loopback)
+		require.NoError(t, err)
+		assert.NoError(t, cfgLoopback.ValidateCLI())
+	})
+
+	t.Run("explicit empty embedding.model clears legacy model while empty precision keeps legacy", func(t *testing.T) {
+		p := filepath.Join(tempDir, "explicit_empty.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  model: ""
+  precision: ""
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "", cfg.EmbeddingModel)
+		assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
+	})
+}

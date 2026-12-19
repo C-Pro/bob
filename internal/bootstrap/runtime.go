@@ -375,10 +375,14 @@ func ResolveEmbedder(cfg *config.Config, httpClient *http.Client, llmClient *llm
 	case modelSetting == "none" || modelSetting == "disabled" || modelSetting == "off":
 		return nil, nil
 	case modelSetting != "":
-		if llmClient == nil {
+		embClient, err := llm.NewEmbeddingClient(cfg, httpClient, llmClient)
+		if err != nil {
+			return nil, err
+		}
+		if embClient == nil {
 			return nil, nil
 		}
-		return llm.NewEmbedder(llmClient, cfg.EmbeddingModel), nil
+		return llm.NewEmbedder(embClient, cfg.EmbeddingModel), nil
 	case systemOneClient != nil && cfg.SystemOneEmbeddingsEnabled:
 		sysEmb, err := llm.NewSystemOneEmbedder(systemOneClient, cfg.SystemOneEmbeddingDims, cfg.SystemOneMaxSeqLen, cfg.SystemOneFallbackOnError)
 		if err != nil {
@@ -402,7 +406,7 @@ func ResolveManagementEmbedder(cfg *config.Config, httpClient *http.Client) (cor
 	}
 	modelSetting := strings.ToLower(strings.TrimSpace(cfg.EmbeddingModel))
 	if modelSetting != "" && modelSetting != "none" && modelSetting != "disabled" && modelSetting != "off" && emb == nil {
-		return nil, fmt.Errorf("embedding_model %q requires OpenAI or Gemini API credentials for live index updates", cfg.EmbeddingModel)
+		return nil, fmt.Errorf("embedding_model %q requires EMBEDDING_API_KEY or OpenAI/Gemini API credentials for live index updates", cfg.EmbeddingModel)
 	}
 	return emb, nil
 }

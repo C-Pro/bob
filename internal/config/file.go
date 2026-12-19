@@ -94,6 +94,12 @@ type fileConfig struct {
 		GeminiModel   *string `yaml:"gemini_model,omitempty"`
 		GeminiBaseURL *string `yaml:"gemini_base_url,omitempty"`
 	} `yaml:"llm"`
+	Embedding struct {
+		BaseURL   *string `yaml:"base_url"`
+		APIKey    *string `yaml:"api_key"`
+		Model     *string `yaml:"model"`
+		Precision *string `yaml:"precision"`
+	} `yaml:"embedding"`
 	Web struct {
 		ExaAPIKey               *string        `yaml:"exa_api_key"`
 		ExaBaseURL              *string        `yaml:"exa_base_url"`
@@ -303,10 +309,25 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
-		cfg.EmbeddingModel = *fc.LLM.EmbeddingModel
+		cfg.EmbeddingModel = strings.TrimSpace(*fc.LLM.EmbeddingModel)
 	}
 	if fc.LLM.EmbeddingPrecision != nil {
-		cfg.EmbeddingPrecision = strings.ToLower(*fc.LLM.EmbeddingPrecision)
+		cfg.EmbeddingPrecision = strings.ToLower(strings.TrimSpace(*fc.LLM.EmbeddingPrecision))
+	}
+
+	if fc.Embedding.BaseURL != nil {
+		cfg.EmbeddingBaseURL = strings.TrimSpace(*fc.Embedding.BaseURL)
+	}
+	if fc.Embedding.APIKey != nil {
+		cfg.EmbeddingAPIKey = strings.TrimSpace(*fc.Embedding.APIKey)
+	}
+	if fc.Embedding.Model != nil {
+		// Explicit empty string clears legacy llm.embedding_model to select automatic resolution.
+		cfg.EmbeddingModel = strings.TrimSpace(*fc.Embedding.Model)
+	}
+	if fc.Embedding.Precision != nil && strings.TrimSpace(*fc.Embedding.Precision) != "" {
+		// Empty precision keeps the legacy or default precision setting.
+		cfg.EmbeddingPrecision = strings.ToLower(strings.TrimSpace(*fc.Embedding.Precision))
 	}
 
 	// 2. Web Settings
@@ -680,6 +701,9 @@ func (c *Config) ValidateCLI() error {
 	}
 	if c.KnowledgeMaxDiscoveryLimit < c.KnowledgeDefaultDiscoveryLimit {
 		return fmt.Errorf("knowledge.max_discovery_limit (%d) cannot be less than default_discovery_limit (%d)", c.KnowledgeMaxDiscoveryLimit, c.KnowledgeDefaultDiscoveryLimit)
+	}
+	if err := c.validateEmbedding(); err != nil {
+		return err
 	}
 	if err := c.validateSystemOne(); err != nil {
 		return err

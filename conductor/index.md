@@ -110,3 +110,8 @@
 
 - [x] **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)**
 *Link: [./tracks/s3-backup-encryption_20261217/](./tracks/s3-backup-encryption_20261217/) (Fixed 108-byte `BOBB` v2 envelope with `HKDF-SHA256` & full header/chunk/logical-name AAD, encrypted `manifest.bobb`, opaque `v2/<gen>/<obj>.bk` keys, `BACKUP_ENCRYPTION_KEY` + rotation keyring, conditional publication, and crash-safe staged recovery)*
+
+---
+
+- [~] **Track: Model Config Separation & External Decision Model API (`EMBEDDING_*`, `SYSTEM1_PROTOCOL=jev`)**
+*Link: [./tracks/model-config-separation-and-decision-api_20261219/](./tracks/model-config-separation-and-decision-api_20261219/) (Independent `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` and YAML `embedding:` with cross-origin key isolation, zero-migration vector compatibility, and `SYSTEM1_PROTOCOL=jev` `POST /v1/systemone` adapter for Jev, Clef/Clef-Flash, and Kev)*

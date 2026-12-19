@@ -84,10 +84,10 @@ type Config struct {
 	BotHandle                         string
 	BesedkaURL                        string
 	BesedkaAPIKey                     string
-	OpenAIAPIKey                      string
+	OpenAIAPIKey                      string `json:"-"`
 	OpenAIModel                       string
 	OpenAIBaseURL                     string
-	GeminiAPIKey                      string // Deprecated: backward-compatible fallback for OpenAIAPIKey
+	GeminiAPIKey                      string `json:"-"` // Deprecated: backward-compatible fallback for OpenAIAPIKey
 	GeminiModel                       string // Deprecated: backward-compatible fallback for OpenAIModel
 	GeminiBaseURL                     string // Deprecated: backward-compatible fallback for OpenAIBaseURL
 	LLMRequestTimeout                 time.Duration
@@ -116,6 +116,8 @@ type Config struct {
 	tavilyQuotaExplicitInvalid        bool
 	tavilyRateExplicitInvalid         bool
 	DataDir                           string
+	EmbeddingBaseURL                  string
+	EmbeddingAPIKey                   string `json:"-"`
 	EmbeddingModel                    string
 	EmbeddingPrecision                string
 	Secret                            string         `json:"-"`
@@ -181,7 +183,7 @@ type Config struct {
 	FSMCompactionProbeTimeout         time.Duration
 	FSMCompactionPressureOnly         bool
 	SystemOneBaseURL                  string
-	SystemOneAPIKey                   string
+	SystemOneAPIKey                   string `json:"-"`
 	SystemOneModel                    string
 	SystemOneTimeout                  time.Duration
 	SystemOneMaxSeqLen                int
@@ -388,6 +390,8 @@ func Defaults() *Config {
 		CLIMaxIterations:                  100,
 		FSMRetentionDays:                  7,
 		DataDir:                           "./data",
+		EmbeddingBaseURL:                  "",
+		EmbeddingAPIKey:                   "",
 		EmbeddingModel:                    "",
 		EmbeddingPrecision:                "bf16",
 		S3Region:                          "us-east-1",
@@ -657,6 +661,8 @@ func LoadFromEnv() (*Config, error) {
 	cfg.DMToolMaxIterations = getEnvIntOrDefault("DM_TOOL_MAX_ITERATIONS", cfg.DMToolMaxIterations)
 	cfg.FSMRetentionDays = getEnvIntOrDefault("FSM_RETENTION_DAYS", cfg.FSMRetentionDays)
 	cfg.DataDir = getEnvOrDefault("DATA_DIR", cfg.DataDir)
+	cfg.EmbeddingBaseURL = strings.TrimSpace(os.Getenv("EMBEDDING_BASE_URL"))
+	cfg.EmbeddingAPIKey = strings.TrimSpace(os.Getenv("EMBEDDING_API_KEY"))
 	cfg.EmbeddingModel = getEnvOrDefault("EMBEDDING_MODEL", cfg.EmbeddingModel)
 	cfg.EmbeddingPrecision = strings.ToLower(getEnvOrDefault("EMBEDDING_PRECISION", cfg.EmbeddingPrecision))
 
@@ -1136,6 +1142,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 			return errors.New("TRAJECTORY_FLUSH_DELAY must be greater than 0")
 		}
 	}
+	if err := c.validateEmbedding(); err != nil {
+		return err
+	}
 	if err := c.validateSystemOne(); err != nil {
 		return err
 	}
@@ -1158,6 +1167,168 @@ func (c *Config) validateCompactionProbeTimeout() error {
 	}
 	if c.FSMCompactionProbeTimeout == 0 {
 		c.FSMCompactionProbeTimeout = DefaultCompactionProbeTimeout
+	}
+	return nil
+}
+
+func (c *Config) primaryLLMBaseURL() string {
+	if c == nil {
+		return ""
+	}
+	if baseURL := strings.TrimSpace(c.OpenAIBaseURL); baseURL != "" {
+		return baseURL
+	}
+	return strings.TrimSpace(c.GeminiBaseURL)
+}
+
+func (c *Config) primaryLLMAPIKey() string {
+	if c == nil {
+		return ""
+	}
+	if apiKey := strings.TrimSpace(c.OpenAIAPIKey); apiKey != "" {
+		return apiKey
+	}
+	return strings.TrimSpace(c.GeminiAPIKey)
+}
+
+// IsLoopbackURL reports whether rawURL is a valid http/https URL targeting a loopback host
+// (localhost, 127.0.0.0/8, or ::1) without userinfo.
+func IsLoopbackURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.Contains(trimmed, "#") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if u.User != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// HasActiveEmbeddingModel reports whether EmbeddingModel selects a remote OpenAI-compatible
+// embedding model (non-empty and not none/disabled/off).
+func (c *Config) HasActiveEmbeddingModel() bool {
+	if c == nil {
+		return false
+	}
+	modelSetting := strings.ToLower(strings.TrimSpace(c.EmbeddingModel))
+	return modelSetting != "" && modelSetting != "none" && modelSetting != "disabled" && modelSetting != "off"
+}
+
+// EffectiveEmbeddingConfig resolves the effective base URL and API key for OpenAI-compatible
+// embedding requests, enforcing cross-origin secret isolation.
+func (c *Config) EffectiveEmbeddingConfig() (baseURL, apiKey string, err error) {
+	if c == nil {
+		return "", "", errors.New("configuration is required")
+	}
+
+	primaryBase := c.primaryLLMBaseURL()
+	primaryKey := c.primaryLLMAPIKey()
+	embBase := strings.TrimSpace(c.EmbeddingBaseURL)
+	embKey := strings.TrimSpace(c.EmbeddingAPIKey)
+
+	if embBase == "" {
+		apiKey = embKey
+		if apiKey == "" {
+			apiKey = primaryKey
+		}
+		return primaryBase, apiKey, nil
+	}
+
+	if err := validateEmbeddingBaseURL(embBase); err != nil {
+		return "", "", fmt.Errorf("invalid EMBEDDING_BASE_URL: %w", err)
+	}
+
+	sameOrigin, originErr := SameOrigin(embBase, primaryBase)
+	if originErr == nil && sameOrigin {
+		apiKey = embKey
+		if apiKey == "" {
+			apiKey = primaryKey
+		}
+		return embBase, apiKey, nil
+	}
+
+	if embKey != "" {
+		return embBase, embKey, nil
+	}
+	if IsLoopbackURL(embBase) {
+		return embBase, "", nil
+	}
+	return "", "", errors.New("EMBEDDING_API_KEY is required when EMBEDDING_BASE_URL uses a different remote origin from the primary LLM endpoint")
+}
+
+func validateEmbeddingBaseURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("URL cannot be empty")
+	}
+	if strings.Contains(trimmed, "#") {
+		return errors.New("URL must not contain fragments")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("invalid URL syntax")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid URL scheme %q, must be http or https", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("URL must not contain userinfo")
+	}
+	if u.ForceQuery || u.RawQuery != "" {
+		return errors.New("URL must not contain query parameters")
+	}
+	if u.Fragment != "" {
+		return errors.New("URL must not contain fragments")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("URL must specify a hostname")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return errors.New("URL has empty port")
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		portNum, convErr := strconv.Atoi(rawPort)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return errors.New("URL port must be between 1 and 65535")
+		}
+	}
+	if _, err := NormalizeOrigin(trimmed); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validateEmbedding() error {
+	c.EmbeddingBaseURL = strings.TrimSpace(c.EmbeddingBaseURL)
+	c.EmbeddingAPIKey = strings.TrimSpace(c.EmbeddingAPIKey)
+	c.EmbeddingModel = strings.TrimSpace(c.EmbeddingModel)
+
+	if c.EmbeddingBaseURL != "" {
+		if err := validateEmbeddingBaseURL(c.EmbeddingBaseURL); err != nil {
+			return fmt.Errorf("invalid EMBEDDING_BASE_URL: %w", err)
+		}
+	}
+	if c.HasActiveEmbeddingModel() {
+		if _, _, err := c.EffectiveEmbeddingConfig(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1273,17 +1444,26 @@ func NormalizeOrigin(rawURL string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("URL cannot be empty")
 	}
-	u, err := url.ParseRequestURI(trimmed)
+	if strings.Contains(trimmed, "#") {
+		return "", errors.New("URL must not contain fragments")
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid URL: %w", err)
+		return "", errors.New("invalid URL syntax")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("invalid URL scheme %q, must be http or https", u.Scheme)
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return "", errors.New("URL must specify a hostname")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("URL has empty port")
 	}
 	port := u.Port()
 	if port == "" {
@@ -1292,6 +1472,12 @@ func NormalizeOrigin(rawURL string) (string, error) {
 		} else {
 			port = "80"
 		}
+	} else {
+		portNum, convErr := strconv.Atoi(port)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return "", errors.New("URL port must be between 1 and 65535")
+		}
+		port = strconv.Itoa(portNum)
 	}
 	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port)), nil
 }

@@ -2,6 +2,9 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +13,7 @@ import (
 	"bob/internal/config"
 	"bob/internal/llm"
 
+	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -287,5 +291,103 @@ func TestBuildWebSearchService_ProviderSelectionAndOrder(t *testing.T) {
 		cfg := &config.Config{}
 		svc := buildWebSearchService(cfg, nil, nil)
 		assert.Empty(t, svc.ProviderNames())
+	})
+}
+
+func TestResolveEmbedder_DedicatedEndpointAndCredentials(t *testing.T) {
+	t.Run("routes embeddings to separate endpoint without leaking OpenAI key", func(t *testing.T) {
+		var gotAuth string
+		embServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			assert.Equal(t, "/embeddings", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.EmbeddingResponse{
+				Object: "list",
+				Data:   []openai.Embedding{{Index: 0, Embedding: []float32{0.1, 0.2}}},
+			})
+		}))
+		defer embServer.Close()
+
+		cfg := testConfig(t)
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1"
+		cfg.OpenAIAPIKey = "openrouter-secret"
+		cfg.EmbeddingBaseURL = embServer.URL
+		cfg.EmbeddingAPIKey = "gemini-secret"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+
+		emb, err := ResolveEmbedder(cfg, embServer.Client(), nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, emb)
+
+		vec, err := emb.Embed(context.Background(), "hello")
+		require.NoError(t, err)
+		assert.Equal(t, []float32{0.1, 0.2}, vec)
+		assert.Equal(t, "Bearer gemini-secret", gotAuth)
+	})
+
+	t.Run("loopback unauthenticated endpoint works without OpenAI key", func(t *testing.T) {
+		gotAuth := "sentinel"
+		embServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.EmbeddingResponse{
+				Object: "list",
+				Data:   []openai.Embedding{{Index: 0, Embedding: []float32{0.3}}},
+			})
+		}))
+		defer embServer.Close()
+
+		cfg := testConfig(t)
+		cfg.OpenAIAPIKey = ""
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1"
+		cfg.EmbeddingBaseURL = embServer.URL
+		cfg.EmbeddingAPIKey = ""
+		cfg.EmbeddingModel = "local-nomic"
+
+		emb, err := ResolveEmbedder(cfg, embServer.Client(), nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, emb)
+
+		_, err = emb.Embed(context.Background(), "hello")
+		require.NoError(t, err)
+		assert.Empty(t, gotAuth)
+	})
+
+	t.Run("cross-origin remote endpoint without EMBEDDING_API_KEY fails closed", func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1"
+		cfg.OpenAIAPIKey = "openrouter-secret"
+		cfg.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+
+		emb, err := ResolveEmbedder(cfg, nil, nil, nil)
+		require.ErrorContains(t, err, "EMBEDDING_API_KEY is required")
+		assert.Nil(t, emb)
+	})
+
+	t.Run("ResolveManagementEmbedder error references EMBEDDING_API_KEY", func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.OpenAIAPIKey = ""
+		cfg.GeminiAPIKey = ""
+		cfg.OpenAIBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+
+		emb, err := ResolveManagementEmbedder(cfg, nil)
+		require.ErrorContains(t, err, "EMBEDDING_API_KEY")
+		assert.Nil(t, emb)
+	})
+
+	t.Run("ResolveManagementEmbedder succeeds with only EMBEDDING_API_KEY", func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.OpenAIAPIKey = ""
+		cfg.GeminiAPIKey = ""
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1"
+		cfg.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfg.EmbeddingAPIKey = "emb-only-key"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+
+		emb, err := ResolveManagementEmbedder(cfg, nil)
+		require.NoError(t, err)
+		require.NotNil(t, emb)
 	})
 }
