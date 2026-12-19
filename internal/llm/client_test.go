@@ -1073,6 +1073,101 @@ func TestGeminiTransport_ReasoningBudgetInjection(t *testing.T) {
 		assert.False(t, exists)
 	})
 
+	t.Run("LLMReasoningEffort injects low, preserves per-call none, skips under context flag, and suppresses qwen4 budget when none", func(t *testing.T) {
+		captured = nil
+		cfg := &config.Config{
+			OpenAIAPIKey:       "test-key",
+			OpenAIModel:        "gemini-helium",
+			OpenAIBaseURL:      server.URL,
+			LLMReasoningEffort: "low",
+		}
+		client := NewClient(cfg, nil)
+
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "gemini-helium",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Normal"}},
+		})
+		require.NoError(t, err)
+
+		_, err = client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:           "gemini-helium",
+			ReasoningEffort: "none",
+			Messages:        []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Compact"}},
+		})
+		require.NoError(t, err)
+
+		_, err = client.CreateChatCompletion(WithSkipReasoningBudget(context.Background()), openai.ChatCompletionRequest{
+			Model:    "gemini-helium",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Compact retry"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 3)
+		assert.Equal(t, "low", captured[0]["reasoning_effort"])
+		assert.Equal(t, "none", captured[1]["reasoning_effort"])
+		_, hasEffortOnSkip := captured[2]["reasoning_effort"]
+		assert.False(t, hasEffortOnSkip)
+
+		captured = nil
+		qwenCfg := &config.Config{
+			OpenAIAPIKey:             "test-key",
+			OpenAIModel:              "qwen4-35B-A3B",
+			OpenAIBaseURL:            server.URL,
+			LLMReasoningEffort:       "none",
+			LLMReasoningBudgetTokens: 512,
+		}
+		qwenClient := NewClient(qwenCfg, nil)
+		_, err = qwenClient.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Disable thinking"}},
+		})
+		require.NoError(t, err)
+
+		_, err = qwenClient.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:           "qwen4-35B-A3B",
+			ReasoningEffort: "high",
+			Messages:        []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Override high"}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 2)
+		assert.Equal(t, "none", captured[0]["reasoning_effort"])
+		_, hasBudget := captured[0]["reasoning_budget_tokens"]
+		assert.False(t, hasBudget)
+		assert.Equal(t, "high", captured[1]["reasoning_effort"])
+		assert.Equal(t, float64(512), captured[1]["reasoning_budget_tokens"])
+
+		// Qwen4 with configured low keeps default 1024 budget; enable_thinking=false suppresses both
+		captured = nil
+		qwenLowCfg := &config.Config{
+			OpenAIAPIKey:       "test-key",
+			OpenAIModel:        "qwen4-35B-A3B",
+			OpenAIBaseURL:      server.URL,
+			LLMReasoningEffort: "low",
+		}
+		qwenLowClient := NewClient(qwenLowCfg, nil)
+		_, err = qwenLowClient.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Low effort"}},
+		})
+		require.NoError(t, err)
+
+		_, err = qwenLowClient.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:              "qwen4-35B-A3B",
+			Messages:           []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "No thinking template"}},
+			ChatTemplateKwargs: map[string]any{"enable_thinking": false},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 2)
+		assert.Equal(t, "low", captured[0]["reasoning_effort"])
+		assert.Equal(t, float64(1024), captured[0]["reasoning_budget_tokens"])
+		_, hasEffortTemplateOff := captured[1]["reasoning_effort"]
+		_, hasBudgetTemplateOff := captured[1]["reasoning_budget_tokens"]
+		assert.False(t, hasEffortTemplateOff)
+		assert.False(t, hasBudgetTemplateOff)
+	})
+
 	t.Run("request model override beats defaultModel when unset", func(t *testing.T) {
 		captured = nil
 		cfg := &config.Config{

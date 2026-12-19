@@ -980,3 +980,20 @@ sleep:
 		}
 	})
 }
+
+func TestLoadFromFile_ReasoningEffort(t *testing.T) {
+	tempDir := t.TempDir()
+
+	validPath := filepath.Join(tempDir, "valid.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte("llm:\n  api_key: k\n  model: gemini-helium\n  reasoning_effort: \" LOW \"\n"), 0600))
+	cfg, err := LoadFromFile(validPath)
+	require.NoError(t, err)
+	assert.Equal(t, "low", cfg.LLMReasoningEffort)
+	assert.NoError(t, cfg.ValidateCLI())
+
+	invalidPath := filepath.Join(tempDir, "invalid.yaml")
+	require.NoError(t, os.WriteFile(invalidPath, []byte("llm:\n  api_key: k\n  model: gemini-helium\n  reasoning_effort: \"turbo\"\n"), 0600))
+	cfgBad, err := LoadFromFile(invalidPath)
+	require.NoError(t, err)
+	assert.ErrorContains(t, cfgBad.ValidateCLI(), "LLM_REASONING_EFFORT")
+}

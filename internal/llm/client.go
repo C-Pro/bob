@@ -101,10 +101,11 @@ type geminiTransport struct {
 	signatures              map[string]string
 	reasoningBudgetTokens   int
 	reasoningBudgetExplicit bool
+	reasoningEffort         string
 	defaultModel            string
 }
 
-func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reasoningBudgetExplicit bool, defaultModel string) *geminiTransport {
+func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reasoningBudgetExplicit bool, reasoningEffort, defaultModel string) *geminiTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
@@ -113,6 +114,7 @@ func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reaso
 		signatures:              make(map[string]string),
 		reasoningBudgetTokens:   reasoningBudgetTokens,
 		reasoningBudgetExplicit: reasoningBudgetExplicit,
+		reasoningEffort:         strings.ToLower(strings.TrimSpace(reasoningEffort)),
 		defaultModel:            defaultModel,
 	}
 }
@@ -125,8 +127,10 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			var bodyMap map[string]interface{}
 			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
 				sigChanged := g.injectThoughtSignatures(bodyMap)
-				budgetChanged := !shouldSkipReasoningBudget(req.Context()) && g.injectReasoningBudget(bodyMap)
-				if sigChanged || budgetChanged {
+				skipReasoning := shouldSkipReasoningBudget(req.Context())
+				effortChanged := !skipReasoning && g.injectReasoningEffort(bodyMap)
+				budgetChanged := !skipReasoning && g.injectReasoningBudget(bodyMap)
+				if sigChanged || effortChanged || budgetChanged {
 					if newBytes, err := json.Marshal(bodyMap); err == nil {
 						bodyBytes = newBytes
 					}
@@ -250,14 +254,33 @@ func (g *geminiTransport) extractThoughtSignaturesAndNormalize(data []byte) []by
 	return data
 }
 
+func isThinkingDisabledByTemplate(bodyMap map[string]interface{}) bool {
+	if kwargs, ok := bodyMap["chat_template_kwargs"].(map[string]interface{}); ok {
+		if enabled, ok := kwargs["enable_thinking"].(bool); ok && !enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *geminiTransport) injectReasoningEffort(bodyMap map[string]interface{}) bool {
+	effort := strings.ToLower(strings.TrimSpace(g.reasoningEffort))
+	if effort == "" || isThinkingDisabledByTemplate(bodyMap) {
+		return false
+	}
+	if existing, ok := bodyMap["reasoning_effort"].(string); ok && strings.TrimSpace(existing) != "" {
+		return false
+	}
+	bodyMap["reasoning_effort"] = effort
+	return true
+}
+
 func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}) bool {
 	if effort, ok := bodyMap["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(effort), "none") {
 		return false
 	}
-	if kwargs, ok := bodyMap["chat_template_kwargs"].(map[string]interface{}); ok {
-		if enabled, ok := kwargs["enable_thinking"].(bool); ok && !enabled {
-			return false
-		}
+	if isThinkingDisabledByTemplate(bodyMap) {
+		return false
 	}
 	if _, exists := bodyMap["reasoning_budget_tokens"]; exists {
 		return false
@@ -389,24 +412,26 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 
 	var reasoningBudgetTokens int
 	var reasoningBudgetExplicit bool
+	var reasoningEffort string
 	var defaultModel string
 	if cfg != nil {
 		if cfg.LLMReasoningBudgetTokens > 0 {
 			reasoningBudgetTokens = cfg.LLMReasoningBudgetTokens
 		}
 		reasoningBudgetExplicit = cfg.LLMReasoningBudgetExplicit
+		reasoningEffort = cfg.LLMReasoningEffort
 		defaultModel = cfg.OpenAIModel
 	}
 
 	var geminiWrappedClient *http.Client
 	if httpClient != nil {
 		cCopy := *httpClient
-		cCopy.Transport = newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, defaultModel)
+		cCopy.Transport = newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel)
 		cCopy.Timeout = requestTimeout
 		geminiWrappedClient = &cCopy
 	} else {
 		geminiWrappedClient = &http.Client{
-			Transport: newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, defaultModel),
+			Transport: newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel),
 			Timeout:   requestTimeout,
 		}
 	}
