@@ -10,7 +10,7 @@ Provide a standalone, temporary Python inference sidecar under `services/bob_s1/
 ### Long-Term Compatibility & Out-of-Scope Boundaries
 - **Long-term goal (out of scope):** Patch upstream C++/Python inference servers (`lemond`, `vllm`, `llama.cpp`) to natively execute `bob-s1` (`W_emb`, `PointerHead`, multimodal `mmproj`, and Gated DeltaNet cache cloning).
 - **This track's role:** Freeze an exact, unambiguous OpenAI-compatible wire contract plus portable conformance and numerical parity fixtures so future native servers can drop in behind the same client contract without breaking Bob.
-- **Deferred to existing tracks:** Go configuration/client wiring (`internal/config`, `internal/llm`) remains in [`conductor/tracks/jev-multimodal-decision-embedder_20261114/plan.md`](../jev-multimodal-decision-embedder_20261114/plan.md) Step 3, and FSM/memory/held-out evaluation remain in Steps 4–6.
+- **Deferred to existing tracks:** Go configuration/client wiring (`internal/config`, `internal/llm`) remains in [`conductor/tracks/jev-multimodal-decision-embedder_20261114/plan.md`](../../tracks/jev-multimodal-decision-embedder_20261114/plan.md) Step 3, and FSM/memory/held-out evaluation remain in Steps 4–6.
 
 ### Reconciliation with [`jev-multimodal-decision-embedder_20261114/spec.md`](../jev-multimodal-decision-embedder_20261114/spec.md)
 The implemented release model ([`eval/jev/model.py`](../../../eval/jev/model.py), [`eval/BOB_S1.md`](../../../eval/BOB_S1.md)) differs from the earlier Phase 4 draft spec in three concrete ways that this sidecar follows strictly:

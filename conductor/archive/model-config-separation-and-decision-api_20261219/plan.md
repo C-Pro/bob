@@ -35,10 +35,10 @@
   - [x] Verify telemetry payloads (`SystemOneDecisionPayload`) record provider-calibrated probabilities, choice, tokens, and latency cleanly
 
 ## Phase 4 (`docs-and-verification`): Documentation & Full Verification
-- [ ] Task: Update docs and templates
-  - [ ] Document `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, YAML `embedding:`, and `SYSTEM1_PROTOCOL=jev` (with OpenRouter + Gemini and Jev/Clef/Kev examples) in `README.md` and `ConfigTemplateContent` (`internal/config/file.go`)
-  - [ ] Note external decision API compatibility in `ROADMAP.md`
-- [ ] Task: Run verification & finalize track
-  - [ ] Run `make check` (`build-fwd`, `lint-go`, `test-go` `-race`, `semgrep`, `osv-scanner`) and confirm 0 errors/findings
-  - [ ] Review diff with `gpt-6.3-astra` via `agent-pair` (read-only) and resolve any findings
-  - [ ] Mark track `[x]` in `conductor/index.md` and `"status": "completed"` in `metadata.json`
+- [x] Task: Update docs and templates
+  - [x] Document `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, YAML `embedding:`, and `SYSTEM1_PROTOCOL=jev` (with OpenRouter + Gemini and Jev/Clef/Kev examples) in `README.md` and `ConfigTemplateContent` (`internal/config/file.go`)
+  - [x] Note external decision API compatibility in `ROADMAP.md`
+- [x] Task: Run verification & finalize track
+  - [x] Run `make check` (`build-fwd`, `lint-go`, `test-go` `-race`, `semgrep`, `osv-scanner`) and confirm 0 errors/findings
+  - [x] Review diff with `gpt-6.3-astra` via `agent-pair` (read-only) and resolve any findings
+  - [x] Mark track `[x]` in `conductor/index.md` and `"status": "completed"` in `metadata.json`

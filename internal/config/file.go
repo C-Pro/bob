@@ -744,8 +744,14 @@ llm:
   # retry_on_timeout: true # Allow one retry after a response header timeout
   # reasoning_budget_tokens: 0 # Optional per-call thinking token budget (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
   # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
-  # embedding_model: "" # Local model by default; "none" to disable
-  # embedding_precision: "bf16"
+  # embedding_model: "" # Legacy fallback; prefer top-level embedding.model below
+  # embedding_precision: "bf16" # Legacy fallback; prefer top-level embedding.precision below
+
+# embedding:
+#   base_url: "" # Optional dedicated OpenAI-compatible API base URL, excluding /embeddings (e.g. "https://generativelanguage.googleapis.com/v1beta/openai/"; remote cross-origin requires api_key)
+#   api_key: "" # Optional Bearer key for embedding.base_url (never falls back to llm.api_key across origins)
+#   model: "" # Overrides llm.embedding_model (e.g. "gemini-embedding-2"); "" uses system1/local, "none" disables
+#   precision: "bf16" # Overrides llm.embedding_precision for local embeddings (bf16, fp32, int8)
 
 # fsm:
 #   compaction_min_iterations: 10
@@ -754,17 +760,18 @@ llm:
 #   compaction_pressure_only: true # Require the soft context threshold for rubric probes
 
 # system1:
-#   base_url: "http://127.0.0.1:8090/v1" # External bob-s1 OpenAI-compatible System-1 server
-#   api_key: "" # Optional Bearer token
-#   model: "bob-s1-0.8b"
+#   base_url: "http://127.0.0.1:8090/v1" # System-1 server (bob-s1 /v1 or external /v1/systemone endpoint; see README.md for OpenRouter/Gemini and Jev/Clef/Kev examples)
+#   api_key: "" # Optional Bearer token (isolated from llm.api_key and embedding.api_key)
+#   protocol: "bob-s1" # "bob-s1" (local /v1/chat/completions) or "jev" (POST /v1/systemone for Jev, Clef/Clef-Flash, Kev)
+#   model: "bob-s1-0.8b" # Required when protocol is "jev"
 #   timeout: "30s"
 #   max_seq_len: 0 # 0 uses server default (4096; calibration applies at 4096)
-#   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384
-#   embeddings_enabled: true
+#   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384 (bob-s1 only)
+#   embeddings_enabled: true # Must be false when protocol is "jev"; configure embedding.* instead
 #   compaction_enabled: false
-#   compaction_defer_threshold: 0 # 0 uses server risk_threshold_5pct (~0.6750); <0 disables deferral
+#   compaction_defer_threshold: 0 # bob-s1: 0 uses risk_threshold_5pct; jev: 0 uses direct 0.5 threshold; <0 disables deferral
 #   loop_guard_mode: "hybrid" # "off", "shadow", "warn", "hybrid", or "enforce"
-#   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct; <0 disables semantic-stall gating
+#   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct (set explicit threshold for jev warn/enforce); <0 disables semantic-stall gating
 #   episodes_enabled: true
 #   fallback_on_error: true
 
