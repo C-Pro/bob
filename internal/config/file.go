@@ -81,6 +81,7 @@ type fileConfig struct {
 		FirstByteTimeout      *time.Duration `yaml:"first_byte_timeout"`
 		RetryOnTimeout        *bool          `yaml:"retry_on_timeout"`
 		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
+		ReasoningEffort       *string        `yaml:"reasoning_effort"`
 		Timeout               *time.Duration `yaml:"timeout"`
 		EmbeddingModel        *string        `yaml:"embedding_model"`
 		EmbeddingPrecision    *string        `yaml:"embedding_precision"`
@@ -296,6 +297,9 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.LLM.ReasoningBudgetTokens != nil {
 		cfg.LLMReasoningBudgetTokens = *fc.LLM.ReasoningBudgetTokens
 		cfg.LLMReasoningBudgetExplicit = true
+	}
+	if fc.LLM.ReasoningEffort != nil {
+		cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(*fc.LLM.ReasoningEffort))
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
@@ -629,6 +633,10 @@ func (c *Config) ValidateCLI() error {
 	if c.LLMReasoningBudgetTokens < 0 {
 		return fmt.Errorf("invalid llm.reasoning_budget_tokens: must be >= 0, got %d", c.LLMReasoningBudgetTokens)
 	}
+	c.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(c.LLMReasoningEffort))
+	if err := ValidateReasoningEffort(c.LLMReasoningEffort); err != nil {
+		return err
+	}
 	if err := c.validateCompactionProbeTimeout(); err != nil {
 		return err
 	}
@@ -698,6 +706,7 @@ llm:
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
   # retry_on_timeout: true # Allow one retry after a response header timeout
   # reasoning_budget_tokens: 0 # Optional per-call thinking token budget (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
+  # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
   # embedding_model: "" # Local model by default; "none" to disable
   # embedding_precision: "bf16"
 

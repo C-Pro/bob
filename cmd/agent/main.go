@@ -215,6 +215,7 @@ func main() {
 		"besedkaURL", cfg.BesedkaURL,
 		"openAIModel", cfg.OpenAIModel,
 		"openAIBaseURL", cfg.OpenAIBaseURL,
+		"reasoningEffort", cfg.LLMReasoningEffort,
 		"embeddingModel", cfg.EmbeddingModel,
 		"webSearchEnabled", len(usableSearchProviders) > 0,
 		"webSearchProviders", usableSearchProviders,

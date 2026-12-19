@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -680,4 +682,90 @@ func TestVerifyBackup(t *testing.T) {
 	assert.ErrorContains(t, err, "simulated post-link unlink failure")
 	_, statErr := os.Stat(partialLinkDir)
 	assert.True(t, os.IsNotExist(statErr), "created restoreDir must be removed when post-link error triggers rollback")
+}
+
+func TestEnsureDataDirChmodPermissionHandling(t *testing.T) {
+	prevChmod := chmodDirFn
+	t.Cleanup(func() { chmodDirFn = prevChmod })
+
+	dir := t.TempDir()
+
+	// 1. Existing real dir succeeds when chmod returns wrapped *os.PathError{Err: syscall.EPERM}
+	chmodDirFn = func(name string, mode os.FileMode) error {
+		return &os.PathError{Op: "chmod", Path: name, Err: syscall.EPERM}
+	}
+	require.NoError(t, ensureDataDir(dir))
+
+	// 2. ensurePrivateDir still fails strictly on os.ErrPermission
+	err := ensurePrivateDir(dir)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, os.ErrPermission))
+
+	// 3. Existing real dir still fails on non-permission chmod errors
+	chmodDirFn = func(name string, mode os.FileMode) error {
+		return errors.New("read-only filesystem")
+	}
+	err = ensureDataDir(dir)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "read-only filesystem")
+
+	// 4. Missing directory creation enforces mode 0700 and propagates chmod EPERM
+	chmodDirFn = prevChmod
+	missingOK := filepath.Join(t.TempDir(), "new-private")
+	require.NoError(t, ensureDataDir(missingOK))
+	info, statErr := os.Stat(missingOK)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0700), info.Mode().Perm())
+
+	missingFail := filepath.Join(t.TempDir(), "new-fail")
+	chmodDirFn = func(name string, mode os.FileMode) error {
+		return &os.PathError{Op: "chmod", Path: name, Err: syscall.EPERM}
+	}
+	err = ensureDataDir(missingFail)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, os.ErrPermission))
+
+	// 5. Symlink and regular file are still rejected
+	chmodDirFn = prevChmod
+	symlinkPath := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(dir, symlinkPath))
+	assert.ErrorContains(t, ensureDataDir(symlinkPath), "must be a real directory")
+
+	filePath := filepath.Join(t.TempDir(), "regular")
+	require.NoError(t, os.WriteFile(filePath, []byte("x"), 0600))
+	assert.ErrorContains(t, ensureDataDir(filePath), "must be a real directory")
+
+	// 6. Recovery succeeds when chmod fails with EPERM only on cfg.DataDir while staging stays strict 0700
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	s3 := newMockS3Server(func() time.Time { return now })
+	defer s3.close()
+	client := s3.client(t)
+
+	srcDir := filepath.Join(t.TempDir(), "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0700))
+	createPopulatedSQLite(t, filepath.Join(srcDir, "bob.db"), "perm-check")
+	srcCfg := newTestConfig(srcDir, 2)
+	sched := NewScheduler(srcCfg, client, nil)
+	sched.now = func() time.Time { return now }
+	require.NoError(t, sched.DoBackup(context.Background()))
+
+	destDir := filepath.Join(t.TempDir(), "mounted-data")
+	require.NoError(t, os.MkdirAll(destDir, 0777))
+	stagingPath := filepath.Join(destDir, restoreStagingDirName)
+	var stagingChmodMode os.FileMode
+	chmodDirFn = func(name string, mode os.FileMode) error {
+		if filepath.Clean(name) == filepath.Clean(destDir) {
+			return &os.PathError{Op: "chmod", Path: name, Err: syscall.EPERM}
+		}
+		if filepath.Clean(name) == filepath.Clean(stagingPath) {
+			stagingChmodMode = mode
+		}
+		return prevChmod(name, mode)
+	}
+	destCfg := newTestConfig(destDir, 2)
+	recovered, recErr := RecoverDBsIfMissing(context.Background(), destCfg, client, false)
+	require.NoError(t, recErr)
+	assert.True(t, recovered)
+	assert.Equal(t, os.FileMode(0700), stagingChmodMode)
+	assert.FileExists(t, filepath.Join(destDir, "bob.db"))
 }

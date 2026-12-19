@@ -51,6 +51,7 @@ BOT_HANDLE=@botname
 | `OPENAI_MODEL` / `GEMINI_MODEL` | *(required)* | Model identifier |
 | `OPENAI_BASE_URL` / `GEMINI_BASE_URL` | Google Gemini OpenAI endpoint | Base URL for OpenAI-compatible API |
 | `LLM_REASONING_BUDGET_TOKENS` | `0` (`1024` default on `Qwen4*`) | Per-call thinking token cap on `/chat/completions` (`0` disables Qwen4 default) |
+| `LLM_REASONING_EFFORT` | *(unset)* | Optional thinking effort injected on `/chat/completions` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) |
 | `MSG_RING_BUFFER_SIZE` | `100` | In-memory message ring buffer capacity per chat |
 | `TOWNHALL_MAX_PARAGRAPHS` | `2` | Maximum paragraph length for Townhall responses |
 | `DM_MAX_PARAGRAPHS` | `10` | Maximum paragraph length for Direct Message responses |
@@ -96,7 +97,7 @@ BOT_HANDLE=@botname
 
 #### S3-Compatible Automated Backups
 
-Bob automatically creates and uploads client-side encrypted snapshots (`BOBB` v2 `AES-256-GCM` / `HKDF-SHA256`, encrypted `manifest.bobb`, opaque `v2/<gen-uuid>/<obj-uuid>.bk` keys) of recognized SQLite databases (`bob.db`, `townhall.db`, `dm_*.db`) to S3-compatible object storage. Backup publication assumes a **single writer host per S3 prefix/repository** (coordinated locally on Unix via `DATA_DIR/.bob-backup.lock`).
+Bob automatically creates and uploads client-side encrypted snapshots (`BOBB` v2 `AES-256-GCM` / `HKDF-SHA256`, encrypted `manifest.bobb`, opaque `v2/<gen-uuid>/<obj-uuid>.bk` keys) of recognized SQLite databases (`bob.db`, `townhall.db`, `dm_*.db`) to S3-compatible object storage. Backup publication assumes a **single writer host per S3 prefix/repository** (coordinated locally on Unix via `DATA_DIR/.bob-backup.lock`). Host-provisioned `DATA_DIR` bind mounts should preferably be owned by UID `10001` with mode `0700`; if a pre-existing directory cannot be `chmod 0700` by the container user (`EPERM`), recovery logs a warning and continues, so the mount must have exclusively trusted local writers.
 
 | Variable | Default | Description |
 | --- | --- | --- |

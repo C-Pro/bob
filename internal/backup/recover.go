@@ -31,7 +31,10 @@ const (
 	maxRestoreJournalBytes = MaxManifestBytes
 )
 
-var copyVerifiedFileFn = copyVerifiedFileAtomically
+var (
+	copyVerifiedFileFn = copyVerifiedFileAtomically
+	chmodDirFn         = os.Chmod
+)
 
 // RestoreJournalFile records the expected plaintext size and SHA-256 of a staged database.
 type RestoreJournalFile struct {
@@ -205,14 +208,41 @@ func ensurePrivateDir(path string) error {
 			if mkErr := os.MkdirAll(path, 0700); mkErr != nil {
 				return mkErr
 			}
-			return os.Chmod(path, 0700)
+			return chmodDirFn(path, 0700)
 		}
 		return err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
 		return fmt.Errorf("backup: %s must be a real directory, not a symlink or file", path)
 	}
-	return os.Chmod(path, 0700)
+	return chmodDirFn(path, 0700)
+}
+
+// ensureDataDir prepares the runtime DATA_DIR. Pre-existing bind-mounted directories
+// owned by another UID may return os.ErrPermission on chmod 0700; host mounts should
+// preferably be owned by UID 10001 mode 0700 and must have exclusively trusted local writers.
+func ensureDataDir(path string) error {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if mkErr := os.MkdirAll(path, 0700); mkErr != nil {
+				return mkErr
+			}
+			return chmodDirFn(path, 0700)
+		}
+		return err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return fmt.Errorf("backup: %s must be a real directory, not a symlink or file", path)
+	}
+	if chErr := chmodDirFn(path, 0700); chErr != nil {
+		if errors.Is(chErr, os.ErrPermission) {
+			slog.Warn("could not chmod existing data directory to 0700; continuing with existing permissions", "path", path, "error", chErr)
+			return nil
+		}
+		return chErr
+	}
+	return nil
 }
 
 func isValidJournalGenerationID(genID string) bool {
@@ -680,7 +710,7 @@ func RecoverDBsIfMissing(ctx context.Context, cfg *config.Config, obj *objectsto
 		return false, nil
 	}
 
-	if err := ensurePrivateDir(cfg.DataDir); err != nil {
+	if err := ensureDataDir(cfg.DataDir); err != nil {
 		return false, fmt.Errorf("failed to prepare data directory: %w", err)
 	}
 	stagingDir := filepath.Join(cfg.DataDir, restoreStagingDirName)
@@ -893,7 +923,7 @@ func recoverLegacyV1(ctx context.Context, cfg *config.Config, obj *objectstore.C
 	sort.Strings(dbNames)
 
 	expectedLegacyGenID := legacyRestoreGenPrefix + manifestSHA
-	if err := ensurePrivateDir(cfg.DataDir); err != nil {
+	if err := ensureDataDir(cfg.DataDir); err != nil {
 		return false, fmt.Errorf("failed to prepare data directory: %w", err)
 	}
 	stagingDir := filepath.Join(cfg.DataDir, restoreStagingDirName)

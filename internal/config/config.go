@@ -95,6 +95,7 @@ type Config struct {
 	LLMRetryOnTimeout                 bool
 	LLMReasoningBudgetTokens          int
 	LLMReasoningBudgetExplicit        bool
+	LLMReasoningEffort                string
 	TownhallMaxParagraphs             int
 	DMMaxParagraphs                   int
 	MsgRingBufferSize                 int
@@ -248,6 +249,16 @@ func IsQwen4Model(model string) bool {
 	return m != "" && qwen4ModelPattern.MatchString(m)
 }
 
+// ValidateReasoningEffort validates an optional reasoning effort tier.
+func ValidateReasoningEffort(effort string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh":
+		return nil
+	default:
+		return fmt.Errorf("invalid LLM_REASONING_EFFORT %q: must be one of none, minimal, low, medium, high, xhigh", effort)
+	}
+}
+
 // ResolveReasoningBudgetTokens computes the effective per-call thinking token cap
 // from an explicit/configured budget and the request or default model name.
 func ResolveReasoningBudgetTokens(configuredBudget int, explicit bool, requestModel, defaultModel string) int {
@@ -268,9 +279,10 @@ func ResolveReasoningBudgetTokens(configuredBudget int, explicit bool, requestMo
 }
 
 // EffectiveLLMReasoningBudgetTokens returns the active per-call reasoning budget
-// for the target model, applying DefaultQwen4ReasoningBudgetTokens when unset on Qwen4.
+// for the target model, returning 0 when reasoning effort is explicitly "none"
+// and applying DefaultQwen4ReasoningBudgetTokens when unset on Qwen4.
 func (c *Config) EffectiveLLMReasoningBudgetTokens(model string) int {
-	if c == nil {
+	if c == nil || strings.EqualFold(strings.TrimSpace(c.LLMReasoningEffort), "none") {
 		return 0
 	}
 	return ResolveReasoningBudgetTokens(c.LLMReasoningBudgetTokens, c.LLMReasoningBudgetExplicit, model, c.OpenAIModel)
@@ -489,6 +501,10 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.LLMReasoningBudgetTokens = llmReasoningBudget
+	cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(getEnvOrDefault("LLM_REASONING_EFFORT", cfg.LLMReasoningEffort)))
+	if err := ValidateReasoningEffort(cfg.LLMReasoningEffort); err != nil {
+		return nil, err
+	}
 
 	cfg.BotHandle = getEnvOrDefault("BOT_HANDLE", cfg.BotHandle)
 	cfg.ExaAPIKey = strings.TrimSpace(getEnvOrDefault("EXA_API_KEY", ""))
@@ -996,6 +1012,10 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	}
 	if c.LLMReasoningBudgetTokens < 0 {
 		return fmt.Errorf("invalid LLM_REASONING_BUDGET_TOKENS: %d", c.LLMReasoningBudgetTokens)
+	}
+	c.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(c.LLMReasoningEffort))
+	if err := ValidateReasoningEffort(c.LLMReasoningEffort); err != nil {
+		return err
 	}
 	if c.TownhallMaxParagraphs <= 0 {
 		return fmt.Errorf("invalid TOWNHALL_MAX_PARAGRAPHS: %d", c.TownhallMaxParagraphs)

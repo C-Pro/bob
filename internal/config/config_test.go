@@ -37,6 +37,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	_ = os.Unsetenv("DM_TOOL_MAX_ITERATIONS")
 	_ = os.Unsetenv("FSM_RETENTION_DAYS")
 	_ = os.Unsetenv("LLM_REASONING_BUDGET_TOKENS")
+	_ = os.Unsetenv("LLM_REASONING_EFFORT")
 	_ = os.Unsetenv("EXA_API_KEY")
 	_ = os.Unsetenv("EXA_BASE_URL")
 	_ = os.Unsetenv("TAVILY_API_KEY")
@@ -1113,6 +1114,37 @@ func TestLoadFromEnvSystemOne(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, cfgExplicit512.LLMReasoningBudgetExplicit)
 		assert.Equal(t, 512, cfgExplicit512.EffectiveLLMReasoningBudgetTokens(""))
+	})
+
+	t.Run("LLM_REASONING_EFFORT valid and invalid values", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{raw: "", want: ""},
+			{raw: "low", want: "low"},
+			{raw: " LOW ", want: "low"},
+			{raw: "minimal", want: "minimal"},
+			{raw: "medium", want: "medium"},
+			{raw: "high", want: "high"},
+			{raw: "xhigh", want: "xhigh"},
+			{raw: "none", want: "none"},
+		} {
+			t.Setenv("LLM_REASONING_EFFORT", tc.raw)
+			cfg, err := LoadFromEnv()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.LLMReasoningEffort)
+		}
+
+		t.Setenv("LLM_REASONING_EFFORT", "none")
+		cfgNone, err := LoadFromEnv()
+		require.NoError(t, err)
+		cfgNone.OpenAIModel = "qwen4-35B-A3B"
+		assert.Equal(t, 0, cfgNone.EffectiveLLMReasoningBudgetTokens(""))
+
+		t.Setenv("LLM_REASONING_EFFORT", "ultra")
+		_, err = LoadFromEnv()
+		assert.ErrorContains(t, err, "LLM_REASONING_EFFORT")
 	})
 
 	t.Run("invalid SYSTEM1_TIMEOUT", func(t *testing.T) {
