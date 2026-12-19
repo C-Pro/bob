@@ -58,6 +58,9 @@ func NewSystemOneEmbedder(client *SystemOneClient, dims int, maxSeqLen int, fall
 	if client == nil {
 		return nil, errors.New("system1 client is required")
 	}
+	if client.Protocol() == config.SystemOneProtocolJev {
+		return nil, errors.New(`system1 embeddings are not supported with protocol "jev"; configure EMBEDDING_* instead`)
+	}
 	if dims == 0 {
 		dims = client.EmbeddingDims()
 	}

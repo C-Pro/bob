@@ -185,6 +185,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.False(t, cfg.SystemOneEnabled())
 	assert.Equal(t, "", cfg.SystemOneBaseURL)
 	assert.Equal(t, "", cfg.SystemOneAPIKey)
+	assert.Equal(t, DefaultSystemOneProtocol, cfg.SystemOneProtocol)
 	assert.Equal(t, DefaultSystemOneModel, cfg.SystemOneModel)
 	assert.Equal(t, DefaultSystemOneTimeout, cfg.SystemOneTimeout)
 	assert.Equal(t, 0, cfg.SystemOneMaxSeqLen)
@@ -2356,5 +2357,183 @@ func TestEmbeddingConfig_EnvAndEffectiveResolution(t *testing.T) {
 		assert.NotContains(t, body, "secret-gemini-value")
 		assert.NotContains(t, body, "secret-embedding-value")
 		assert.NotContains(t, body, "secret-system1-value")
+	})
+}
+
+func TestSystemOneProtocol_ValidationAndURLNormalization(t *testing.T) {
+	t.Run("ValidateSystemOneProtocol and NormalizeSystemOneProtocol", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"", "bob-s1"},
+			{"  ", "bob-s1"},
+			{"bob-s1", "bob-s1"},
+			{" BOB-S1 ", "bob-s1"},
+			{"jev", "jev"},
+			{"  JEV  ", "jev"},
+		} {
+			require.NoError(t, ValidateSystemOneProtocol(tc.raw))
+			got, err := NormalizeSystemOneProtocol(tc.raw)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		}
+
+		for _, bad := range []string{"openai", "clef", "bob-s2", "v1"} {
+			assert.ErrorContains(t, ValidateSystemOneProtocol(bad), "invalid SYSTEM1_PROTOCOL")
+			_, err := NormalizeSystemOneProtocol(bad)
+			assert.ErrorContains(t, err, "invalid SYSTEM1_PROTOCOL")
+		}
+	})
+
+	t.Run("NormalizeSystemOneURLsForProtocol jev", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     string
+			wantAPI string
+			wantErr string
+		}{
+			{
+				name:    "bare origin",
+				raw:     "https://api.example.com",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "origin with trailing slash",
+				raw:     "https://api.example.com/",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "prefix path",
+				raw:     "https://openrouter.ai/api",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "prefix path with trailing slash",
+				raw:     "https://proxy.local/sub/",
+				wantAPI: "https://proxy.local/sub/v1/systemone",
+			},
+			{
+				name:    "explicit /v1 base avoids double /v1/v1",
+				raw:     "https://api.example.com/v1",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "explicit /api/v1/ avoids double /v1/v1",
+				raw:     "https://openrouter.ai/api/v1/",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "full endpoint kept verbatim",
+				raw:     "https://api.example.com/v1/systemone",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "full endpoint trailing slash trimmed",
+				raw:     "https://openrouter.ai/api/v1/systemone/",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "escaped path preserved",
+				raw:     "https://proxy.local/a%2Fb/v1",
+				wantAPI: "https://proxy.local/a%2Fb/v1/systemone",
+			},
+			{
+				name:    "userinfo rejected without leaking secret",
+				raw:     "https://alice:super-secret-pw@api.example.com/v1",
+				wantErr: "userinfo",
+			},
+			{
+				name:    "query rejected",
+				raw:     "https://api.example.com/v1?foo=bar",
+				wantErr: "query",
+			},
+			{
+				name:    "fragment rejected",
+				raw:     "https://api.example.com/v1#frag",
+				wantErr: "fragment",
+			},
+			{
+				name:    "invalid scheme rejected",
+				raw:     "ftp://api.example.com",
+				wantErr: "invalid URL scheme",
+			},
+			{
+				name:    "empty port rejected",
+				raw:     "https://api.example.com:/v1",
+				wantErr: "empty port",
+			},
+			{
+				name:    "out of range port rejected",
+				raw:     "https://api.example.com:70000/v1",
+				wantErr: "port must be between 1 and 65535",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				apiURL, healthURL, err := NormalizeSystemOneURLsForProtocol(tc.raw, SystemOneProtocolJev)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					assert.NotContains(t, err.Error(), "super-secret-pw")
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantAPI, apiURL)
+				assert.Empty(t, healthURL)
+			})
+		}
+
+		_, _, err := NormalizeSystemOneURLsForProtocol("https://api.example.com", "unknown")
+		require.ErrorContains(t, err, "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("LoadFromEnv and Validate rules for SYSTEM1_PROTOCOL=jev", func(t *testing.T) {
+		t.Setenv("SYSTEM1_BASE_URL", "https://api.example.com/v1")
+		t.Setenv("SYSTEM1_PROTOCOL", " JEV ")
+		t.Setenv("SYSTEM1_MODEL", "")
+		t.Setenv("SYSTEM1_EMBEDDINGS_ENABLED", "")
+
+		cfgMissingModel, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, SystemOneProtocolJev, cfgMissingModel.SystemOneProtocol)
+		assert.Equal(t, "", cfgMissingModel.SystemOneModel)
+		assert.False(t, cfgMissingModel.SystemOneEmbeddingsEnabled)
+		assert.ErrorContains(t, cfgMissingModel.Validate(false), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		t.Setenv("SYSTEM1_MODEL", "clef-flash")
+		cfgOK, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, "clef-flash", cfgOK.SystemOneModel)
+		assert.False(t, cfgOK.SystemOneEmbeddingsEnabled)
+		assert.NoError(t, cfgOK.Validate(false))
+
+		t.Setenv("SYSTEM1_EMBEDDINGS_ENABLED", "true")
+		cfgConflict, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgConflict.Validate(false), "EMBEDDING_*")
+	})
+
+	t.Run("invalid SYSTEM1_PROTOCOL fails even when SYSTEM1_BASE_URL is empty", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.SystemOneBaseURL = ""
+		cfg.SystemOneProtocol = "bogus"
+		assert.ErrorContains(t, cfg.Validate(false), "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("jev missing model or embeddings_enabled fails even when SYSTEM1_BASE_URL is empty", func(t *testing.T) {
+		cfgNoModel := Defaults()
+		cfgNoModel.SystemOneBaseURL = ""
+		cfgNoModel.SystemOneProtocol = SystemOneProtocolJev
+		cfgNoModel.SystemOneModel = ""
+		cfgNoModel.SystemOneEmbeddingsEnabled = false
+		assert.ErrorContains(t, cfgNoModel.Validate(false), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		cfgEmb := Defaults()
+		cfgEmb.SystemOneBaseURL = ""
+		cfgEmb.SystemOneProtocol = SystemOneProtocolJev
+		cfgEmb.SystemOneModel = "clef-flash"
+		cfgEmb.SystemOneEmbeddingsEnabled = true
+		assert.ErrorContains(t, cfgEmb.Validate(false), "EMBEDDING_*")
 	})
 }

@@ -30,8 +30,11 @@ const DefaultCompactionProbeTimeout = 5 * time.Minute
 // DefaultQwen4ReasoningBudgetTokens is the default per-call thinking token cap applied to Qwen4 models when unset.
 const DefaultQwen4ReasoningBudgetTokens = 1024
 
-// System-1 (bob-s1) inference defaults and bounds.
+// System-1 (bob-s1 / external Jev-compatible) inference defaults and bounds.
 const (
+	SystemOneProtocolBobS1        = "bob-s1"
+	SystemOneProtocolJev          = "jev"
+	DefaultSystemOneProtocol      = SystemOneProtocolBobS1
 	DefaultSystemOneModel         = "bob-s1-0.8b"
 	DefaultSystemOneTimeout       = 30 * time.Second
 	DefaultSystemOneEmbeddingDims = 384
@@ -184,6 +187,7 @@ type Config struct {
 	FSMCompactionPressureOnly         bool
 	SystemOneBaseURL                  string
 	SystemOneAPIKey                   string `json:"-"`
+	SystemOneProtocol                 string
 	SystemOneModel                    string
 	SystemOneTimeout                  time.Duration
 	SystemOneMaxSeqLen                int
@@ -295,9 +299,54 @@ func (c *Config) SystemOneEnabled() bool {
 	return c != nil && strings.TrimSpace(c.SystemOneBaseURL) != ""
 }
 
-// NormalizeSystemOneURLs validates a System-1 base URL and resolves both the
+// ValidateSystemOneProtocol validates an optional System-1 protocol identifier.
+func ValidateSystemOneProtocol(protocol string) error {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "", SystemOneProtocolBobS1, SystemOneProtocolJev:
+		return nil
+	default:
+		return fmt.Errorf("invalid SYSTEM1_PROTOCOL %q: must be bob-s1 or jev", protocol)
+	}
+}
+
+// NormalizeSystemOneProtocol validates and normalizes a System-1 protocol identifier,
+// defaulting empty values to DefaultSystemOneProtocol ("bob-s1").
+func NormalizeSystemOneProtocol(protocol string) (string, error) {
+	if err := ValidateSystemOneProtocol(protocol); err != nil {
+		return "", err
+	}
+	norm := strings.ToLower(strings.TrimSpace(protocol))
+	if norm == "" {
+		return DefaultSystemOneProtocol, nil
+	}
+	return norm, nil
+}
+
+// EffectiveSystemOneProtocol returns the normalized System-1 protocol ("bob-s1" or "jev").
+func (c *Config) EffectiveSystemOneProtocol() string {
+	if c == nil {
+		return DefaultSystemOneProtocol
+	}
+	norm, err := NormalizeSystemOneProtocol(c.SystemOneProtocol)
+	if err != nil {
+		return DefaultSystemOneProtocol
+	}
+	return norm
+}
+
+// NormalizeSystemOneURLs validates a bob-s1 System-1 base URL and resolves both the
 // OpenAI-compatible /v1 API root and the server's /healthz readiness endpoint.
 func NormalizeSystemOneURLs(rawURL string) (openAIBaseURL string, healthURL string, err error) {
+	return NormalizeSystemOneURLsForProtocol(rawURL, SystemOneProtocolBobS1)
+}
+
+// NormalizeSystemOneURLsForProtocol validates a System-1 base URL and resolves the
+// effective endpoint URL (and optional /healthz URL for bob-s1) according to protocol.
+func NormalizeSystemOneURLsForProtocol(rawURL, protocol string) (apiURLStr string, healthURLStr string, err error) {
+	proto, err := NormalizeSystemOneProtocol(protocol)
+	if err != nil {
+		return "", "", err
+	}
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", "", errors.New("SYSTEM1_BASE_URL cannot be empty")
@@ -305,15 +354,28 @@ func NormalizeSystemOneURLs(rawURL string) (openAIBaseURL string, healthURL stri
 	if strings.Contains(trimmed, "#") {
 		return "", "", errors.New("invalid URL: fragment is not supported")
 	}
-	u, err := url.ParseRequestURI(trimmed)
+	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid URL: %w", err)
+		return "", "", errors.New("invalid URL syntax")
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.User != nil {
+		return "", "", errors.New("invalid URL: userinfo is not supported")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return "", "", fmt.Errorf("invalid URL scheme %q, must be http or https", u.Scheme)
 	}
 	if u.Hostname() == "" {
 		return "", "", errors.New("URL must specify a hostname")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", "", errors.New("invalid URL: empty port")
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		portNum, convErr := strconv.Atoi(rawPort)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return "", "", errors.New("invalid URL: port must be between 1 and 65535")
+		}
 	}
 	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return "", "", errors.New("invalid URL: query parameters and fragments are not supported")
@@ -321,6 +383,29 @@ func NormalizeSystemOneURLs(rawURL string) (openAIBaseURL string, healthURL stri
 
 	escapedPath := u.EscapedPath()
 	trimmedEscaped := strings.TrimRight(escapedPath, "/")
+
+	if proto == SystemOneProtocolJev {
+		var decisionEscaped string
+		switch {
+		case trimmedEscaped == "":
+			decisionEscaped = "/v1/systemone"
+		case strings.HasSuffix(trimmedEscaped, "/v1/systemone"):
+			decisionEscaped = trimmedEscaped
+		case strings.HasSuffix(trimmedEscaped, "/v1"):
+			decisionEscaped = trimmedEscaped + "/systemone"
+		default:
+			decisionEscaped = trimmedEscaped + "/v1/systemone"
+		}
+		decisionPath, unescErr := url.PathUnescape(decisionEscaped)
+		if unescErr != nil {
+			return "", "", fmt.Errorf("invalid URL path: %w", unescErr)
+		}
+		decisionURLObj := *u
+		decisionURLObj.Path = decisionPath
+		decisionURLObj.RawPath = decisionEscaped
+		return decisionURLObj.String(), "", nil
+	}
+
 	var apiEscaped, healthEscaped string
 	switch {
 	case trimmedEscaped == "":
@@ -354,12 +439,12 @@ func NormalizeSystemOneURLs(rawURL string) (openAIBaseURL string, healthURL stri
 	return apiURL.String(), healthURLObj.String(), nil
 }
 
-// SystemOneURLs returns the normalized OpenAI /v1 base URL and /healthz URL for System-1.
+// SystemOneURLs returns the normalized API URL (and /healthz URL for bob-s1) for System-1.
 func (c *Config) SystemOneURLs() (openAIBaseURL string, healthURL string, err error) {
 	if c == nil {
 		return NormalizeSystemOneURLs("")
 	}
-	return NormalizeSystemOneURLs(c.SystemOneBaseURL)
+	return NormalizeSystemOneURLsForProtocol(c.SystemOneBaseURL, c.SystemOneProtocol)
 }
 
 // Defaults returns a Config populated with sensible base defaults.
@@ -439,6 +524,7 @@ func Defaults() *Config {
 		FSMCompactionPressureOnly:         true,
 		SystemOneBaseURL:                  "",
 		SystemOneAPIKey:                   "",
+		SystemOneProtocol:                 DefaultSystemOneProtocol,
 		SystemOneModel:                    DefaultSystemOneModel,
 		SystemOneTimeout:                  DefaultSystemOneTimeout,
 		SystemOneMaxSeqLen:                0,
@@ -775,7 +861,12 @@ func LoadFromEnv() (*Config, error) {
 
 	cfg.SystemOneBaseURL = strings.TrimSpace(os.Getenv("SYSTEM1_BASE_URL"))
 	cfg.SystemOneAPIKey = strings.TrimSpace(os.Getenv("SYSTEM1_API_KEY"))
-	cfg.SystemOneModel = getEnvOrDefault("SYSTEM1_MODEL", cfg.SystemOneModel)
+	cfg.SystemOneProtocol = strings.ToLower(strings.TrimSpace(getEnvOrDefault("SYSTEM1_PROTOCOL", cfg.SystemOneProtocol)))
+	if rawModel, hasModel := os.LookupEnv("SYSTEM1_MODEL"); cfg.SystemOneProtocol == SystemOneProtocolJev && (!hasModel || strings.TrimSpace(rawModel) == "") {
+		cfg.SystemOneModel = ""
+	} else {
+		cfg.SystemOneModel = getEnvOrDefault("SYSTEM1_MODEL", cfg.SystemOneModel)
+	}
 
 	sys1Timeout, err := getEnvDurationStrict("SYSTEM1_TIMEOUT", cfg.SystemOneTimeout)
 	if err != nil {
@@ -795,7 +886,13 @@ func LoadFromEnv() (*Config, error) {
 	}
 	cfg.SystemOneEmbeddingDims = sys1Dims
 
-	sys1EmbeddingsEnabled, err := getEnvBoolOrDefault("SYSTEM1_EMBEDDINGS_ENABLED", cfg.SystemOneEmbeddingsEnabled)
+	defaultSys1Embeddings := cfg.SystemOneEmbeddingsEnabled
+	if cfg.SystemOneProtocol == SystemOneProtocolJev {
+		if rawEmb, hasEmb := os.LookupEnv("SYSTEM1_EMBEDDINGS_ENABLED"); !hasEmb || strings.TrimSpace(rawEmb) == "" {
+			defaultSys1Embeddings = false
+		}
+	}
+	sys1EmbeddingsEnabled, err := getEnvBoolOrDefault("SYSTEM1_EMBEDDINGS_ENABLED", defaultSys1Embeddings)
 	if err != nil {
 		return nil, err
 	}
@@ -1334,6 +1431,12 @@ func (c *Config) validateEmbedding() error {
 }
 
 func (c *Config) validateSystemOne() error {
+	proto, err := NormalizeSystemOneProtocol(c.SystemOneProtocol)
+	if err != nil {
+		return err
+	}
+	c.SystemOneProtocol = proto
+
 	if c.systemOneTimeoutExplicitInvalid || c.SystemOneTimeout < 0 {
 		return fmt.Errorf("invalid SYSTEM1_TIMEOUT: %v", c.SystemOneTimeout)
 	}
@@ -1355,18 +1458,30 @@ func (c *Config) validateSystemOne() error {
 		return fmt.Errorf("invalid SYSTEM1_LOOP_GUARD_STALL_THRESHOLD (%v): must be finite and <= 1.0", c.SystemOneLoopGuardStallThreshold)
 	}
 
+	if proto == SystemOneProtocolJev {
+		if strings.TrimSpace(c.SystemOneModel) == "" {
+			return errors.New("SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+		}
+		c.SystemOneModel = strings.TrimSpace(c.SystemOneModel)
+		if c.SystemOneEmbeddingsEnabled {
+			return errors.New("SYSTEM1_EMBEDDINGS_ENABLED=true is not supported when SYSTEM1_PROTOCOL=jev; disable it and configure EMBEDDING_* instead")
+		}
+	}
+
 	if !c.SystemOneEnabled() {
 		return nil
 	}
 
-	if _, _, err := NormalizeSystemOneURLs(c.SystemOneBaseURL); err != nil {
+	if _, _, err := NormalizeSystemOneURLsForProtocol(c.SystemOneBaseURL, proto); err != nil {
 		return fmt.Errorf("invalid SYSTEM1_BASE_URL: %w", err)
 	}
 	c.SystemOneBaseURL = strings.TrimSpace(c.SystemOneBaseURL)
-	if strings.TrimSpace(c.SystemOneModel) == "" {
-		c.SystemOneModel = DefaultSystemOneModel
-	} else {
-		c.SystemOneModel = strings.TrimSpace(c.SystemOneModel)
+	if proto != SystemOneProtocolJev {
+		if strings.TrimSpace(c.SystemOneModel) == "" {
+			c.SystemOneModel = DefaultSystemOneModel
+		} else {
+			c.SystemOneModel = strings.TrimSpace(c.SystemOneModel)
+		}
 	}
 	if c.SystemOneTimeout == 0 {
 		c.SystemOneTimeout = DefaultSystemOneTimeout

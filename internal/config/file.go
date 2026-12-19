@@ -152,6 +152,7 @@ type fileConfig struct {
 	SystemOne struct {
 		BaseURL                  *string        `yaml:"base_url"`
 		APIKey                   *string        `yaml:"api_key"`
+		Protocol                 *string        `yaml:"protocol"`
 		Model                    *string        `yaml:"model"`
 		Timeout                  *time.Duration `yaml:"timeout"`
 		MaxSeqLen                *int           `yaml:"max_seq_len"`
@@ -508,8 +509,18 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.SystemOne.APIKey != nil {
 		cfg.SystemOneAPIKey = strings.TrimSpace(*fc.SystemOne.APIKey)
 	}
+	if fc.SystemOne.Protocol != nil {
+		proto := strings.ToLower(strings.TrimSpace(*fc.SystemOne.Protocol))
+		if proto == "" {
+			cfg.SystemOneProtocol = DefaultSystemOneProtocol
+		} else {
+			cfg.SystemOneProtocol = proto
+		}
+	}
 	if fc.SystemOne.Model != nil {
 		cfg.SystemOneModel = strings.TrimSpace(*fc.SystemOne.Model)
+	} else if cfg.SystemOneProtocol == SystemOneProtocolJev {
+		cfg.SystemOneModel = ""
 	}
 	if fc.SystemOne.Timeout != nil {
 		cfg.SystemOneTimeout = *fc.SystemOne.Timeout
@@ -528,6 +539,8 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.SystemOne.EmbeddingsEnabled != nil {
 		cfg.SystemOneEmbeddingsEnabled = *fc.SystemOne.EmbeddingsEnabled
+	} else if cfg.SystemOneProtocol == SystemOneProtocolJev {
+		cfg.SystemOneEmbeddingsEnabled = false
 	}
 	if fc.SystemOne.CompactionEnabled != nil {
 		cfg.SystemOneCompactionEnabled = *fc.SystemOne.CompactionEnabled

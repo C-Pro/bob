@@ -1086,3 +1086,91 @@ embedding:
 		assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
 	})
 }
+
+func TestLoadFromFile_SystemOneProtocol(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("jev minimal YAML defaults embeddings_enabled to false and passes", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_ok.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: " JEV "
+  model: "clef-flash"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, SystemOneProtocolJev, cfg.SystemOneProtocol)
+		assert.Equal(t, "clef-flash", cfg.SystemOneModel)
+		assert.False(t, cfg.SystemOneEmbeddingsEnabled)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("jev missing model fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_no_model.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "jev"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+	})
+
+	t.Run("jev with embeddings_enabled true fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_emb_conflict.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "jev"
+  model: "clef-flash"
+  embeddings_enabled: true
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "EMBEDDING_*")
+	})
+
+	t.Run("unknown protocol fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_bad_proto.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "unknown"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("jev without base_url still enforces model and embeddings_enabled", func(t *testing.T) {
+		noModel := filepath.Join(tempDir, "jev_no_url_no_model.yaml")
+		require.NoError(t, os.WriteFile(noModel, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\nsystem1:\n  protocol: \"jev\"\n"), 0600))
+		cfgNoModel, err := LoadFromFile(noModel)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgNoModel.ValidateCLI(), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		embTrue := filepath.Join(tempDir, "jev_no_url_emb.yaml")
+		require.NoError(t, os.WriteFile(embTrue, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\nsystem1:\n  protocol: \"jev\"\n  model: \"clef-flash\"\n  embeddings_enabled: true\n"), 0600))
+		cfgEmb, err := LoadFromFile(embTrue)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgEmb.ValidateCLI(), "EMBEDDING_*")
+	})
+}

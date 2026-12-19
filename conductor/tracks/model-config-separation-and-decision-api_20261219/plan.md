@@ -13,17 +13,17 @@
   - [x] Add unit tests in `internal/llm/embedding_test.go` and `cmd/agent/regenerate_embedder_test.go` verifying OpenRouter chat + separate Gemini embedding routing with zero cross-origin key leakage
 
 ## Phase 2 (`system1-protocol-and-jev-adapter`): `SYSTEM1_PROTOCOL` & Jev/Clef/Kev Wire Adapter
-- [ ] Task: Add `SYSTEM1_PROTOCOL` config & URL normalization
-  - [ ] Add `SystemOneProtocol` (`SYSTEM1_PROTOCOL`, YAML `system1.protocol`, default `"bob-s1"`, allowed `"bob-s1"` | `"jev"`) and `ValidateSystemOneProtocol` in `internal/config/config.go` / `internal/config/file.go`
-  - [ ] Enforce fail-closed validation: require non-empty `SYSTEM1_MODEL` when `SYSTEM1_PROTOCOL=jev`, and reject `SYSTEM1_PROTOCOL=jev` paired with `SYSTEM1_EMBEDDINGS_ENABLED=true`
-  - [ ] Add `NormalizeSystemOneURLsForProtocol(rawURL, protocol)` handling bare origins, `/api/v1` / `/v1`, and full `/v1/systemone` URLs without double `/v1/v1`
-  - [ ] Write unit tests for protocol validation, defaults, capability conflict rejection, and URL normalization
-- [ ] Task: Implement `POST /v1/systemone` adapter in `internal/llm/systemone.go`
-  - [ ] Define canonical Go built-in rubrics for `compaction`, `loop_guard`, and `outcome_prefix` matching `services/bob_s1/bob_s1/calibration.py` `BUILTIN_QUESTIONS`
-  - [ ] Implement Jev/Clef/Kev request serialization (`model`, `state`, `questions` with `type: "choice"`, `instructions`, `criteria`), bearer auth header when `apiKey != ""`, and bounded retry/backoff handling
-  - [ ] Implement strict response parsing and validation (`answers` completeness, type match, allowed `choice`, finite `[0, 1]` probabilities), mapping to `DecisionResultEntry` (`ProbabilityKind: "provider_calibrated"`, `Calibration.Applied: true`) and `DecisionResponse` (`PromptTokens`, `Latency`)
-  - [ ] Make `Health()` return a clear unsupported error for `SYSTEM1_PROTOCOL=jev` while preserving `bob-s1` `GET /healthz` behavior
-  - [ ] Write unit tests in `internal/llm/systemone_test.go` covering `DecideCompaction`, `DecideLoopGuard`, `DecideOutcomePrefix`, `DecideCustom`, multimodal image validation, malformed/missing probability rejection, HTTP 429/5xx retry, and protocol isolation
+- [x] Task: Add `SYSTEM1_PROTOCOL` config & URL normalization
+  - [x] Add `SystemOneProtocol` (`SYSTEM1_PROTOCOL`, YAML `system1.protocol`, default `"bob-s1"`, allowed `"bob-s1"` | `"jev"`) and `ValidateSystemOneProtocol` in `internal/config/config.go` / `internal/config/file.go`
+  - [x] Enforce fail-closed validation: require non-empty `SYSTEM1_MODEL` when `SYSTEM1_PROTOCOL=jev`, and reject `SYSTEM1_PROTOCOL=jev` paired with `SYSTEM1_EMBEDDINGS_ENABLED=true`
+  - [x] Add `NormalizeSystemOneURLsForProtocol(rawURL, protocol)` handling bare origins, `/api/v1` / `/v1`, and full `/v1/systemone` URLs without double `/v1/v1`
+  - [x] Write unit tests for protocol validation, defaults, capability conflict rejection, and URL normalization
+- [x] Task: Implement `POST /v1/systemone` adapter in `internal/llm/systemone.go`
+  - [x] Define canonical Go built-in rubrics for `compaction`, `loop_guard`, and `outcome_prefix` matching `services/bob_s1/bob_s1/calibration.py` `BUILTIN_QUESTIONS`
+  - [x] Implement Jev/Clef/Kev request serialization (`model`, `state`, `questions` with `type: "choice"`, `instructions`, `criteria`), bearer auth header when `apiKey != ""`, and bounded retry/backoff handling
+  - [x] Implement strict response parsing and validation (`answers` completeness, type match, allowed `choice`, finite `[0, 1]` probabilities), mapping to `DecisionResultEntry` (`ProbabilityKind: "provider_calibrated"`, `Calibration.Applied: true`) and `DecisionResponse` (`PromptTokens`, `Latency`)
+  - [x] Make `Health()` return a clear unsupported error for `SYSTEM1_PROTOCOL=jev` while preserving `bob-s1` `GET /healthz` behavior
+  - [x] Write unit tests in `internal/llm/systemone_test.go` covering `DecideCompaction`, `DecideLoopGuard`, `DecideOutcomePrefix`, `DecideCustom`, multimodal image validation, malformed/missing probability rejection, HTTP 429/5xx retry, and protocol isolation
 
 ## Phase 3 (`fsm-calibration-and-runtime-wiring`): FSM Calibration Compatibility & Integration Tests
 - [ ] Task: Accept `provider_calibrated` responses safely in FSM gating

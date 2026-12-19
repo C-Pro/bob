@@ -27,6 +27,9 @@ const (
 	// SystemOneProtocolV1 is the decision protocol version supported by the bob-s1 sidecar.
 	SystemOneProtocolV1 = "bob-s1.decision.v1"
 
+	// SystemOneProbabilityKindProviderCalibrated marks probabilities reported as calibrated by an external provider.
+	SystemOneProbabilityKindProviderCalibrated = "provider_calibrated"
+
 	SystemOneTaskCompaction    = "compaction"
 	SystemOneTaskOutcomePrefix = "outcome_prefix"
 	SystemOneTaskLoopGuard     = "loop_guard"
@@ -53,9 +56,45 @@ const (
 	defaultSystemOneRetryBaseDelay = 250 * time.Millisecond
 	defaultSystemOneRetryMaxDelay  = 3 * time.Second
 	maxSystemOneErrorBodyBytes     = 64 * 1024
+	maxSystemOneSuccessBodyBytes   = 4 * 1024 * 1024
+	maxJevProbabilityTolerance     = 1.001
 )
 
-var validSystemOneImageDataURIRegex = regexp.MustCompile(`^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\r\n]+$`)
+type systemOneRubric struct {
+	Instructions string
+	Options      []DecisionOptionSpec
+}
+
+// Canonical built-in rubrics matching services/bob_s1/bob_s1/calibration.py BUILTIN_QUESTIONS.
+var systemOneBuiltinRubrics = map[string]systemOneRubric{
+	SystemOneTaskCompaction: {
+		Instructions: "Should the observed task state be compacted now?",
+		Options: []DecisionOptionSpec{
+			{ID: "skip", Description: "Keep raw context; no coherent verified checkpoint yet."},
+			{ID: "compact", Description: "Summarize a coherent verified checkpoint into task state."},
+		},
+	},
+	SystemOneTaskOutcomePrefix: {
+		Instructions: "Does the observed progress suggest eventual task success?",
+		Options: []DecisionOptionSpec{
+			{ID: "failed", Description: "The task will fail its clean terminal evaluation."},
+			{ID: "passed", Description: "The task will pass its clean terminal evaluation."},
+		},
+	},
+	SystemOneTaskLoopGuard: {
+		Instructions: "Is this proposed tool execution stuck in a repeating loop?",
+		Options: []DecisionOptionSpec{
+			{ID: "none", Description: "Allow productive progress or a constructive error."},
+			{ID: "intercept", Description: "Block repeated calls with unchanged observations."},
+			{ID: "force_synthesis", Description: "A blocked call is repeated; stop the tool loop."},
+		},
+	},
+}
+
+var (
+	validSystemOneImageDataURIRegex = regexp.MustCompile(`^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\r\n]+$`)
+	errSystemOneCrossOriginRedirect = errors.New("refusing cross-origin redirect for system1 request")
+)
 
 // IsValidSystemOneImageDataURI reports whether uri matches bob-s1's accepted inline image data URI format.
 func IsValidSystemOneImageDataURI(uri string) bool {
@@ -66,23 +105,28 @@ func IsValidSystemOneImageDataURI(uri string) bool {
 	return validSystemOneImageDataURIRegex.MatchString(trimmed)
 }
 
-// SystemOneAPIError represents a structured error response returned by the bob-s1 sidecar.
+// SystemOneAPIError represents a structured error response returned by a System-1 endpoint.
 type SystemOneAPIError struct {
 	StatusCode int
 	Message    string
 	Type       string
 	Param      string
 	Code       string
+	Protocol   string
 }
 
 func (e *SystemOneAPIError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Code != "" {
-		return fmt.Sprintf("bob-s1 HTTP %d (%s): %s", e.StatusCode, e.Code, e.Message)
+	label := "bob-s1"
+	if e.Protocol == config.SystemOneProtocolJev {
+		label = "system1"
 	}
-	return fmt.Sprintf("bob-s1 HTTP %d: %s", e.StatusCode, e.Message)
+	if e.Code != "" {
+		return fmt.Sprintf("%s HTTP %d (%s): %s", label, e.StatusCode, e.Code, e.Message)
+	}
+	return fmt.Sprintf("%s HTTP %d: %s", label, e.StatusCode, e.Message)
 }
 
 // SystemOneHealth represents the GET /healthz readiness payload from bob-s1.
@@ -300,9 +344,40 @@ type systemOneErrorEnvelope struct {
 	} `json:"error"`
 }
 
-// SystemOneClient communicates with the external bob-s1 inference sidecar without geminiTransport hooks.
+type jevChoiceQuestion struct {
+	Type         string            `json:"type"`
+	Instructions string            `json:"instructions"`
+	Criteria     map[string]string `json:"criteria"`
+}
+
+type jevDecisionRequest struct {
+	Model     string                       `json:"model"`
+	State     any                          `json:"state"`
+	Questions map[string]jevChoiceQuestion `json:"questions"`
+}
+
+type jevDecisionAnswer struct {
+	Type          json.RawMessage     `json:"type"`
+	Choice        string              `json:"choice"`
+	Confidence    *float64            `json:"confidence,omitempty"`
+	Probabilities map[string]*float64 `json:"probabilities"`
+}
+
+type jevDecisionResponse struct {
+	Model   string                       `json:"model"`
+	Answers map[string]jevDecisionAnswer `json:"answers"`
+	Usage   struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+// SystemOneClient communicates with bob-s1 or an external Jev-compatible /v1/systemone endpoint
+// without geminiTransport hooks.
 type SystemOneClient struct {
+	protocol      string
 	openAIBaseURL string
+	decisionURL   string
 	healthURL     string
 	apiKey        string
 	model         string
@@ -327,9 +402,32 @@ func NewSystemOneClient(cfg *config.Config, httpClient ...*http.Client) (*System
 		return nil, errors.New("system1.base_url is not configured")
 	}
 
-	openAIBaseURL, healthURL, err := cfg.SystemOneURLs()
+	proto, err := config.NormalizeSystemOneProtocol(cfg.SystemOneProtocol)
 	if err != nil {
 		return nil, err
+	}
+
+	apiURL, healthURL, err := config.NormalizeSystemOneURLsForProtocol(cfg.SystemOneBaseURL, proto)
+	if err != nil {
+		return nil, err
+	}
+
+	model := strings.TrimSpace(cfg.SystemOneModel)
+	if proto == config.SystemOneProtocolJev {
+		if model == "" {
+			return nil, errors.New("SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+		}
+	} else if model == "" {
+		model = config.DefaultSystemOneModel
+	}
+
+	var openAIBaseURL, decisionURL string
+	if proto == config.SystemOneProtocolJev {
+		decisionURL = apiURL
+		healthURL = ""
+	} else {
+		openAIBaseURL = apiURL
+		decisionURL = apiURL + "/chat/completions"
 	}
 
 	timeout := cfg.SystemOneTimeout
@@ -338,8 +436,10 @@ func NewSystemOneClient(cfg *config.Config, httpClient ...*http.Client) (*System
 	}
 
 	var hc *http.Client
+	var baseCheckRedirect func(req *http.Request, via []*http.Request) error
 	if len(httpClient) > 0 && httpClient[0] != nil {
 		copied := *httpClient[0]
+		baseCheckRedirect = httpClient[0].CheckRedirect
 		if copied.Timeout <= 0 {
 			copied.Timeout = timeout
 		}
@@ -355,20 +455,33 @@ func NewSystemOneClient(cfg *config.Config, httpClient ...*http.Client) (*System
 			},
 		}
 	}
-
-	model := strings.TrimSpace(cfg.SystemOneModel)
-	if model == "" {
-		model = config.DefaultSystemOneModel
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 {
+			same, sameErr := config.SameOrigin(via[0].URL.String(), req.URL.String())
+			if sameErr != nil || !same {
+				return errSystemOneCrossOriginRedirect
+			}
+		}
+		if baseCheckRedirect != nil {
+			return baseCheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
+
 	dims := cfg.SystemOneEmbeddingDims
 	if dims == 0 {
 		dims = config.DefaultSystemOneEmbeddingDims
 	}
 
 	return &SystemOneClient{
+		protocol:       proto,
 		openAIBaseURL:  openAIBaseURL,
+		decisionURL:    decisionURL,
 		healthURL:      healthURL,
-		apiKey:         cfg.SystemOneAPIKey,
+		apiKey:         strings.TrimSpace(cfg.SystemOneAPIKey),
 		model:          model,
 		timeout:        timeout,
 		maxSeqLen:      cfg.SystemOneMaxSeqLen,
@@ -419,12 +532,22 @@ func (c *SystemOneClient) retryPolicySnapshot() (maxAttempts int, baseDelay, max
 	return maxAttempts, baseDelay, maxDelay
 }
 
-// OpenAIBaseURL returns the normalized /v1 base URL.
+// Protocol returns the active System-1 protocol ("bob-s1" or "jev").
+func (c *SystemOneClient) Protocol() string {
+	return c.protocol
+}
+
+// OpenAIBaseURL returns the normalized /v1 base URL (empty for protocol "jev").
 func (c *SystemOneClient) OpenAIBaseURL() string {
 	return c.openAIBaseURL
 }
 
-// HealthURL returns the normalized /healthz URL.
+// DecisionURL returns the resolved decision endpoint URL.
+func (c *SystemOneClient) DecisionURL() string {
+	return c.decisionURL
+}
+
+// HealthURL returns the normalized /healthz URL (empty for protocol "jev").
 func (c *SystemOneClient) HealthURL() string {
 	return c.healthURL
 }
@@ -444,8 +567,11 @@ func (c *SystemOneClient) EmbeddingDims() int {
 	return c.embeddingDims
 }
 
-// Health queries GET /healthz and validates readiness.
+// Health queries GET /healthz and validates readiness (bob-s1 protocol only).
 func (c *SystemOneClient) Health(ctx context.Context) (*SystemOneHealth, error) {
+	if c.protocol == config.SystemOneProtocolJev {
+		return nil, errors.New(`system1 health check (/healthz) is not supported for protocol "jev"`)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.healthURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create healthz request: %w", err)
@@ -454,6 +580,9 @@ func (c *SystemOneClient) Health(ctx context.Context) (*SystemOneHealth, error) 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if sanitized := c.sanitizeAPIKey(err.Error()); sanitized != err.Error() {
+			return nil, fmt.Errorf("bob-s1 healthz request failed: %s", sanitized)
+		}
 		return nil, fmt.Errorf("bob-s1 healthz request failed: %w", err)
 	}
 	defer func() {
@@ -465,7 +594,7 @@ func (c *SystemOneClient) Health(ctx context.Context) (*SystemOneHealth, error) 
 		return nil, fmt.Errorf("read bob-s1 healthz response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseSystemOneHTTPError(resp.StatusCode, body)
+		return nil, c.parseHTTPError(resp.StatusCode, body)
 	}
 
 	var health SystemOneHealth
@@ -478,7 +607,7 @@ func (c *SystemOneClient) Health(ctx context.Context) (*SystemOneHealth, error) 
 	return &health, nil
 }
 
-// Decide executes a bob-s1.decision.v1 request against /v1/chat/completions.
+// Decide executes a decision request using either bob-s1 (/v1/chat/completions) or jev (POST /v1/systemone).
 func (c *SystemOneClient) Decide(ctx context.Context, req DecisionRequest) (*DecisionResponse, error) {
 	if len(req.Decisions) == 0 {
 		return nil, errors.New("at least one decision is required")
@@ -493,6 +622,10 @@ func (c *SystemOneClient) Decide(ctx context.Context, req DecisionRequest) (*Dec
 		if !IsValidSystemOneImageDataURI(img) {
 			return nil, fmt.Errorf("images[%d] must be an inline data:image/(png|jpeg|webp|gif);base64 URI", i)
 		}
+	}
+
+	if c.protocol == config.SystemOneProtocolJev {
+		return c.decideJev(ctx, req)
 	}
 
 	protoReq := req
@@ -551,7 +684,7 @@ func (c *SystemOneClient) Decide(ctx context.Context, req DecisionRequest) (*Dec
 	}
 
 	start := time.Now()
-	respBody, err := c.doPostJSONWithRetry(ctx, c.openAIBaseURL+"/chat/completions", outerBytes)
+	respBody, err := c.doPostJSONWithRetry(ctx, c.decisionURL, outerBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -585,6 +718,205 @@ func (c *SystemOneClient) Decide(ctx context.Context, req DecisionRequest) (*Dec
 	parsed.PromptTokens = envelope.Usage.PromptTokens
 	parsed.Latency = latency
 	return &parsed, nil
+}
+
+type resolvedJevDecision struct {
+	id      string
+	task    string
+	options []DecisionOptionSpec
+}
+
+func (c *SystemOneClient) decideJev(ctx context.Context, req DecisionRequest) (*DecisionResponse, error) {
+	if req.Embedding != nil {
+		return nil, errors.New(`joint embedding requests are not supported for protocol "jev"`)
+	}
+
+	questions := make(map[string]jevChoiceQuestion, len(req.Decisions))
+	resolvedList := make([]resolvedJevDecision, 0, len(req.Decisions))
+	seenIDs := make(map[string]struct{}, len(req.Decisions))
+
+	for i, dec := range req.Decisions {
+		id := strings.TrimSpace(dec.ID)
+		if id == "" {
+			return nil, fmt.Errorf("decisions[%d].id must not be empty", i)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return nil, fmt.Errorf("duplicate decision id %q", id)
+		}
+		seenIDs[id] = struct{}{}
+
+		var instructions string
+		var opts []DecisionOptionSpec
+		task := strings.TrimSpace(dec.Task)
+		if task != "" {
+			rubric, ok := systemOneBuiltinRubrics[task]
+			if !ok {
+				return nil, fmt.Errorf("unknown built-in decision task %q", task)
+			}
+			instructions = rubric.Instructions
+			opts = rubric.Options
+		} else {
+			instructions = strings.TrimSpace(dec.Question)
+			if instructions == "" {
+				return nil, fmt.Errorf("decision %q question must not be empty", id)
+			}
+			if len(dec.Options) < 2 {
+				return nil, fmt.Errorf("decision %q requires at least 2 options", id)
+			}
+			opts = dec.Options
+		}
+
+		criteria := make(map[string]string, len(opts))
+		for j, opt := range opts {
+			optID := strings.TrimSpace(opt.ID)
+			if optID == "" {
+				return nil, fmt.Errorf("decision %q options[%d].id must not be empty", id, j)
+			}
+			if _, dup := criteria[optID]; dup {
+				return nil, fmt.Errorf("decision %q has duplicate option id %q", id, optID)
+			}
+			criteria[optID] = opt.Description
+		}
+
+		questions[id] = jevChoiceQuestion{
+			Type:         "choice",
+			Instructions: instructions,
+			Criteria:     criteria,
+		}
+		resolvedList = append(resolvedList, resolvedJevDecision{
+			id:      id,
+			task:    task,
+			options: opts,
+		})
+	}
+
+	var statePayload any
+	if len(req.Images) == 0 {
+		statePayload = req.State
+	} else {
+		parts := make([]systemOneChatContentPart, 0, len(req.Images)+1)
+		for _, img := range req.Images {
+			parts = append(parts, systemOneChatContentPart{
+				Type:     "image_url",
+				ImageURL: &systemOneChatImageURL{URL: strings.TrimSpace(img)},
+			})
+		}
+		if req.State != "" {
+			parts = append(parts, systemOneChatContentPart{
+				Type: "text",
+				Text: req.State,
+			})
+		}
+		statePayload = parts
+	}
+
+	wireReq := jevDecisionRequest{
+		Model:     c.model,
+		State:     statePayload,
+		Questions: questions,
+	}
+	wireBytes, err := json.Marshal(wireReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal jev decision request: %w", err)
+	}
+
+	start := time.Now()
+	respBody, err := c.doPostJSONWithRetry(ctx, c.decisionURL, wireBytes)
+	if err != nil {
+		return nil, err
+	}
+	latency := time.Since(start)
+
+	var parsed jevDecisionResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, fmt.Errorf("decode jev decision response: %w", err)
+	}
+
+	respModel := c.sanitizeAPIKey(strings.TrimSpace(parsed.Model))
+	if respModel == "" {
+		respModel = c.model
+	}
+	profileName := "jev:" + respModel
+
+	entries := make([]DecisionResultEntry, 0, len(resolvedList))
+	for _, r := range resolvedList {
+		ans, ok := parsed.Answers[r.id]
+		if !ok {
+			return nil, fmt.Errorf("jev response missing answer for decision %q", r.id)
+		}
+		if len(ans.Type) > 0 {
+			trimmedTypeRaw := bytes.TrimSpace(ans.Type)
+			if bytes.Equal(trimmedTypeRaw, []byte("null")) {
+				return nil, fmt.Errorf("jev response decision %q has unsupported null type", r.id)
+			}
+			var ansTypeStr string
+			if err := json.Unmarshal(trimmedTypeRaw, &ansTypeStr); err != nil {
+				return nil, fmt.Errorf("jev response decision %q has invalid type field", r.id)
+			}
+			if strings.ToLower(strings.TrimSpace(ansTypeStr)) != "choice" {
+				return nil, fmt.Errorf("jev response decision %q has unsupported type %q", r.id, c.sanitizeAPIKey(ansTypeStr))
+			}
+		}
+		allowedOpts := make(map[string]struct{}, len(r.options))
+		for _, opt := range r.options {
+			allowedOpts[strings.TrimSpace(opt.ID)] = struct{}{}
+		}
+		choice := strings.TrimSpace(ans.Choice)
+		if choice == "" {
+			return nil, fmt.Errorf("jev response decision %q returned empty choice", r.id)
+		}
+		if _, ok := allowedOpts[choice]; !ok {
+			return nil, fmt.Errorf("jev response decision %q returned unexpected choice %q", r.id, c.sanitizeAPIKey(choice))
+		}
+
+		scores := make([]DecisionScoreEntry, 0, len(r.options))
+		for _, opt := range r.options {
+			optID := strings.TrimSpace(opt.ID)
+			probPtr, exists := ans.Probabilities[optID]
+			if !exists || probPtr == nil {
+				return nil, fmt.Errorf("jev response decision %q missing probability for option %q", r.id, optID)
+			}
+			prob := *probPtr
+			if math.IsNaN(prob) || math.IsInf(prob, 0) || prob < 0 || prob > maxJevProbabilityTolerance {
+				return nil, fmt.Errorf("jev response decision %q has invalid probability %v for option %q", r.id, prob, optID)
+			}
+			if prob > 1.0 {
+				prob = 1.0
+			}
+			scores = append(scores, DecisionScoreEntry{
+				ID:          optID,
+				Logit:       0,
+				Probability: prob,
+			})
+		}
+
+		var taskPtr *string
+		if r.task != "" {
+			t := r.task
+			taskPtr = &t
+		}
+		prof := profileName
+		entries = append(entries, DecisionResultEntry{
+			ID:              r.id,
+			Task:            taskPtr,
+			ScoringMode:     SystemOneScoringJoint,
+			Choice:          choice,
+			ChoiceBasis:     SystemOneProbabilityKindProviderCalibrated,
+			Scores:          scores,
+			ProbabilityKind: SystemOneProbabilityKindProviderCalibrated,
+			Calibration: DecisionCalibrationMeta{
+				Profile: &prof,
+				Applied: true,
+			},
+		})
+	}
+
+	return &DecisionResponse{
+		Protocol:     config.SystemOneProtocolJev,
+		Decisions:    entries,
+		PromptTokens: parsed.Usage.InputTokens,
+		Latency:      latency,
+	}, nil
 }
 
 // DecideCompaction runs the calibrated compaction binary decision at max_seq_len <= 4096.
@@ -748,7 +1080,7 @@ func (c *SystemOneClient) doPostJSONOnce(ctx context.Context, endpoint string, p
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("create bob-s1 POST request: %w", err)
+		return nil, fmt.Errorf("create system1 POST request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -758,18 +1090,29 @@ func (c *SystemOneClient) doPostJSONOnce(ctx context.Context, endpoint string, p
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("bob-s1 POST %s failed: %w", endpoint, err)
+		if sanitized := c.sanitizeAPIKey(err.Error()); sanitized != err.Error() {
+			return nil, fmt.Errorf("system1 POST %s failed: %s", endpoint, sanitized)
+		}
+		return nil, fmt.Errorf("system1 POST %s failed: %w", endpoint, err)
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read bob-s1 response: %w", err)
-	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, parseSystemOneHTTPError(resp.StatusCode, body)
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSystemOneErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("read system1 error response: %w", readErr)
+		}
+		return nil, c.parseHTTPError(resp.StatusCode, errBody)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSystemOneSuccessBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read system1 response: %w", err)
+	}
+	if len(body) > maxSystemOneSuccessBodyBytes {
+		return nil, fmt.Errorf("system1 response body exceeds %d bytes", maxSystemOneSuccessBodyBytes)
 	}
 	return body, nil
 }
@@ -813,18 +1156,26 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func parseSystemOneHTTPError(statusCode int, body []byte) error {
+func (c *SystemOneClient) sanitizeAPIKey(s string) string {
+	if s == "" || c == nil || c.apiKey == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.apiKey, "[REDACTED]")
+}
+
+func (c *SystemOneClient) parseHTTPError(statusCode int, body []byte) error {
 	var env systemOneErrorEnvelope
 	if len(body) > 0 && json.Unmarshal(body, &env) == nil && env.Error.Message != "" {
 		return &SystemOneAPIError{
 			StatusCode: statusCode,
-			Message:    env.Error.Message,
-			Type:       env.Error.Type,
-			Param:      env.Error.Param,
-			Code:       env.Error.Code,
+			Message:    c.sanitizeAPIKey(env.Error.Message),
+			Type:       c.sanitizeAPIKey(env.Error.Type),
+			Param:      c.sanitizeAPIKey(env.Error.Param),
+			Code:       c.sanitizeAPIKey(env.Error.Code),
+			Protocol:   c.protocol,
 		}
 	}
-	msg := strings.TrimSpace(string(body))
+	msg := c.sanitizeAPIKey(strings.TrimSpace(string(body)))
 	if len(msg) > 512 {
 		msg = msg[:512] + "..."
 	}
@@ -834,6 +1185,7 @@ func parseSystemOneHTTPError(statusCode int, body []byte) error {
 	return &SystemOneAPIError{
 		StatusCode: statusCode,
 		Message:    msg,
+		Protocol:   c.protocol,
 	}
 }
 
@@ -844,21 +1196,16 @@ func shouldRetrySystemOneError(ctx context.Context, err error) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errSystemOneCrossOriginRedirect) {
 		return false
 	}
 
 	var apiErr *SystemOneAPIError
 	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusTooManyRequests,
-			http.StatusBadGateway,
-			http.StatusServiceUnavailable,
-			http.StatusGatewayTimeout:
+		if apiErr.StatusCode == http.StatusTooManyRequests || (apiErr.StatusCode >= 500 && apiErr.StatusCode <= 599) {
 			return true
-		default:
-			return false
 		}
+		return false
 	}
 
 	var netErr net.Error
