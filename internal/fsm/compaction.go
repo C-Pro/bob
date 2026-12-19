@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -928,8 +929,12 @@ func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input
 		return d.handleGateError(ctx, input, fallback, telemetry, s1Err)
 	}
 
+	respProtocol := ""
+	if resp != nil {
+		respProtocol = resp.Protocol
+	}
 	telemetry = buildSystemOneDecisionTelemetry(llm.SystemOneTaskCompaction, entry, resp, s1LatencyMs, rendered)
-	if err := validateCompactionCalibration(entry, d.cfg.CompactionDeferThreshold); err != nil {
+	if err := validateCompactionCalibrationForProtocol(respProtocol, entry, d.cfg.CompactionDeferThreshold); err != nil {
 		telemetry.AppliedAction = "calibration_error"
 		telemetry.FallbackUsed = d.cfg.FallbackOnError
 		telemetry.Error = err.Error()
@@ -945,18 +950,25 @@ func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input
 			break
 		}
 	}
+	isProviderCalibrated := respProtocol == config.SystemOneProtocolJev
 	balancedThreshold := 1.0
 	if entry.Calibration.BalancedThreshold != nil {
 		balancedThreshold = *entry.Calibration.BalancedThreshold
 	}
 	selectivePolicy := entry.Calibration.SelectivePolicy
-	if selectivePolicy && effectiveDefer > 0 && compactProb >= 0 && compactProb < effectiveDefer {
-		telemetry.AppliedAction = "system1_skip"
-		return &CompactionProbeResult{ShouldCompact: false,
-			Reason:         fmt.Sprintf("system1_selective_skip (p_compact=%.4f < skip_threshold=%.4f)", compactProb, effectiveDefer),
-			DecisionSource: "system1_skip", SystemOneLatencyMs: s1LatencyMs, DecisionTelemetry: telemetry}, nil
+	var shouldDefer bool
+	if isProviderCalibrated {
+		shouldDefer = effectiveDefer > 0 && maxProb < effectiveDefer
+	} else {
+		if selectivePolicy && effectiveDefer > 0 && compactProb >= 0 && compactProb < effectiveDefer {
+			telemetry.AppliedAction = "system1_skip"
+			return &CompactionProbeResult{ShouldCompact: false,
+				Reason:         fmt.Sprintf("system1_selective_skip (p_compact=%.4f < skip_threshold=%.4f)", compactProb, effectiveDefer),
+				DecisionSource: "system1_skip", SystemOneLatencyMs: s1LatencyMs, DecisionTelemetry: telemetry}, nil
+		}
+		shouldDefer = effectiveDefer > 0 && compactProb >= 0 && compactProb < balancedThreshold
 	}
-	if effectiveDefer > 0 && compactProb >= 0 && compactProb < balancedThreshold {
+	if shouldDefer {
 		telemetry.DeferReason = fmt.Sprintf("max_prob=%.4f < defer_threshold=%.4f", maxProb, effectiveDefer)
 		telemetry.AppliedAction = "defer_to_system2"
 		sumStart := time.Now()
@@ -980,23 +992,43 @@ func (d *systemOneCompactionDecider) DecideCompaction(ctx context.Context, input
 		return res, nil
 	}
 
-	if entry.Choice == "skip" && (!selectivePolicy || compactProb < effectiveDefer) {
-		telemetry.AppliedAction = "skip"
-		return &CompactionProbeResult{
-			ShouldCompact:      false,
-			Reason:             fmt.Sprintf("system1_calibrated_skip (p=%.4f)", maxProb),
-			DecisionSource:     "system1_skip",
-			SystemOneLatencyMs: s1LatencyMs,
-			DecisionTelemetry:  telemetry,
-		}, nil
-	}
+	if isProviderCalibrated {
+		if compactProb < 0 {
+			err := errors.New("jev compaction response missing compact probability")
+			telemetry.AppliedAction = "probe_error"
+			telemetry.FallbackUsed = d.cfg.FallbackOnError
+			telemetry.Error = err.Error()
+			return d.handleGateError(ctx, input, fallback, telemetry, err)
+		}
+		if compactProb < 0.5 {
+			telemetry.AppliedAction = "skip"
+			return &CompactionProbeResult{
+				ShouldCompact:      false,
+				Reason:             fmt.Sprintf("system1_provider_skip (p_compact=%.4f < 0.5000)", compactProb),
+				DecisionSource:     "system1_skip",
+				SystemOneLatencyMs: s1LatencyMs,
+				DecisionTelemetry:  telemetry,
+			}, nil
+		}
+	} else {
+		if entry.Choice == "skip" && (!selectivePolicy || compactProb < effectiveDefer) {
+			telemetry.AppliedAction = "skip"
+			return &CompactionProbeResult{
+				ShouldCompact:      false,
+				Reason:             fmt.Sprintf("system1_calibrated_skip (p=%.4f)", maxProb),
+				DecisionSource:     "system1_skip",
+				SystemOneLatencyMs: s1LatencyMs,
+				DecisionTelemetry:  telemetry,
+			}, nil
+		}
 
-	if entry.Choice != "compact" {
-		err := fmt.Errorf("unexpected bob-s1 compaction choice %q", entry.Choice)
-		telemetry.AppliedAction = "probe_error"
-		telemetry.FallbackUsed = d.cfg.FallbackOnError
-		telemetry.Error = err.Error()
-		return d.handleGateError(ctx, input, fallback, telemetry, err)
+		if entry.Choice != "compact" {
+			err := fmt.Errorf("unexpected bob-s1 compaction choice %q", entry.Choice)
+			telemetry.AppliedAction = "probe_error"
+			telemetry.FallbackUsed = d.cfg.FallbackOnError
+			telemetry.Error = err.Error()
+			return d.handleGateError(ctx, input, fallback, telemetry, err)
+		}
 	}
 
 	sumStart := time.Now()
@@ -1084,8 +1116,12 @@ func (d *systemOneCompactionDecider) handleGateError(
 }
 
 func validateCompactionCalibration(entry *llm.DecisionResultEntry, configuredThreshold float64) error {
+	return validateCompactionCalibrationForProtocol(llm.SystemOneProtocolV1, entry, configuredThreshold)
+}
+
+func validateCompactionCalibrationForProtocol(protocol string, entry *llm.DecisionResultEntry, configuredThreshold float64) error {
 	if entry == nil {
-		return fmt.Errorf("bob-s1 compaction returned nil entry")
+		return fmt.Errorf("system1 compaction returned nil entry")
 	}
 	if !entry.Calibration.Applied {
 		reason := ""
@@ -1093,6 +1129,12 @@ func validateCompactionCalibration(entry *llm.DecisionResultEntry, configuredThr
 			reason = *entry.Calibration.MismatchReason
 		}
 		return fmt.Errorf("bob-s1 compaction calibration was not applied (%s)", reason)
+	}
+	if protocol == config.SystemOneProtocolJev {
+		if entry.ProbabilityKind != llm.SystemOneProbabilityKindProviderCalibrated {
+			return fmt.Errorf("jev compaction probability_kind=%q, expected provider_calibrated", entry.ProbabilityKind)
+		}
+		return nil
 	}
 	if entry.ProbabilityKind != "calibrated_affine" {
 		return fmt.Errorf("bob-s1 compaction probability_kind=%q, expected calibrated_affine", entry.ProbabilityKind)
@@ -1104,11 +1146,14 @@ func validateCompactionCalibration(entry *llm.DecisionResultEntry, configuredThr
 }
 
 func resolveEffectiveDeferThreshold(entry *llm.DecisionResultEntry, configuredThreshold float64) float64 {
-	if configuredThreshold < 0 {
+	if math.IsNaN(configuredThreshold) || math.IsInf(configuredThreshold, 0) || configuredThreshold < 0 {
 		return -1
 	}
 	if configuredThreshold > 0 {
 		return configuredThreshold
+	}
+	if entry != nil && entry.ProbabilityKind == llm.SystemOneProbabilityKindProviderCalibrated {
+		return -1
 	}
 	if entry != nil && entry.Calibration.RiskThreshold5Pct != nil {
 		return *entry.Calibration.RiskThreshold5Pct
@@ -1149,6 +1194,9 @@ func buildSystemOneDecisionTelemetry(
 		p.MismatchReason = *entry.Calibration.MismatchReason
 	}
 	p.PrefixTokens = entry.PrefixTokens
+	if p.PrefixTokens == 0 && resp != nil && resp.Protocol == config.SystemOneProtocolJev && resp.PromptTokens > 0 {
+		p.PrefixTokens = resp.PromptTokens
+	}
 	p.SuffixTokens = entry.SuffixTokens
 	if entry.Truncated {
 		p.Truncated = true

@@ -94,6 +94,12 @@ type fileConfig struct {
 		GeminiModel   *string `yaml:"gemini_model,omitempty"`
 		GeminiBaseURL *string `yaml:"gemini_base_url,omitempty"`
 	} `yaml:"llm"`
+	Embedding struct {
+		BaseURL   *string `yaml:"base_url"`
+		APIKey    *string `yaml:"api_key"`
+		Model     *string `yaml:"model"`
+		Precision *string `yaml:"precision"`
+	} `yaml:"embedding"`
 	Web struct {
 		ExaAPIKey               *string        `yaml:"exa_api_key"`
 		ExaBaseURL              *string        `yaml:"exa_base_url"`
@@ -146,6 +152,7 @@ type fileConfig struct {
 	SystemOne struct {
 		BaseURL                  *string        `yaml:"base_url"`
 		APIKey                   *string        `yaml:"api_key"`
+		Protocol                 *string        `yaml:"protocol"`
 		Model                    *string        `yaml:"model"`
 		Timeout                  *time.Duration `yaml:"timeout"`
 		MaxSeqLen                *int           `yaml:"max_seq_len"`
@@ -303,10 +310,25 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
-		cfg.EmbeddingModel = *fc.LLM.EmbeddingModel
+		cfg.EmbeddingModel = strings.TrimSpace(*fc.LLM.EmbeddingModel)
 	}
 	if fc.LLM.EmbeddingPrecision != nil {
-		cfg.EmbeddingPrecision = strings.ToLower(*fc.LLM.EmbeddingPrecision)
+		cfg.EmbeddingPrecision = strings.ToLower(strings.TrimSpace(*fc.LLM.EmbeddingPrecision))
+	}
+
+	if fc.Embedding.BaseURL != nil {
+		cfg.EmbeddingBaseURL = strings.TrimSpace(*fc.Embedding.BaseURL)
+	}
+	if fc.Embedding.APIKey != nil {
+		cfg.EmbeddingAPIKey = strings.TrimSpace(*fc.Embedding.APIKey)
+	}
+	if fc.Embedding.Model != nil {
+		// Explicit empty string clears legacy llm.embedding_model to select automatic resolution.
+		cfg.EmbeddingModel = strings.TrimSpace(*fc.Embedding.Model)
+	}
+	if fc.Embedding.Precision != nil && strings.TrimSpace(*fc.Embedding.Precision) != "" {
+		// Empty precision keeps the legacy or default precision setting.
+		cfg.EmbeddingPrecision = strings.ToLower(strings.TrimSpace(*fc.Embedding.Precision))
 	}
 
 	// 2. Web Settings
@@ -487,8 +509,18 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.SystemOne.APIKey != nil {
 		cfg.SystemOneAPIKey = strings.TrimSpace(*fc.SystemOne.APIKey)
 	}
+	if fc.SystemOne.Protocol != nil {
+		proto := strings.ToLower(strings.TrimSpace(*fc.SystemOne.Protocol))
+		if proto == "" {
+			cfg.SystemOneProtocol = DefaultSystemOneProtocol
+		} else {
+			cfg.SystemOneProtocol = proto
+		}
+	}
 	if fc.SystemOne.Model != nil {
 		cfg.SystemOneModel = strings.TrimSpace(*fc.SystemOne.Model)
+	} else if cfg.SystemOneProtocol == SystemOneProtocolJev {
+		cfg.SystemOneModel = ""
 	}
 	if fc.SystemOne.Timeout != nil {
 		cfg.SystemOneTimeout = *fc.SystemOne.Timeout
@@ -507,6 +539,8 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.SystemOne.EmbeddingsEnabled != nil {
 		cfg.SystemOneEmbeddingsEnabled = *fc.SystemOne.EmbeddingsEnabled
+	} else if cfg.SystemOneProtocol == SystemOneProtocolJev {
+		cfg.SystemOneEmbeddingsEnabled = false
 	}
 	if fc.SystemOne.CompactionEnabled != nil {
 		cfg.SystemOneCompactionEnabled = *fc.SystemOne.CompactionEnabled
@@ -681,6 +715,9 @@ func (c *Config) ValidateCLI() error {
 	if c.KnowledgeMaxDiscoveryLimit < c.KnowledgeDefaultDiscoveryLimit {
 		return fmt.Errorf("knowledge.max_discovery_limit (%d) cannot be less than default_discovery_limit (%d)", c.KnowledgeMaxDiscoveryLimit, c.KnowledgeDefaultDiscoveryLimit)
 	}
+	if err := c.validateEmbedding(); err != nil {
+		return err
+	}
 	if err := c.validateSystemOne(); err != nil {
 		return err
 	}
@@ -707,8 +744,14 @@ llm:
   # retry_on_timeout: true # Allow one retry after a response header timeout
   # reasoning_budget_tokens: 0 # Optional per-call thinking token budget (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
   # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
-  # embedding_model: "" # Local model by default; "none" to disable
-  # embedding_precision: "bf16"
+  # embedding_model: "" # Legacy fallback; prefer top-level embedding.model below
+  # embedding_precision: "bf16" # Legacy fallback; prefer top-level embedding.precision below
+
+# embedding:
+#   base_url: "" # Optional dedicated OpenAI-compatible API base URL, excluding /embeddings (e.g. "https://generativelanguage.googleapis.com/v1beta/openai/"; remote cross-origin requires api_key)
+#   api_key: "" # Optional Bearer key for embedding.base_url (never falls back to llm.api_key across origins)
+#   model: "" # Overrides llm.embedding_model (e.g. "gemini-embedding-2"); "" uses system1/local, "none" disables
+#   precision: "bf16" # Overrides llm.embedding_precision for local embeddings (bf16, fp32, int8)
 
 # fsm:
 #   compaction_min_iterations: 10
@@ -717,17 +760,18 @@ llm:
 #   compaction_pressure_only: true # Require the soft context threshold for rubric probes
 
 # system1:
-#   base_url: "http://127.0.0.1:8090/v1" # External bob-s1 OpenAI-compatible System-1 server
-#   api_key: "" # Optional Bearer token
-#   model: "bob-s1-0.8b"
+#   base_url: "http://127.0.0.1:8090/v1" # System-1 server (bob-s1 /v1 or external /v1/systemone endpoint; see README.md for OpenRouter/Gemini and Jev/Clef/Kev examples)
+#   api_key: "" # Optional Bearer token (isolated from llm.api_key and embedding.api_key)
+#   protocol: "bob-s1" # "bob-s1" (local /v1/chat/completions) or "jev" (POST /v1/systemone for Jev, Clef/Clef-Flash, Kev)
+#   model: "bob-s1-0.8b" # Required when protocol is "jev"
 #   timeout: "30s"
 #   max_seq_len: 0 # 0 uses server default (4096; calibration applies at 4096)
-#   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384
-#   embeddings_enabled: true
+#   embedding_dims: 384 # Supported Matryoshka dims: 128, 256, 384 (bob-s1 only)
+#   embeddings_enabled: true # Must be false when protocol is "jev"; configure embedding.* instead
 #   compaction_enabled: false
-#   compaction_defer_threshold: 0 # 0 uses server risk_threshold_5pct (~0.6750); <0 disables deferral
+#   compaction_defer_threshold: 0 # bob-s1: 0 uses risk_threshold_5pct; jev: 0 uses direct 0.5 threshold; <0 disables deferral
 #   loop_guard_mode: "hybrid" # "off", "shadow", "warn", "hybrid", or "enforce"
-#   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct; <0 disables semantic-stall gating
+#   loop_guard_stall_threshold: 0 # 0 uses server risk_threshold_5pct (set explicit threshold for jev warn/enforce); <0 disables semantic-stall gating
 #   episodes_enabled: true
 #   fallback_on_error: true
 

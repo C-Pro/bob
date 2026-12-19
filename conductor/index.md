@@ -25,88 +25,27 @@
 - **Track: Attachment Tools for Isolated Sandbox Execution** (`attachment-tools_20260921`) - [Plan](archive/attachment-tools_20260921/plan.md) | [Spec](archive/attachment-tools_20260921/spec.md)
 - **Track: CLI One-Shot Frontend (`bob -p`) with shared YAML config and opt-in sandbox** (`cli-oneshot-frontend_20261008`) - [Plan](archive/cli-oneshot-frontend_20261008/plan.md) | [Spec](archive/cli-oneshot-frontend_20261008/spec.md)
 - **Track: Trajectory Logger (Phase 5)** (`trajectory-logger_20261014`) - [Plan](archive/trajectory-logger_20261014/plan.md) | [Spec](archive/trajectory-logger_20261014/spec.md)
+- **Track: sqvect Long-Term Memory & Isolated RAG** (`sqvect_20260828`) - [Plan](archive/sqvect_20260828/plan.md) | [Spec](archive/sqvect_20260828/spec.md)
+- **Track: Local Embeddings & Vector Regeneration CLI** (`local-embeddings_20260830`) - [Plan](archive/local-embeddings_20260830/plan.md) | [Spec](archive/local-embeddings_20260830/spec.md)
+- **Track: S3 Encrypted Database Backup & Restore** (`db-backup_20260831`) - [Plan](archive/db-backup_20260831/plan.md) | [Spec](archive/db-backup_20260831/spec.md)
+- **Track: Durable FSM for Simple Tool Loops & Agentic Workflows** (`durable-fsm_20260913`) - [Plan](archive/durable-fsm_20260913/plan.md) | [Spec](archive/durable-fsm_20260913/spec.md)
+- **Track: Task Scheduler & Permission-Guarded Execution** (`task-scheduler_20260919`) - [Plan](archive/task-scheduler_20260919/plan.md) | [Spec](archive/task-scheduler_20260919/spec.md)
+- **Track: User-Validated Skills and Structured Memory** (`user-validated-skills_20260925`) - [Plan](archive/user-validated-skills_20260925/plan.md) | [Spec](archive/user-validated-skills_20260925/spec.md)
+- **Track: Besedka progress report: support user timezone/language context injection and rich progress report cards** (`progress-report_20261001`) - [Plan](archive/progress-report_20261001/plan.md) | [Spec](archive/progress-report_20261001/spec.md)
+- **Track: Core Agent Engine Decoupling** (`core-engine-decoupling_20261006`) - [Plan](archive/core-engine-decoupling_20261006/plan.md) | [Spec](archive/core-engine-decoupling_20261006/spec.md)
+- **Track: Phase 1 — Context Assembly, Episodic Index, and Adaptive Task Compaction** (`context-assembly-compaction_20261105`) - [Plan](archive/context-assembly-compaction_20261105/plan.md) | [Spec](archive/context-assembly-compaction_20261105/spec.md)
+- **Track: Phase 4b — Comprehensive Multimodal Dataset, Zero-Shot Retention & Iterative Tuning Loop (`bob-s1-0.8b`, dev codename `Jev`)** (`jev-multimodal-dataset-and-tuning_20261116`) - [Plan](archive/jev-multimodal-dataset-and-tuning_20261116/plan.md) | [Spec](archive/jev-multimodal-dataset-and-tuning_20261116/spec.md) | [Model Card & Paper](../eval/BOB_S1.md)
+- **Track: Temporary `bob-s1` Python Inference Sidecar (OpenAI-Compatible)** (`bob-s1-inference-sidecar_20261118`) - [Plan](archive/bob-s1-inference-sidecar_20261118/plan.md) | [Spec](archive/bob-s1-inference-sidecar_20261118/spec.md)
+- **Track: Bob Go Integration for `bob-s1` System-1 Inference Sidecar** (`bob-s1-go-integration_20261119`) - [Plan](archive/bob-s1-go-integration_20261119/plan.md) | [Spec](archive/bob-s1-go-integration_20261119/spec.md)
+- **Track: Phase 4c — System-1 Control-Plane Hardening, Train-Only Calibration & Runtime Optimization (`bob-s1`)** (`bob-s1-control-plane-hardening_20261121`) - [Plan](archive/bob-s1-control-plane-hardening_20261121/plan.md) | [Spec](archive/bob-s1-control-plane-hardening_20261121/spec.md)
+- **Track: Resilient `web_search` Fallback Chain (Tavily -> SearXNG -> Wikipedia)** (`web-search-fallback_20261130`) - [Plan](archive/web-search-fallback_20261130/plan.md) | [Spec](archive/web-search-fallback_20261130/spec.md)
+- **Track: Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)** (`non-parametric-sleep_20261202`) - [Plan](archive/non-parametric-sleep_20261202/plan.md) | [Spec](archive/non-parametric-sleep_20261202/spec.md)
+- **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)** (`s3-backup-encryption_20261217`) - [Plan](archive/s3-backup-encryption_20261217/plan.md) | [Spec](archive/s3-backup-encryption_20261217/spec.md)
+- **Track: Model Config Separation & External Decision Model API (`EMBEDDING_*`, `SYSTEM1_PROTOCOL=jev`)** (`model-config-separation-and-decision-api_20261219`) - [Plan](archive/model-config-separation-and-decision-api_20261219/plan.md) | [Spec](archive/model-config-separation-and-decision-api_20261219/spec.md)
 
----
-
-- [x] **Track: sqvect Long-Term Memory & Isolated RAG**
-*Link: [./tracks/sqvect_20260828/](./tracks/sqvect_20260828/)*
-
----
-
-- [x] **Track: Local Embeddings & Vector Regeneration CLI**
-*Link: [./tracks/local-embeddings_20260830/](./tracks/local-embeddings_20260830/)*
-
----
-
-- [x] **Track: S3 Encrypted Database Backup & Restore**
-*Link: [./tracks/db-backup_20260831/](./tracks/db-backup_20260831/)*
-
----
-
-- [x] **Track: Durable FSM for Simple Tool Loops & Agentic Workflows**
-*Link: [./tracks/durable-fsm_20260913/](./tracks/durable-fsm_20260913/)*
-
----
-
-- [x] **Track: Task Scheduler & Permission-Guarded Execution**
-*Link: [./tracks/task-scheduler_20260919/](./tracks/task-scheduler_20260919/)*
-
----
-
-- [x] **Track: User-Validated Skills and Structured Memory**
-*Link: [./tracks/user-validated-skills_20260925/](./tracks/user-validated-skills_20260925/)*
-
----
-
-- [x] **Track: Besedka progress report: support user timezone/language context injection and rich progress report cards**
-*Link: [./tracks/progress-report_20261001/](./tracks/progress-report_20261001/)*
-
----
-
-- [x] **Track: Core Agent Engine Decoupling**
-*Link: [./tracks/core-engine-decoupling_20261006/](./tracks/core-engine-decoupling_20261006/)*
-
----
-
-- [x] **Track: Phase 1 — Context Assembly, Episodic Index, and Adaptive Task Compaction**
-*Link: [./tracks/context-assembly-compaction_20261105/](./tracks/context-assembly-compaction_20261105/)*
+## Active Tracks
 
 ---
 
 - [~] **Track: Phase 4 — Unified 0.8B Multimodal Decision & Embedding Model (`bob-s1`, dev codename `Jev`)**
 *Link: [./tracks/jev-multimodal-decision-embedder_20261114/](./tracks/jev-multimodal-decision-embedder_20261114/) (Steps 1–2 complete; Steps 3–5 shipped in `bob-s1-go-integration_20261119`; Step 6 `llama.cpp` fork deferred per `bob-s1-go-integration_20261119/spec.md`)*
-
----
-
-- [x] **Track: Phase 4b — Comprehensive Multimodal Dataset, Zero-Shot Retention & Iterative Tuning Loop (`bob-s1-0.8b`, dev codename `Jev`)**
-*Link: [./tracks/jev-multimodal-dataset-and-tuning_20261116/](./tracks/jev-multimodal-dataset-and-tuning_20261116/) | [Model Card & Paper](../eval/BOB_S1.md)*
-
----
-
-- [x] **Track: Temporary `bob-s1` Python Inference Sidecar (OpenAI-Compatible)**
-*Link: [./tracks/bob-s1-inference-sidecar_20261118/](./tracks/bob-s1-inference-sidecar_20261118/) (Multimodal `/v1/embeddings`, `bob-s1.decision.v1` over `/v1/chat/completions`, single-pass joint output, elastic `max_seq_len`)*
-
----
-
-- [x] **Track: Bob Go Integration for `bob-s1` System-1 Inference Sidecar**
-*Link: [./tracks/bob-s1-go-integration_20261119/](./tracks/bob-s1-go-integration_20261119/) (Go config, `SystemOneClient`, multimodal embeddings, 3-way compaction gate, hybrid loop guard, bilingual episodes, and held-out eval)*
-
----
-
-- [x] **Track: Phase 4c — System-1 Control-Plane Hardening, Train-Only Calibration & Runtime Optimization (`bob-s1`)**
-*Link: [./tracks/bob-s1-control-plane-hardening_20261121/](./tracks/bob-s1-control-plane-hardening_20261121/) (Train-only provenance & 4-fold partitioning, FSM/Stage-2 hardening, section-aware rendering, train-calibration policy, and sidecar prefix cache)*
-
----
-
-- [x] **Track: Resilient `web_search` Fallback Chain (Tavily -> SearXNG -> Wikipedia)**
-*Link: [./tracks/web-search-fallback_20261130/](./tracks/web-search-fallback_20261130/) (Quota/rate-limit cooldowns for Tavily 432/433/429, configurable SearXNG JSON, Wikipedia Action API fallback, and train-only FRAMES qualification)*
-
----
-
-- [x] **Track: Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)**
-*Link: [./tracks/non-parametric-sleep_20261202/](./tracks/non-parametric-sleep_20261202/) (Phase 2.1 trajectory consolidation tracking, Phase 2.2 GEPA reflective skill proposer, Phase 2.3 archival memory & CortexDB garbage collection, scheduled sleep worker, `/sleep` command & CLI triggers)*
-
----
-
-- [x] **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)**
-*Link: [./tracks/s3-backup-encryption_20261217/](./tracks/s3-backup-encryption_20261217/) (Fixed 108-byte `BOBB` v2 envelope with `HKDF-SHA256` & full header/chunk/logical-name AAD, encrypted `manifest.bobb`, opaque `v2/<gen>/<obj>.bk` keys, `BACKUP_ENCRYPTION_KEY` + rotation keyring, conditional publication, and crash-safe staged recovery)*

@@ -181,7 +181,6 @@ func TestSchedule_EndToEndLifecycle(t *testing.T) {
 	var sandboxRunningDuringFSM atomic.Bool
 
 	mockFSM := FSMRunnerFunc(func(execCtx context.Context, req fsm.ToolLoopRequest) (*fsm.ToolLoopResult, error) {
-		fsmExecuted.Store(true)
 		toolsMu.Lock()
 		toolsExposed = req.Tools
 		toolsMu.Unlock()
@@ -189,6 +188,7 @@ func TestSchedule_EndToEndLifecycle(t *testing.T) {
 		if sbx, ok := sandboxMgr.GetStatus("user1"); ok && sbx.Status == sandbox.StatusRunning {
 			sandboxRunningDuringFSM.Store(true)
 		}
+		fsmExecuted.Store(true)
 
 		return &fsm.ToolLoopResult{
 			Content: "Database dumped. Checksum: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -219,9 +219,11 @@ func TestSchedule_EndToEndLifecycle(t *testing.T) {
 	assert.Contains(t, resultMsg.Content, "⏱️ **Scheduled Task [db_backup] completed:**")
 	assert.Contains(t, resultMsg.Content, "Checksum: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 
-	// Verify ephemeral sandbox was destroyed immediately upon completion
-	sbx, found := sandboxMgr.GetStatus("user1")
-	assert.True(t, !found || sbx.Status != sandbox.StatusRunning, "ephemeral sandbox must be destroyed after scheduled run")
+	// Verify ephemeral sandbox is destroyed upon completion (defer Destroy runs after SendMessage)
+	require.Eventually(t, func() bool {
+		sbx, found := sandboxMgr.GetStatus("user1")
+		return !found || sbx.Status != sandbox.StatusRunning
+	}, 3*time.Second, 20*time.Millisecond, "ephemeral sandbox must be destroyed after scheduled run")
 
 	// Verify tools exposed to scheduled run: sandbox_exec present, sandbox_request hidden
 	toolsMu.Lock()

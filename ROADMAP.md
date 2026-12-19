@@ -169,7 +169,7 @@ detail.
 
 ## Phase 2: Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation [COMPLETED]
 
-> **Implementation Spec:** Completed in Conductor track [`non-parametric-sleep_20261202`](conductor/tracks/non-parametric-sleep_20261202/spec.md) (`Phase 2.1` trajectory tracking in `internal/trajectory`, `Phase 2.2` GEPA reflection & single-transaction staging in `internal/sleep` & `internal/knowledge`, `Phase 2.3` TTL memory/CortexDB orphan/episode maintenance, cron worker in `internal/sleep/worker.go`, `/sleep` + `/skill show` provenance in `internal/commands` & `internal/gateway`, and CLI triggers in `cmd/agent` & `cmd/bob`).
+> **Implementation Spec:** Completed in Conductor track [`non-parametric-sleep_20261202`](conductor/archive/non-parametric-sleep_20261202/spec.md) (`Phase 2.1` trajectory tracking in `internal/trajectory`, `Phase 2.2` GEPA reflection & single-transaction staging in `internal/sleep` & `internal/knowledge`, `Phase 2.3` TTL memory/CortexDB orphan/episode maintenance, cron worker in `internal/sleep/worker.go`, `/sleep` + `/skill show` provenance in `internal/commands` & `internal/gateway`, and CLI triggers in `cmd/agent` & `cmd/bob`).
 
 Before spending GPU compute on weight updates, close the Fast-Slow Training (FST)[^fst]
 "Fast Loop" and the non-parametric consolidation stage of *Language Models Need
@@ -256,6 +256,8 @@ The evaluation runner ([`eval/harness/runner.py`](eval/harness/runner.py)) provi
 ---
 
 ## Phase 4: Lightweight Local Control-Plane / Decision Model
+
+> **Implementation Specs:** Local `bob-s1` integration shipped in [`bob-s1-go-integration_20261119`](conductor/archive/bob-s1-go-integration_20261119/spec.md) and hardened in [`bob-s1-control-plane-hardening_20261121`](conductor/archive/bob-s1-control-plane-hardening_20261121/spec.md). Decoupled model-role configuration (`EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`, YAML `embedding:`) and external decision model API support (`SYSTEM1_PROTOCOL=jev` over `POST /v1/systemone`, compatible with Jev, Clef / Clef-Flash, and Kev) shipped in [`model-config-separation-and-decision-api_20261219`](conductor/archive/model-config-separation-and-decision-api_20261219/spec.md).
 
 Running the primary actor or an external cloud API for every internal harness
 decision (such as compaction probes, loop detection, or routing) adds unnecessary

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -643,4 +644,104 @@ func TestSystemOneMemory_LiveFloorValidation(t *testing.T) {
 	items, err := mgr.Search(ctx, "Docker build status", "townhall", false, 5)
 	require.NoError(t, err)
 	assert.NotEmpty(t, items)
+}
+
+func TestEpisodeClassification_JevMockServer(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	var mu sync.Mutex
+	var gotMMParts []any
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/systemone", r.URL.Path)
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); !assert.NoError(t, err) {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+
+		qs := body["questions"].(map[string]any)
+		q := qs["episode_task_status"].(map[string]any)
+		assert.Equal(t, "choice", q["type"])
+		assert.NotEmpty(t, q["instructions"])
+		criteria := q["criteria"].(map[string]any)
+		assert.Len(t, criteria, 4)
+
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		if parts, isArr := body["state"].([]any); isArr {
+			gotMMParts = parts
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model":"jev-1",
+			"answers":{
+				"episode_task_status":{
+					"type":"choice",
+					"choice":"completed",
+					"probabilities":{
+						"completed":0.84,
+						"ongoing":0.06,
+						"unresolved":0.05,
+						"discussion":0.05
+					}
+				}
+			},
+			"usage":{"input_tokens":120,"output_tokens":0}
+		}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		DataDir:                    t.TempDir(),
+		EmbeddingModel:             "none",
+		SystemOneBaseURL:           srv.URL,
+		SystemOneAPIKey:            "jev-ep-key",
+		SystemOneProtocol:          config.SystemOneProtocolJev,
+		SystemOneModel:             "jev-1",
+		SystemOneEmbeddingsEnabled: false,
+	}
+	client, err := llm.NewSystemOneClient(cfg, srv.Client())
+	require.NoError(t, err)
+
+	mgr := NewManager(cfg, nil)
+	defer func() { _ = mgr.Close() }()
+	mgr.SetSystemOneConfig(client, true, false)
+
+	// Text episode classification.
+	require.NoError(t, mgr.IndexMessages(ctx, "townhall", false, []MessageToStore{
+		{Seq: 1, Timestamp: now, ChatID: "townhall", UserID: "u1", SenderName: "Alice", Role: "user", Content: "fixed the deployment pipeline"},
+		{Seq: 2, Timestamp: now + 5, ChatID: "townhall", UserID: "u2", SenderName: "Bob", Role: "assistant", Content: "confirmed green in CI"},
+	}))
+
+	eps, err := mgr.ListEpisodes(ctx, "townhall", false)
+	require.NoError(t, err)
+	require.Len(t, eps, 1)
+	assert.Equal(t, EpisodeStatusCompleted, eps[0].TaskStatus)
+	mu.Lock()
+	assert.Equal(t, "Bearer jev-ep-key", gotAuth)
+	mu.Unlock()
+
+	// Multimodal episode classification.
+	img := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("fakepng"))
+	require.NoError(t, mgr.IndexMessages(ctx, "dm_mm", true, []MessageToStore{
+		{Seq: 1, Timestamp: now + 10, ChatID: "dm_mm", UserID: "u1", SenderName: "Alice", Role: "user", Content: "screenshot attached", Images: []string{img}},
+	}))
+	mmEps, err := mgr.ListEpisodes(ctx, "dm_mm", true)
+	require.NoError(t, err)
+	require.Len(t, mmEps, 1)
+	assert.Equal(t, EpisodeStatusCompleted, mmEps[0].TaskStatus)
+	mu.Lock()
+	require.Len(t, gotMMParts, 2)
+	imgPart := gotMMParts[0].(map[string]any)
+	txtPart := gotMMParts[1].(map[string]any)
+	assert.Equal(t, "image_url", imgPart["type"])
+	assert.Equal(t, img, imgPart["image_url"].(map[string]any)["url"])
+	assert.Equal(t, "text", txtPart["type"])
+	assert.Contains(t, txtPart["text"].(string), "screenshot attached")
+	mu.Unlock()
 }

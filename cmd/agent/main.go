@@ -217,6 +217,9 @@ func main() {
 		"openAIBaseURL", cfg.OpenAIBaseURL,
 		"reasoningEffort", cfg.LLMReasoningEffort,
 		"embeddingModel", cfg.EmbeddingModel,
+		"dedicatedEmbeddingEndpoint", cfg.HasDedicatedEmbeddingEndpoint(),
+		"system1Enabled", cfg.SystemOneEnabled(),
+		"system1Protocol", cfg.EffectiveSystemOneProtocol(),
 		"webSearchEnabled", len(usableSearchProviders) > 0,
 		"webSearchProviders", usableSearchProviders,
 		"townhallMaxParagraphs", cfg.TownhallMaxParagraphs,
@@ -402,8 +405,23 @@ func resolveRegenerateEmbedder(cfg *config.Config, httpClient *http.Client) (cor
 	case modelSetting == "none" || modelSetting == "disabled" || modelSetting == "off":
 		return nil, "", func() {}, fmt.Errorf("cannot regenerate vectors when embedding_model is disabled (%q)", cfg.EmbeddingModel)
 	case modelSetting != "":
-		llmClient := llm.NewClient(cfg, httpClient)
-		return llm.NewEmbedder(llmClient, cfg.EmbeddingModel), cfg.EmbeddingModel, func() {}, nil
+		embClient, err := llm.NewEmbeddingClient(cfg, httpClient, nil)
+		if err != nil {
+			return nil, "", func() {}, err
+		}
+		if embClient == nil {
+			baseURL, _, effErr := cfg.EffectiveEmbeddingConfig()
+			if effErr == nil && config.IsLoopbackURL(baseURL) {
+				embClient, err = llm.NewUnauthenticatedLoopbackEmbeddingClient(cfg, httpClient, baseURL)
+				if err != nil {
+					return nil, "", func() {}, err
+				}
+			}
+		}
+		if embClient == nil {
+			return nil, "", func() {}, fmt.Errorf("embedding_model %q requires EMBEDDING_API_KEY or OpenAI/Gemini API credentials", cfg.EmbeddingModel)
+		}
+		return llm.NewEmbedder(embClient, cfg.EmbeddingModel), cfg.EmbeddingModel, func() {}, nil
 	case cfg.SystemOneEnabled() && cfg.SystemOneEmbeddingsEnabled:
 		sysClient, err := llm.NewSystemOneClient(cfg, httpClient)
 		if err != nil {

@@ -136,6 +136,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 20, cfg.DMToolMaxIterations)
 	assert.Equal(t, 7, cfg.FSMRetentionDays)
 	assert.Equal(t, "./data", cfg.DataDir)
+	assert.Equal(t, "", cfg.EmbeddingBaseURL)
+	assert.Equal(t, "", cfg.EmbeddingAPIKey)
 	assert.Equal(t, "", cfg.EmbeddingModel)
 	assert.Equal(t, "bf16", cfg.EmbeddingPrecision)
 	assert.Equal(t, "data/bob.db", cfg.DBPath("bob.db"))
@@ -183,6 +185,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.False(t, cfg.SystemOneEnabled())
 	assert.Equal(t, "", cfg.SystemOneBaseURL)
 	assert.Equal(t, "", cfg.SystemOneAPIKey)
+	assert.Equal(t, DefaultSystemOneProtocol, cfg.SystemOneProtocol)
 	assert.Equal(t, DefaultSystemOneModel, cfg.SystemOneModel)
 	assert.Equal(t, DefaultSystemOneTimeout, cfg.SystemOneTimeout)
 	assert.Equal(t, 0, cfg.SystemOneMaxSeqLen)
@@ -2059,5 +2062,494 @@ func TestBackupKeyConfigurationAndValidation(t *testing.T) {
 			require.Error(t, err)
 			t.Setenv(envName, "")
 		}
+	})
+}
+
+func TestEmbeddingConfig_EnvAndEffectiveResolution(t *testing.T) {
+	t.Run("LoadFromEnv trims EMBEDDING_BASE_URL and EMBEDDING_API_KEY", func(t *testing.T) {
+		t.Setenv("EMBEDDING_BASE_URL", "  https://generativelanguage.googleapis.com/v1beta/openai/  ")
+		t.Setenv("EMBEDDING_API_KEY", "  emb-secret-key  ")
+		t.Setenv("EMBEDDING_MODEL", "gemini-embedding-2")
+
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.EmbeddingBaseURL)
+		assert.Equal(t, "emb-secret-key", cfg.EmbeddingAPIKey)
+		assert.Equal(t, "gemini-embedding-2", cfg.EmbeddingModel)
+	})
+
+	t.Run("EffectiveEmbeddingConfig matrix", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			cfg         Config
+			wantBaseURL string
+			wantAPIKey  string
+			wantErrSub  string
+		}{
+			{
+				name: "neither set inherits OpenAI",
+				cfg: Config{
+					OpenAIBaseURL: "https://api.openai.com/v1/",
+					OpenAIAPIKey:  "sk-main",
+				},
+				wantBaseURL: "https://api.openai.com/v1/",
+				wantAPIKey:  "sk-main",
+			},
+			{
+				name: "neither set inherits Gemini fallback",
+				cfg: Config{
+					GeminiBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+					GeminiAPIKey:  "gm-main",
+				},
+				wantBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+				wantAPIKey:  "gm-main",
+			},
+			{
+				name: "only api key set uses OpenAI base URL",
+				cfg: Config{
+					OpenAIBaseURL:   "https://api.openai.com/v1/",
+					OpenAIAPIKey:    "sk-main",
+					EmbeddingAPIKey: "sk-emb",
+				},
+				wantBaseURL: "https://api.openai.com/v1/",
+				wantAPIKey:  "sk-emb",
+			},
+			{
+				name: "same origin with default port equivalence inherits key",
+				cfg: Config{
+					OpenAIBaseURL:    "https://api.example.com/v1/",
+					OpenAIAPIKey:     "sk-main",
+					EmbeddingBaseURL: "https://api.example.com:443/embed/v1",
+				},
+				wantBaseURL: "https://api.example.com:443/embed/v1",
+				wantAPIKey:  "sk-main",
+			},
+			{
+				name: "same origin with explicit embedding key overrides",
+				cfg: Config{
+					OpenAIBaseURL:    "https://api.example.com/v1/",
+					OpenAIAPIKey:     "sk-main",
+					EmbeddingBaseURL: "https://api.example.com/custom/v1",
+					EmbeddingAPIKey:  "sk-emb",
+				},
+				wantBaseURL: "https://api.example.com/custom/v1",
+				wantAPIKey:  "sk-emb",
+			},
+			{
+				name: "different remote origin with embedding key uses embedding values",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					OpenAIAPIKey:     "or-secret",
+					EmbeddingBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+					EmbeddingAPIKey:  "gm-secret",
+				},
+				wantBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+				wantAPIKey:  "gm-secret",
+			},
+			{
+				name: "different remote origin without embedding key fails closed",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					OpenAIAPIKey:     "or-secret",
+					EmbeddingBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+				},
+				wantErrSub: "EMBEDDING_API_KEY is required",
+			},
+			{
+				name: "loopback localhost without key allows unauthenticated",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					OpenAIAPIKey:     "or-secret",
+					EmbeddingBaseURL: "http://localhost:11434/v1",
+				},
+				wantBaseURL: "http://localhost:11434/v1",
+				wantAPIKey:  "",
+			},
+			{
+				name: "loopback ipv4 without key allows unauthenticated",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					OpenAIAPIKey:     "or-secret",
+					EmbeddingBaseURL: "http://127.0.0.1:8080/v1",
+				},
+				wantBaseURL: "http://127.0.0.1:8080/v1",
+				wantAPIKey:  "",
+			},
+			{
+				name: "loopback ipv6 without key allows unauthenticated",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					OpenAIAPIKey:     "or-secret",
+					EmbeddingBaseURL: "http://[::1]:8080/v1",
+				},
+				wantBaseURL: "http://[::1]:8080/v1",
+				wantAPIKey:  "",
+			},
+			{
+				name: "invalid scheme rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "ftp://files.example.com/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "invalid EMBEDDING_BASE_URL",
+			},
+			{
+				name: "malformed url rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "not-a-url",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "invalid EMBEDDING_BASE_URL",
+			},
+			{
+				name: "missing hostname rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://:443/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "invalid EMBEDDING_BASE_URL",
+			},
+			{
+				name: "userinfo rejected without leaking password",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://alice:super-secret-pw@api.example.com/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "userinfo",
+			},
+			{
+				name: "query string rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com/v1?foo=bar",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "query",
+			},
+			{
+				name: "fragment rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com/v1#frag",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "fragment",
+			},
+			{
+				name: "empty trailing fragment rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com/v1#",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "fragment",
+			},
+			{
+				name: "empty port rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com:/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "empty port",
+			},
+			{
+				name: "out of range port rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com:70000/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "port must be between 1 and 65535",
+			},
+			{
+				name: "zero port rejected",
+				cfg: Config{
+					OpenAIBaseURL:    "https://openrouter.ai/api/v1/",
+					EmbeddingBaseURL: "https://api.example.com:0/v1",
+					EmbeddingAPIKey:  "k",
+				},
+				wantErrSub: "port must be between 1 and 65535",
+			},
+			{
+				name: "ipv6 canonical same origin inherits key",
+				cfg: Config{
+					OpenAIBaseURL:    "http://[0:0:0:0:0:0:0:1]:8080/v1",
+					OpenAIAPIKey:     "sk-ipv6",
+					EmbeddingBaseURL: "http://[::1]:8080/embed",
+				},
+				wantBaseURL: "http://[::1]:8080/embed",
+				wantAPIKey:  "sk-ipv6",
+			},
+			{
+				name: "zero padded port same origin inherits key",
+				cfg: Config{
+					OpenAIBaseURL:    "http://127.0.0.1:8080/v1",
+					OpenAIAPIKey:     "sk-port",
+					EmbeddingBaseURL: "http://127.0.0.1:08080/embed",
+				},
+				wantBaseURL: "http://127.0.0.1:08080/embed",
+				wantAPIKey:  "sk-port",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				baseURL, apiKey, err := tc.cfg.EffectiveEmbeddingConfig()
+				if tc.wantErrSub != "" {
+					require.ErrorContains(t, err, tc.wantErrSub)
+					assert.NotContains(t, err.Error(), "super-secret-pw")
+					assert.Empty(t, apiKey)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantBaseURL, baseURL)
+				assert.Equal(t, tc.wantAPIKey, apiKey)
+			})
+		}
+	})
+
+	t.Run("Validate enforces embedding URL and cross-origin key rules", func(t *testing.T) {
+		badURL := Defaults()
+		badURL.EmbeddingBaseURL = "ftp://bad.example.com"
+		badURL.EmbeddingModel = "none"
+		assert.ErrorContains(t, badURL.Validate(false), "invalid EMBEDDING_BASE_URL")
+
+		crossOrigin := Defaults()
+		crossOrigin.OpenAIBaseURL = "https://openrouter.ai/api/v1/"
+		crossOrigin.OpenAIAPIKey = "or-key"
+		crossOrigin.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		crossOrigin.EmbeddingModel = "gemini-embedding-2"
+		assert.ErrorContains(t, crossOrigin.Validate(true), "EMBEDDING_API_KEY is required")
+
+		for _, inactive := range []string{"", "none", "disabled", "off", "NONE"} {
+			cfg := Defaults()
+			cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1/"
+			cfg.OpenAIAPIKey = "or-key"
+			cfg.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+			cfg.EmbeddingModel = inactive
+			assert.NoError(t, cfg.Validate(true), "inactive model %q should pass", inactive)
+		}
+
+		loopback := Defaults()
+		loopback.OpenAIBaseURL = "https://openrouter.ai/api/v1/"
+		loopback.OpenAIAPIKey = "or-key"
+		loopback.EmbeddingBaseURL = "http://127.0.0.1:11434/v1"
+		loopback.EmbeddingModel = "nomic-embed-text"
+		assert.NoError(t, loopback.Validate(true))
+	})
+
+	t.Run("API keys redacted from JSON serialization", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.OpenAIAPIKey = "secret-openai-value"
+		cfg.GeminiAPIKey = "secret-gemini-value"
+		cfg.EmbeddingAPIKey = "secret-embedding-value"
+		cfg.SystemOneAPIKey = "secret-system1-value"
+
+		encoded, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		body := string(encoded)
+		assert.NotContains(t, body, "secret-openai-value")
+		assert.NotContains(t, body, "secret-gemini-value")
+		assert.NotContains(t, body, "secret-embedding-value")
+		assert.NotContains(t, body, "secret-system1-value")
+	})
+
+	t.Run("HasDedicatedEmbeddingEndpoint", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.OpenAIBaseURL = "https://openrouter.ai/api/v1/"
+		cfg.EmbeddingModel = "gemini-embedding-2"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingBaseURL = "https://openrouter.ai/api/v1"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		assert.True(t, cfg.HasDedicatedEmbeddingEndpoint())
+
+		cfg.EmbeddingModel = "none"
+		assert.False(t, cfg.HasDedicatedEmbeddingEndpoint())
+	})
+}
+
+func TestSystemOneProtocol_ValidationAndURLNormalization(t *testing.T) {
+	t.Run("ValidateSystemOneProtocol and NormalizeSystemOneProtocol", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"", "bob-s1"},
+			{"  ", "bob-s1"},
+			{"bob-s1", "bob-s1"},
+			{" BOB-S1 ", "bob-s1"},
+			{"jev", "jev"},
+			{"  JEV  ", "jev"},
+		} {
+			require.NoError(t, ValidateSystemOneProtocol(tc.raw))
+			got, err := NormalizeSystemOneProtocol(tc.raw)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		}
+
+		for _, bad := range []string{"openai", "clef", "bob-s2", "v1"} {
+			assert.ErrorContains(t, ValidateSystemOneProtocol(bad), "invalid SYSTEM1_PROTOCOL")
+			_, err := NormalizeSystemOneProtocol(bad)
+			assert.ErrorContains(t, err, "invalid SYSTEM1_PROTOCOL")
+		}
+	})
+
+	t.Run("NormalizeSystemOneURLsForProtocol jev", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     string
+			wantAPI string
+			wantErr string
+		}{
+			{
+				name:    "bare origin",
+				raw:     "https://api.example.com",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "origin with trailing slash",
+				raw:     "https://api.example.com/",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "prefix path",
+				raw:     "https://openrouter.ai/api",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "prefix path with trailing slash",
+				raw:     "https://proxy.local/sub/",
+				wantAPI: "https://proxy.local/sub/v1/systemone",
+			},
+			{
+				name:    "explicit /v1 base avoids double /v1/v1",
+				raw:     "https://api.example.com/v1",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "explicit /api/v1/ avoids double /v1/v1",
+				raw:     "https://openrouter.ai/api/v1/",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "full endpoint kept verbatim",
+				raw:     "https://api.example.com/v1/systemone",
+				wantAPI: "https://api.example.com/v1/systemone",
+			},
+			{
+				name:    "full endpoint trailing slash trimmed",
+				raw:     "https://openrouter.ai/api/v1/systemone/",
+				wantAPI: "https://openrouter.ai/api/v1/systemone",
+			},
+			{
+				name:    "escaped path preserved",
+				raw:     "https://proxy.local/a%2Fb/v1",
+				wantAPI: "https://proxy.local/a%2Fb/v1/systemone",
+			},
+			{
+				name:    "userinfo rejected without leaking secret",
+				raw:     "https://alice:super-secret-pw@api.example.com/v1",
+				wantErr: "userinfo",
+			},
+			{
+				name:    "query rejected",
+				raw:     "https://api.example.com/v1?foo=bar",
+				wantErr: "query",
+			},
+			{
+				name:    "fragment rejected",
+				raw:     "https://api.example.com/v1#frag",
+				wantErr: "fragment",
+			},
+			{
+				name:    "invalid scheme rejected",
+				raw:     "ftp://api.example.com",
+				wantErr: "invalid URL scheme",
+			},
+			{
+				name:    "empty port rejected",
+				raw:     "https://api.example.com:/v1",
+				wantErr: "empty port",
+			},
+			{
+				name:    "out of range port rejected",
+				raw:     "https://api.example.com:70000/v1",
+				wantErr: "port must be between 1 and 65535",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				apiURL, healthURL, err := NormalizeSystemOneURLsForProtocol(tc.raw, SystemOneProtocolJev)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					assert.NotContains(t, err.Error(), "super-secret-pw")
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantAPI, apiURL)
+				assert.Empty(t, healthURL)
+			})
+		}
+
+		_, _, err := NormalizeSystemOneURLsForProtocol("https://api.example.com", "unknown")
+		require.ErrorContains(t, err, "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("LoadFromEnv and Validate rules for SYSTEM1_PROTOCOL=jev", func(t *testing.T) {
+		t.Setenv("SYSTEM1_BASE_URL", "https://api.example.com/v1")
+		t.Setenv("SYSTEM1_PROTOCOL", " JEV ")
+		t.Setenv("SYSTEM1_MODEL", "")
+		t.Setenv("SYSTEM1_EMBEDDINGS_ENABLED", "")
+
+		cfgMissingModel, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, SystemOneProtocolJev, cfgMissingModel.SystemOneProtocol)
+		assert.Equal(t, "", cfgMissingModel.SystemOneModel)
+		assert.False(t, cfgMissingModel.SystemOneEmbeddingsEnabled)
+		assert.ErrorContains(t, cfgMissingModel.Validate(false), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		t.Setenv("SYSTEM1_MODEL", "clef-flash")
+		cfgOK, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, "clef-flash", cfgOK.SystemOneModel)
+		assert.False(t, cfgOK.SystemOneEmbeddingsEnabled)
+		assert.NoError(t, cfgOK.Validate(false))
+
+		t.Setenv("SYSTEM1_EMBEDDINGS_ENABLED", "true")
+		cfgConflict, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgConflict.Validate(false), "EMBEDDING_*")
+	})
+
+	t.Run("invalid SYSTEM1_PROTOCOL fails even when SYSTEM1_BASE_URL is empty", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.SystemOneBaseURL = ""
+		cfg.SystemOneProtocol = "bogus"
+		assert.ErrorContains(t, cfg.Validate(false), "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("jev missing model or embeddings_enabled fails even when SYSTEM1_BASE_URL is empty", func(t *testing.T) {
+		cfgNoModel := Defaults()
+		cfgNoModel.SystemOneBaseURL = ""
+		cfgNoModel.SystemOneProtocol = SystemOneProtocolJev
+		cfgNoModel.SystemOneModel = ""
+		cfgNoModel.SystemOneEmbeddingsEnabled = false
+		assert.ErrorContains(t, cfgNoModel.Validate(false), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		cfgEmb := Defaults()
+		cfgEmb.SystemOneBaseURL = ""
+		cfgEmb.SystemOneProtocol = SystemOneProtocolJev
+		cfgEmb.SystemOneModel = "clef-flash"
+		cfgEmb.SystemOneEmbeddingsEnabled = true
+		assert.ErrorContains(t, cfgEmb.Validate(false), "EMBEDDING_*")
 	})
 }

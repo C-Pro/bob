@@ -4,12 +4,87 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"bob/internal/config"
+
 	openai "github.com/sashabaranov/go-openai"
 )
+
+// NewEmbeddingClient returns an LLM client configured for the effective embedding endpoint and API key.
+// When effective base URL and API key match mainClient's actual endpoint and credentials, mainClient is reused.
+// Returns (nil, nil) when no API key is configured for a non-distinct-loopback endpoint.
+func NewEmbeddingClient(cfg *config.Config, httpClient *http.Client, mainClient *Client) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("configuration is required")
+	}
+
+	baseURL, apiKey, err := cfg.EffectiveEmbeddingConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	primaryBaseURL := strings.TrimSpace(cfg.OpenAIBaseURL)
+	if primaryBaseURL == "" {
+		primaryBaseURL = strings.TrimSpace(cfg.GeminiBaseURL)
+	}
+
+	normBase := strings.TrimRight(baseURL, "/")
+	if normBase == "" {
+		normBase = strings.TrimRight(openai.DefaultConfig("").BaseURL, "/")
+	}
+	hasNoEndpointOrKeyCfg := strings.TrimSpace(cfg.EmbeddingBaseURL) == "" &&
+		strings.TrimSpace(cfg.EmbeddingAPIKey) == "" &&
+		strings.TrimSpace(cfg.OpenAIBaseURL) == "" &&
+		strings.TrimSpace(cfg.OpenAIAPIKey) == "" &&
+		strings.TrimSpace(cfg.GeminiBaseURL) == "" &&
+		strings.TrimSpace(cfg.GeminiAPIKey) == ""
+	if mainClient != nil && (hasNoEndpointOrKeyCfg || (normBase == strings.TrimRight(mainClient.baseURL, "/") && apiKey == mainClient.apiKey)) {
+		return mainClient, nil
+	}
+
+	explicitDistinctLoopback := false
+	if embBase := strings.TrimSpace(cfg.EmbeddingBaseURL); embBase != "" {
+		sameOrigin, originErr := config.SameOrigin(embBase, primaryBaseURL)
+		if (originErr != nil || !sameOrigin) && config.IsLoopbackURL(embBase) {
+			explicitDistinctLoopback = true
+		}
+	}
+	if apiKey == "" && !explicitDistinctLoopback {
+		return nil, nil
+	}
+
+	return newDedicatedEmbeddingClient(cfg, httpClient, baseURL, apiKey), nil
+}
+
+// NewUnauthenticatedLoopbackEmbeddingClient builds a reasoning-free embedding client targeting a
+// validated loopback baseURL without credentials (used to preserve legacy local -regenerate-vectors).
+func NewUnauthenticatedLoopbackEmbeddingClient(cfg *config.Config, httpClient *http.Client, baseURL string) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("configuration is required")
+	}
+	if !config.IsLoopbackURL(baseURL) {
+		return nil, errors.New("unauthenticated embedding client requires a loopback URL")
+	}
+	return newDedicatedEmbeddingClient(cfg, httpClient, strings.TrimSpace(baseURL), ""), nil
+}
+
+func newDedicatedEmbeddingClient(cfg *config.Config, httpClient *http.Client, baseURL, apiKey string) *Client {
+	clientCfg := *cfg
+	clientCfg.OpenAIBaseURL = baseURL
+	clientCfg.GeminiBaseURL = baseURL
+	clientCfg.OpenAIAPIKey = apiKey
+	clientCfg.GeminiAPIKey = apiKey
+	clientCfg.OpenAIModel = ""
+	clientCfg.GeminiModel = ""
+	clientCfg.LLMReasoningEffort = ""
+	clientCfg.LLMReasoningBudgetTokens = 0
+	clientCfg.LLMReasoningBudgetExplicit = false
+	return NewClient(&clientCfg, httpClient)
+}
 
 // CreateEmbeddings generates vector embeddings for the provided texts using the specified model.
 func (c *Client) CreateEmbeddings(ctx context.Context, texts []string, model string) ([][]float32, error) {

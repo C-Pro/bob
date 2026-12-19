@@ -16,6 +16,7 @@
 - **Primary Provider Target (Phase 1):** Google Gemini OpenAI-compatible REST API (`https://generativelanguage.googleapis.com/v1beta/openai/`)
 - **Model:** Configured via `OPENAI_MODEL` / `GEMINI_MODEL`
 - **Configurability:** Standard OpenAI environment variables (`OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`) with backward-compatible fallback for `GEMINI_*` env vars.
+- **Decision Model / System-1 API:** Dedicated `SYSTEM1_*` configuration (YAML `system1:`) supporting both the self-hosted `bob-s1` sidecar (`SYSTEM1_PROTOCOL=bob-s1`, `/v1/chat/completions` + `/healthz`) and external decision models implementing `POST /v1/systemone` (`SYSTEM1_PROTOCOL=jev`, compatible with Jev, Clef / Clef-Flash, and Kev) with strict API key isolation, same-origin redirect blocking, and bounded error responses.
 - **Future Readiness:** Compatible with local open-weights inference servers (vLLM / SGLang) running local models in future phases.
 
 ## 4. Configuration & State Management
@@ -41,7 +42,7 @@
 - **Long-Term Memory & Isolated RAG:** Pure-Go SQLite Vector & FTS5 engine via `github.com/liliang-cn/cortexdb/v2` (`internal/memory`), supporting `recall_memory` function calling tool, sequence watermark tracking, asynchronous eviction batch indexing, startup historical backfill catch-up, and strict privacy isolation across DMs and Townhall.
 - **Embedding Providers:**
   - **Local Embedded Inference (Default):** Pure-Go transformer embedding engine via `github.com/C-Pro/go-embed` (`internal/llm`) using `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensions, BF16/FP32/INT8 precision mode, ~225MB RAM in BF16 mode), with sliding window mean pooling + L2 normalization and offline model caching under `<DATA_DIR>/models`.
-  - **Remote LLM API (Optional):** OpenAI-compatible `/v1/embeddings` endpoint client (`internal/llm`) with exponential retry backoff, active when `EMBEDDING_MODEL` is explicitly configured (e.g. `gemini-embedding-2`, `text-embedding-004`).
+  - **Remote LLM API (Optional):** Dedicated OpenAI-compatible `/embeddings` client (`internal/llm`) configured via `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, and `EMBEDDING_MODEL` (YAML `embedding:` taking precedence over legacy `llm.embedding_*`), with cross-origin secret isolation, loopback unauthenticated support, same-origin redirect blocking, API key redaction, and bounded error reads.
   - **Lexical Fallback:** Graceful fallback to pure FTS5 BM25 search when embedding generation fails or when vector dimensions mismatch.
   - **Vector Regeneration CLI:** Standalone vector migration tool via `cmd/agent -regenerate-vectors` / `-reembed` to batch recompute embeddings (`EmbedBatch`) across all chat databases when switching models.
 - **Database Backup & Object Storage:** Minimal standard-library AWS SigV4 S3 REST client (`internal/objectstore`), Argon2id + AES-256-GCM encryption pipeline with `BOBB` magic header and streaming gzip compression (`internal/backup`), JSON manifest metadata tracking (`manifest.json`), S3Mock CI service integration testing.

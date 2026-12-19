@@ -66,9 +66,81 @@ BOT_HANDLE=@botname
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DATA_DIR` | `./data` | Directory for SQLite databases, user workspaces, and models |
-| `EMBEDDING_MODEL` | `""` *(local MiniLM-L12-v2)* | HuggingFace embedding model ID or empty for local embedding |
+| `EMBEDDING_BASE_URL` | `""` *(inherits `OPENAI_BASE_URL`)* | Optional dedicated OpenAI-compatible `/embeddings` base URL |
+| `EMBEDDING_API_KEY` | `""` *(same-origin fallback only)* | Bearer key for `EMBEDDING_BASE_URL`; required for distinct remote origins, optional on loopback hosts |
+| `EMBEDDING_MODEL` | `""` *(System-1 / local MiniLM-L12-v2)* | OpenAI-compatible remote embedding model ID (e.g. `gemini-embedding-2`), `"none"` to disable, or empty for System-1 / local embedding |
 | `EMBEDDING_PRECISION` | `bf16` | Precision mode for local embeddings (`bf16`, `fp32`, `int8`) |
 | `SECRET` / `AUTH_SECRET` | `""` | Legacy passphrase used solely for read-only `BOBB` v1 migration when `BACKUP_ALLOW_LEGACY_V1=true` |
+
+#### Independent Model Roles & External System-1 Decision API
+
+Bob separates configuration across three model roles with strict cross-origin API key isolation (never forwarding `OPENAI_API_KEY` to a different `EMBEDDING_BASE_URL` or `SYSTEM1_BASE_URL`):
+
+1. **Main LLM** — `OPENAI_*` / `GEMINI_*` env vars (YAML `llm:`).
+2. **Embeddings** — `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, `EMBEDDING_PRECISION` (YAML top-level `embedding:`, which takes precedence over legacy `llm.embedding_model` / `llm.embedding_precision`; `embedding.model: ""` clears legacy `llm.embedding_model` to select automatic resolution, while `embedding.precision: ""` preserves legacy/default precision). Vector space stamps record `embedder_id = openai:<embedding_model>` and `dims` separately, so switching chat providers while pinning `EMBEDDING_*` keeps existing SQLite vector DBs usable with zero re-embedding.
+3. **Decision model (System-1)** — `SYSTEM1_*` env vars (YAML `system1:`):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SYSTEM1_BASE_URL` | `""` | Base URL for `bob-s1` (`/v1`) or an external `POST /v1/systemone` endpoint (bare origin, prefix, `/v1`, or full `/v1/systemone`) |
+| `SYSTEM1_API_KEY` | `""` | Optional Bearer token for `SYSTEM1_BASE_URL` (isolated from LLM and embedding keys) |
+| `SYSTEM1_PROTOCOL` | `bob-s1` | Decision protocol: `bob-s1` (`/v1/chat/completions`) or `jev` (`POST /v1/systemone` for Jev, Clef / Clef-Flash, and Kev) |
+| `SYSTEM1_MODEL` | `bob-s1-0.8b` *(none for `jev`)* | Decision model ID (**required** when `SYSTEM1_PROTOCOL=jev`) |
+| `SYSTEM1_EMBEDDINGS_ENABLED` | `true` *(`false` for `jev`)* | Use System-1 for embeddings (must be `false` when `SYSTEM1_PROTOCOL=jev`; configure `EMBEDDING_*` instead) |
+| `SYSTEM1_COMPACTION_ENABLED` | `false` | Gate FSM compaction probes with System-1 |
+| `SYSTEM1_COMPACTION_DEFER_THRESHOLD` | `0` | `bob-s1`: `0` uses `risk_threshold_5pct`; `jev`: `0` uses direct `0.5` probability threshold (`>0` defers when `max_prob < threshold`; `<0` disables deferral) |
+| `SYSTEM1_LOOP_GUARD_MODE` | `hybrid` | Loop guard mode (`off`, `shadow`, `warn`, `hybrid`, or `enforce`) |
+| `SYSTEM1_LOOP_GUARD_STALL_THRESHOLD` | `0` | `0` uses server `risk_threshold_5pct` (fails safe on external providers without one; set an explicit threshold for `jev` `warn`/`enforce`); `<0` disables semantic-stall gating |
+| `SYSTEM1_EPISODES_ENABLED` | `true` | Classify evicted episodes with System-1 when configured |
+
+##### Example: OpenRouter Chat + Gemini Embeddings (Zero Re-Embedding)
+
+```sh
+OPENAI_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_API_KEY=<openrouter-key>
+OPENAI_MODEL=qwen/qwen4-35b-a3b
+LLM_REASONING_BUDGET_TOKENS=0
+
+EMBEDDING_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+EMBEDDING_API_KEY=<gemini-key>
+EMBEDDING_MODEL=gemini-embedding-2
+```
+
+##### Example: External Decision Model (`SYSTEM1_PROTOCOL=jev`)
+
+```sh
+SYSTEM1_BASE_URL=https://api.example.com
+SYSTEM1_API_KEY=<decision-api-key>
+SYSTEM1_PROTOCOL=jev
+SYSTEM1_MODEL=clef-flash
+SYSTEM1_EMBEDDINGS_ENABLED=false
+SYSTEM1_COMPACTION_ENABLED=true
+SYSTEM1_LOOP_GUARD_MODE=hybrid
+```
+
+Equivalent YAML (`~/.config/bob/config.yaml`, mode `0600`):
+
+```yaml
+llm:
+  base_url: "https://openrouter.ai/api/v1"
+  api_key: "<openrouter-key>"
+  model: "qwen/qwen4-35b-a3b"
+  reasoning_budget_tokens: 0
+
+embedding:
+  base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: "<gemini-key>"
+  model: "gemini-embedding-2"
+
+system1:
+  base_url: "https://api.example.com"
+  api_key: "<decision-api-key>"
+  protocol: "jev"
+  model: "clef-flash"
+  embeddings_enabled: false
+  compaction_enabled: true
+  loop_guard_mode: "hybrid"
+```
 
 #### User-Validated Skills & Structured Memory
 

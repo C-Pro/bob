@@ -750,11 +750,16 @@ system1:
 	})
 
 	t.Run("uncommented system1 template block parses and validates", func(t *testing.T) {
-		uncommented := ConfigTemplateContent
+		start := strings.Index(ConfigTemplateContent, "# system1:")
+		require.NotEqual(t, -1, start)
+		end := strings.Index(ConfigTemplateContent[start:], "\n\nweb:")
+		require.NotEqual(t, -1, end)
+		block := ConfigTemplateContent[start : start+end]
 		for _, oldLine := range []string{
 			"# system1:",
 			"#   base_url:",
 			"#   api_key:",
+			"#   protocol:",
 			"#   model:",
 			"#   timeout:",
 			"#   max_seq_len:",
@@ -767,8 +772,9 @@ system1:
 			"#   episodes_enabled:",
 			"#   fallback_on_error:",
 		} {
-			uncommented = strings.Replace(uncommented, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
+			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
 		}
+		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
 		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
 
 		f := filepath.Join(tempDir, "template_system1.yaml")
@@ -778,9 +784,43 @@ system1:
 		require.NoError(t, cfg.ValidateCLI())
 		assert.True(t, cfg.SystemOneEnabled())
 		assert.Equal(t, "http://127.0.0.1:8090/v1", cfg.SystemOneBaseURL)
+		assert.Equal(t, DefaultSystemOneProtocol, cfg.SystemOneProtocol)
 		assert.Equal(t, DefaultSystemOneModel, cfg.SystemOneModel)
 		assert.Equal(t, DefaultSystemOneEmbeddingDims, cfg.SystemOneEmbeddingDims)
 		assert.Equal(t, DefaultSystemOneLoopGuardMode, cfg.SystemOneLoopGuardMode)
+	})
+
+	t.Run("uncommented embedding template block parses and validates", func(t *testing.T) {
+		start := strings.Index(ConfigTemplateContent, "# embedding:")
+		require.NotEqual(t, -1, start)
+		end := strings.Index(ConfigTemplateContent[start:], "\n\n# fsm:")
+		require.NotEqual(t, -1, end)
+		block := ConfigTemplateContent[start : start+end]
+		for _, oldLine := range []string{
+			"# embedding:",
+			"#   base_url:",
+			"#   api_key:",
+			"#   model:",
+			"#   precision:",
+		} {
+			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
+		}
+		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
+		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
+		uncommented = strings.Replace(uncommented, `base_url: "" # Optional dedicated OpenAI-compatible API base URL`, `base_url: "https://generativelanguage.googleapis.com/v1beta/openai/" # Optional dedicated OpenAI-compatible API base URL`, 1)
+		uncommented = strings.Replace(uncommented, `api_key: "" # Optional Bearer key for embedding.base_url`, `api_key: "emb-template-key" # Optional Bearer key for embedding.base_url`, 1)
+		uncommented = strings.Replace(uncommented, `model: "" # Overrides llm.embedding_model`, `model: "gemini-embedding-2" # Overrides llm.embedding_model`, 1)
+		uncommented = strings.Replace(uncommented, `precision: "bf16" # Overrides llm.embedding_precision`, `precision: "int8" # Overrides llm.embedding_precision`, 1)
+
+		f := filepath.Join(tempDir, "template_embedding.yaml")
+		require.NoError(t, os.WriteFile(f, []byte(uncommented), 0600))
+		cfg, err := LoadFromFile(f)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.EmbeddingBaseURL)
+		assert.Equal(t, "emb-template-key", cfg.EmbeddingAPIKey)
+		assert.Equal(t, "gemini-embedding-2", cfg.EmbeddingModel)
+		assert.Equal(t, "int8", cfg.EmbeddingPrecision)
 	})
 }
 
@@ -996,4 +1036,181 @@ func TestLoadFromFile_ReasoningEffort(t *testing.T) {
 	cfgBad, err := LoadFromFile(invalidPath)
 	require.NoError(t, err)
 	assert.ErrorContains(t, cfgBad.ValidateCLI(), "LLM_REASONING_EFFORT")
+}
+
+func TestLoadFromFile_EmbeddingSectionAndPrecedence(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("top-level embedding overrides llm fallback", func(t *testing.T) {
+		p := filepath.Join(tempDir, "override.yaml")
+		content := `
+llm:
+  api_key: "or-secret"
+  base_url: "https://openrouter.ai/api/v1"
+  model: "qwen/qwen4-35b-a3b"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  base_url: "  https://generativelanguage.googleapis.com/v1beta/openai/  "
+  api_key: "  gm-emb-secret  "
+  model: "  gemini-embedding-2  "
+  precision: " INT8 "
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.EmbeddingBaseURL)
+		assert.Equal(t, "gm-emb-secret", cfg.EmbeddingAPIKey)
+		assert.Equal(t, "gemini-embedding-2", cfg.EmbeddingModel)
+		assert.Equal(t, "int8", cfg.EmbeddingPrecision)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("llm fallback preserved when embedding omits model and precision", func(t *testing.T) {
+		p := filepath.Join(tempDir, "partial.yaml")
+		content := `
+llm:
+  api_key: "or-secret"
+  base_url: "https://openrouter.ai/api/v1"
+  model: "qwen/qwen4-35b-a3b"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: "gm-emb-secret"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "legacy-embed", cfg.EmbeddingModel)
+		assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("ValidateCLI rejects invalid embedding URL and cross-origin missing key", func(t *testing.T) {
+		badURL := filepath.Join(tempDir, "bad_url.yaml")
+		require.NoError(t, os.WriteFile(badURL, []byte("llm:\n  api_key: k\n  model: m\nembedding:\n  base_url: \"ftp://bad\"\n"), 0600))
+		cfgBadURL, err := LoadFromFile(badURL)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgBadURL.ValidateCLI(), "invalid EMBEDDING_BASE_URL")
+
+		missingKey := filepath.Join(tempDir, "missing_key.yaml")
+		require.NoError(t, os.WriteFile(missingKey, []byte("llm:\n  api_key: or-k\n  base_url: \"https://openrouter.ai/api/v1\"\n  model: m\nembedding:\n  base_url: \"https://generativelanguage.googleapis.com/v1beta/openai/\"\n  model: \"gemini-embedding-2\"\n"), 0600))
+		cfgMissingKey, err := LoadFromFile(missingKey)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgMissingKey.ValidateCLI(), "EMBEDDING_API_KEY is required")
+
+		loopback := filepath.Join(tempDir, "loopback.yaml")
+		require.NoError(t, os.WriteFile(loopback, []byte("llm:\n  api_key: or-k\n  base_url: \"https://openrouter.ai/api/v1\"\n  model: m\nembedding:\n  base_url: \"http://127.0.0.1:11434/v1\"\n  model: \"nomic-embed-text\"\n"), 0600))
+		cfgLoopback, err := LoadFromFile(loopback)
+		require.NoError(t, err)
+		assert.NoError(t, cfgLoopback.ValidateCLI())
+	})
+
+	t.Run("explicit empty embedding.model clears legacy model while empty precision keeps legacy", func(t *testing.T) {
+		p := filepath.Join(tempDir, "explicit_empty.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+  embedding_model: "legacy-embed"
+  embedding_precision: "fp32"
+embedding:
+  model: ""
+  precision: ""
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "", cfg.EmbeddingModel)
+		assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
+	})
+}
+
+func TestLoadFromFile_SystemOneProtocol(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("jev minimal YAML defaults embeddings_enabled to false and passes", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_ok.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: " JEV "
+  model: "clef-flash"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, SystemOneProtocolJev, cfg.SystemOneProtocol)
+		assert.Equal(t, "clef-flash", cfg.SystemOneModel)
+		assert.False(t, cfg.SystemOneEmbeddingsEnabled)
+		assert.NoError(t, cfg.ValidateCLI())
+	})
+
+	t.Run("jev missing model fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_no_model.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "jev"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+	})
+
+	t.Run("jev with embeddings_enabled true fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_emb_conflict.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "jev"
+  model: "clef-flash"
+  embeddings_enabled: true
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "EMBEDDING_*")
+	})
+
+	t.Run("unknown protocol fails ValidateCLI", func(t *testing.T) {
+		p := filepath.Join(tempDir, "jev_bad_proto.yaml")
+		content := `
+llm:
+  api_key: "k"
+  model: "m"
+system1:
+  base_url: "https://api.example.com"
+  protocol: "unknown"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+		cfg, err := LoadFromFile(p)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfg.ValidateCLI(), "invalid SYSTEM1_PROTOCOL")
+	})
+
+	t.Run("jev without base_url still enforces model and embeddings_enabled", func(t *testing.T) {
+		noModel := filepath.Join(tempDir, "jev_no_url_no_model.yaml")
+		require.NoError(t, os.WriteFile(noModel, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\nsystem1:\n  protocol: \"jev\"\n"), 0600))
+		cfgNoModel, err := LoadFromFile(noModel)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgNoModel.ValidateCLI(), "SYSTEM1_MODEL is required when SYSTEM1_PROTOCOL=jev")
+
+		embTrue := filepath.Join(tempDir, "jev_no_url_emb.yaml")
+		require.NoError(t, os.WriteFile(embTrue, []byte("llm:\n  api_key: \"k\"\n  model: \"m\"\nsystem1:\n  protocol: \"jev\"\n  model: \"clef-flash\"\n  embeddings_enabled: true\n"), 0600))
+		cfgEmb, err := LoadFromFile(embTrue)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgEmb.ValidateCLI(), "EMBEDDING_*")
+	})
 }

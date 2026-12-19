@@ -1,0 +1,5 @@
+# Track model-config-separation-and-decision-api_20261219 Context
+
+- [Specification](./spec.md)
+- [Implementation Plan](./plan.md)
+- [Metadata](./metadata.json)

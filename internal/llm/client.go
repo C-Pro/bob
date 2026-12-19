@@ -72,10 +72,19 @@ func (e *TimeoutError) Unwrap() error {
 type Client struct {
 	cfg              *config.Config
 	apiClient        *openai.Client
+	baseURL          string
+	apiKey           string
 	maxRetries       int
 	baseDelay        time.Duration
 	requestTimeout   time.Duration
 	firstByteTimeout time.Duration
+}
+
+const maxEmbeddingErrorBodyBytes = 64 * 1024
+
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 type skipReasoningBudgetContextKey struct{}
@@ -155,6 +164,11 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		respBytes = g.extractThoughtSignaturesAndNormalize(respBytes)
 		resp.Body = io.NopCloser(bytes.NewReader(respBytes))
+	} else if resp.Body != nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) && strings.HasSuffix(req.URL.Path, "/embeddings") {
+		resp.Body = limitedReadCloser{
+			Reader: io.LimitReader(resp.Body, maxEmbeddingErrorBodyBytes),
+			Closer: resp.Body,
+		}
 	}
 
 	return resp, nil
@@ -369,10 +383,22 @@ func (g *geminiTransport) injectThoughtSignatures(bodyMap map[string]interface{}
 
 // NewClient creates a new LLM client configured with standard OpenAI settings.
 func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
-	clientConfig := openai.DefaultConfig(cfg.OpenAIAPIKey)
-	if cfg.OpenAIBaseURL != "" {
-		clientConfig.BaseURL = strings.TrimSuffix(cfg.OpenAIBaseURL, "/")
+	var apiKey, baseURL string
+	if cfg != nil {
+		apiKey = strings.TrimSpace(cfg.OpenAIAPIKey)
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(cfg.GeminiAPIKey)
+		}
+		baseURL = strings.TrimSpace(cfg.OpenAIBaseURL)
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(cfg.GeminiBaseURL)
+		}
 	}
+	clientConfig := openai.DefaultConfig(apiKey)
+	if baseURL != "" {
+		clientConfig.BaseURL = strings.TrimSuffix(baseURL, "/")
+	}
+	effectiveBaseURL := clientConfig.BaseURL
 
 	requestTimeout := 10 * time.Minute
 	if cfg != nil {
@@ -424,8 +450,10 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 	}
 
 	var geminiWrappedClient *http.Client
+	var baseCheckRedirect func(req *http.Request, via []*http.Request) error
 	if httpClient != nil {
 		cCopy := *httpClient
+		baseCheckRedirect = httpClient.CheckRedirect
 		cCopy.Transport = newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel)
 		cCopy.Timeout = requestTimeout
 		geminiWrappedClient = &cCopy
@@ -435,11 +463,28 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 			Timeout:   requestTimeout,
 		}
 	}
+	geminiWrappedClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 {
+			same, err := config.SameOrigin(via[0].URL.String(), req.URL.String())
+			if err != nil || !same {
+				return errors.New("refusing cross-origin redirect for LLM request")
+			}
+		}
+		if baseCheckRedirect != nil {
+			return baseCheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 	clientConfig.HTTPClient = geminiWrappedClient
 
 	return &Client{
 		cfg:              cfg,
 		apiClient:        openai.NewClientWithConfig(clientConfig),
+		baseURL:          effectiveBaseURL,
+		apiKey:           apiKey,
 		maxRetries:       3,
 		baseDelay:        10 * time.Millisecond,
 		requestTimeout:   requestTimeout,
@@ -516,7 +561,26 @@ func (c *Client) classifyTimeout(ctx context.Context, err error) error {
 	return nil
 }
 
-// formatAPIError transforms low-level or opaque errors into clear human-readable messages.
+func (c *Client) sanitizeErrorText(s string) string {
+	if s == "" || c == nil {
+		return s
+	}
+	secrets := []string{c.apiKey}
+	if c.cfg != nil {
+		secrets = append(secrets, c.cfg.OpenAIAPIKey, c.cfg.GeminiAPIKey, c.cfg.EmbeddingAPIKey)
+	}
+	out := s
+	for _, secret := range secrets {
+		trimmed := strings.TrimSpace(secret)
+		if trimmed != "" {
+			out = strings.ReplaceAll(out, trimmed, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+// formatAPIError transforms low-level or opaque errors into clear human-readable messages,
+// redacting configured API keys if echoed by the provider or transport.
 func (c *Client) formatAPIError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
@@ -531,11 +595,34 @@ func (c *Client) formatAPIError(ctx context.Context, err error) error {
 	if errors.As(err, &te) {
 		return err
 	}
-	errStr := err.Error()
-	if strings.HasPrefix(errStr, "LLM API") {
-		return err
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) {
+		sanitized := *apiErr
+		sanitized.Message = c.sanitizeErrorText(apiErr.Message)
+		sanitized.Type = c.sanitizeErrorText(apiErr.Type)
+		if sanitized.Param != nil {
+			p := c.sanitizeErrorText(*sanitized.Param)
+			sanitized.Param = &p
+		}
+		if codeStr, ok := sanitized.Code.(string); ok {
+			sanitized.Code = c.sanitizeErrorText(codeStr)
+		}
+		return fmt.Errorf("LLM API error: %w", &sanitized)
 	}
-	return fmt.Errorf("LLM API error: %w", err)
+	var reqErr *openai.RequestError
+	if errors.As(err, &reqErr) {
+		sanitized := *reqErr
+		sanitized.Body = []byte(c.sanitizeErrorText(string(reqErr.Body)))
+		if reqErr.Err != nil {
+			sanitized.Err = errors.New(c.sanitizeErrorText(reqErr.Err.Error()))
+		}
+		return fmt.Errorf("LLM API error: %w", &sanitized)
+	}
+	errStr := c.sanitizeErrorText(err.Error())
+	if strings.HasPrefix(errStr, "LLM API") {
+		return errors.New(errStr)
+	}
+	return fmt.Errorf("LLM API error: %s", errStr)
 }
 
 func (c *Client) terminalTimeout(err error, attempt int) *TimeoutError {
