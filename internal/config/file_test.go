@@ -775,7 +775,7 @@ system1:
 			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
 		}
 		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
-		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
+		uncommented = strings.Replace(uncommented, `api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)`, `api_key: "test-key"`, 1)
 
 		f := filepath.Join(tempDir, "template_system1.yaml")
 		require.NoError(t, os.WriteFile(f, []byte(uncommented), 0600))
@@ -806,7 +806,7 @@ system1:
 			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
 		}
 		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
-		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
+		uncommented = strings.Replace(uncommented, `api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)`, `api_key: "test-key"`, 1)
 		uncommented = strings.Replace(uncommented, `base_url: "" # Optional dedicated OpenAI-compatible API base URL`, `base_url: "https://generativelanguage.googleapis.com/v1beta/openai/" # Optional dedicated OpenAI-compatible API base URL`, 1)
 		uncommented = strings.Replace(uncommented, `api_key: "" # Optional Bearer key for embedding.base_url`, `api_key: "emb-template-key" # Optional Bearer key for embedding.base_url`, 1)
 		uncommented = strings.Replace(uncommented, `model: "" # Overrides llm.embedding_model`, `model: "gemini-embedding-2" # Overrides llm.embedding_model`, 1)

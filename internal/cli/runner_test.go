@@ -744,3 +744,63 @@ func TestRun_PopulatesActiveSkillCatalogInPrompt(t *testing.T) {
 	assert.Contains(t, capturedSystemPrompt, "(triggers: ModuleNotFoundError, pip not found)")
 	assert.NotContains(t, capturedSystemPrompt, "unapproved_draft_skill")
 }
+
+func TestRun_TierRoutingExplicitAuthorization(t *testing.T) {
+	ctx := context.Background()
+	var primaryCalls, teacherCalls int32
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&primaryCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-primary"},"finish_reason":"stop"}]}`))
+	}))
+	defer primarySrv.Close()
+
+	teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&teacherCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-teacher"},"finish_reason":"stop"}]}`))
+	}))
+	defer teacherSrv.Close()
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.OpenAIBaseURL = primarySrv.URL + "/v1"
+	cfg.OpenAIModel = "local-actor"
+	cfg.TeacherBaseURL = teacherSrv.URL + "/v1"
+	cfg.TeacherModel = "cloud-teacher"
+	cfg.RouterMode = config.RouterModeExplicit
+	cfg.RouterAllowPrivate = false
+	cfg.SandboxEnabled = false
+	cfg.EmbeddingModel = "none"
+	cfg.LLMRetryOnTimeout = false
+
+	rt, err := bootstrap.New(cfg, bootstrap.Options{
+		HTTPClient: primarySrv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	// Tier="tier2" without CLIExplicitTier2 must not bypass allow_private=false.
+	var stdout, stderr bytes.Buffer
+	code := Run(ctx, rt, Options{Prompt: "hello", Tier: "tier2", CLIExplicitTier2: false, Quiet: true}, &stdout, &stderr)
+	assert.Equal(t, 1, code)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&teacherCalls))
+
+	// Tier="tier2" with CLIExplicitTier2=true succeeds on the configured teacher.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(ctx, rt, Options{Prompt: "hello", Tier: "tier2", CLIExplicitTier2: true, Quiet: true}, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "from-teacher\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+
+	// Tier="tier1" forces primary even if CLIExplicitTier2=true was mistakenly set.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(ctx, rt, Options{Prompt: "hello", Tier: "tier1", CLIExplicitTier2: true, Quiet: true}, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "from-primary\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+}

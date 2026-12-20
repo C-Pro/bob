@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1249,4 +1250,77 @@ llm:
 		assert.Contains(t, stdout.String(), "HTTP 401")
 		assert.NotContains(t, stdout.String(), "do-not-leak-key")
 	})
+}
+
+func TestRun_TierFlagValidationAndHelpWarning(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--help"}, nil, &stdout, &stderr)
+	assert.Equal(t, 0, code)
+	assert.Contains(t, stderr.String(), "-tier")
+	assert.Contains(t, stderr.String(), "WARNING")
+	assert.Contains(t, stderr.String(), "teacher endpoint")
+
+	for _, args := range [][]string{
+		{"-p", "hi", "--tier", "invalid"},
+		{"-p", "hi", "--tier", ""},
+		{"--check-models", "--tier", "tier1"},
+		{"--sleep", "--tier", "tier1"},
+		{"--skill", "--tier", "tier1", "list"},
+		{"--memory", "--tier", "tier1", "list"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		assert.Equal(t, 2, run(args, nil, &stdout, &stderr), "args=%v", args)
+	}
+}
+
+func TestRun_TierFlagEndToEndCLIExplicitTier2(t *testing.T) {
+	var primaryCalls, teacherCalls int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&primaryCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"primary-reply"},"finish_reason":"stop"}]}`))
+	}))
+	defer primarySrv.Close()
+
+	teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&teacherCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"teacher-reply"},"finish_reason":"stop"}]}`))
+	}))
+	defer teacherSrv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+llm:
+  base_url: "`+primarySrv.URL+`/v1"
+  model: "local-actor"
+teacher:
+  base_url: "`+teacherSrv.URL+`/v1"
+  model: "cloud-teacher"
+router:
+  mode: "explicit"
+  allow_private: false
+data_dir: "`+dataDir+`"
+`), 0o600))
+
+	// --tier tier2 with explicit CLI flag authorizes the configured teacher origin.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--config", cfgPath, "--tier", "tier2", "-q", "-p", "Say hello"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "teacher-reply\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+	assert.Equal(t, int32(0), atomic.LoadInt32(&primaryCalls))
+	assert.Contains(t, stderr.String(), "explicit --tier tier2 enabled")
+
+	// --tier tier1 pins primary even when teacher is configured.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--config", cfgPath, "--tier", "tier1", "-q", "-p", "Say hello"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "primary-reply\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
 }

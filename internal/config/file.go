@@ -799,9 +799,10 @@ const ConfigTemplateContent = `# Bob Agent Configuration
 # Permissions: 0600 (chmod 600 ~/.config/bob/config.yaml)
 
 llm:
-  api_key: "" # Required: OpenAI or Google Gemini API key
+  api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)
   # base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
   model: "gemini-3.8-flash"
+  # adapter_id: "" # Optional operator-asserted LoRA/adapter label recorded in diagnostics and trajectory telemetry
   # request_timeout: "10m" # LLM API end-to-end request timeout (default: 10m)
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
   # retry_on_timeout: true # Allow one retry after a response header timeout
@@ -809,6 +810,20 @@ llm:
   # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
   # embedding_model: "" # Legacy fallback; prefer top-level embedding.model below
   # embedding_precision: "bf16" # Legacy fallback; prefer top-level embedding.precision below
+
+# teacher:
+#   base_url: "" # Optional Tier 2 teacher OpenAI-compatible base URL (cross-origin never inherits llm.api_key)
+#   api_key: "" # Bearer key for teacher.base_url (may inherit same-origin llm.api_key; required for distinct non-loopback origins; optional on loopback)
+#   model: "" # Teacher model ID (required when teacher is enabled)
+#   reasoning_effort: "" # Independent from llm.reasoning_effort (inherits nothing from actor defaults)
+#   reasoning_budget_tokens: 0 # Optional per-call thinking budget (explicit 0 suppresses automatic Qwen4 budgeting; unset keeps model default)
+#   request_timeout: "10m" # Optional teacher end-to-end request timeout
+#   first_byte_timeout: "1m" # Optional teacher initial response header timeout
+
+# router:
+#   mode: "off" # "off" (default, Tier 1 only), "explicit" (honor explicit tier overrides), or "auto" (allow bounded single escalation)
+#   allow_private: false # Must stay false to prevent sending private/unknown DM, memory, or workspace outputs to Tier 2
+#   escalate_on_stall: false # When mode is "auto", also allow confirmed loop-guard stalls to trigger one Tier 2 escalation
 
 # embedding:
 #   base_url: "" # Optional dedicated OpenAI-compatible API base URL, excluding /embeddings (e.g. "https://generativelanguage.googleapis.com/v1beta/openai/"; remote cross-origin requires api_key)
@@ -883,7 +898,7 @@ sandbox:
 #   proposer_model: ""
 #   proposer_base_url: ""
 #   proposer_api_key: ""
-#   proposer_allow_unauthenticated: false
+#   proposer_allow_unauthenticated: false # Independent from keyless loopback llm.base_url; controls unauthenticated sleep proposer calls only
 #   proposer_allow_cross_origin_private: false
 #   max_trajectories_per_chat: 20
 #   max_proposer_calls_per_pass: 5

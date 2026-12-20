@@ -563,15 +563,10 @@ To prevent iterative self-improvement collapse from noisy synthetic data:
 
 ## Immediate Next Steps
 
-1. **Phase 1 & Phase 2 (Fast-Loop Completion in Go):** Complete active task-state
-   compaction (`internal/fsm`) and implement the **Non-Parametric "Sleep" worker**
-   (`internal/sleep`) connecting `internal/trajectory`, `internal/knowledge`,
-   `internal/memory`, and `internal/scheduler` for automated GEPA skill reflection
-   and memory consolidation at zero GPU cost.
-2. **Phase 3 & Phase 4 (Deterministic Gatekeeper & Local Decision Model):** Build
-   the `cmd/bob` + `bwrap` evaluation suite and deploy the lightweight local
-   decision model to offload compaction rubrics and loop detection while testing
-   the Fast/Slow training pipeline on a tiny model first.
+Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, and **Phase 5 (local open-weights actor backend & tiered model router with keyless loopback primary, `llm.Router`, Schema v5 durable routing, `model_route` trajectory telemetry, `--check-models`/`--smoke`/`--tier`, and `eval/LOCAL_SERVING.md`)**.
+
+1. **Live Phase 5 Verification (`eval/LOCAL_SERVING.md`):** Start a local `lemond` / `llama-server` / `vLLM` instance serving `Qwen4-35B-A3B`, capture live `./bin/bob --check-models --smoke` results, and run `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` to archive live latency, memory, and `model_route` telemetry.
+2. **Phase 6 (offline shared-path PESO & knowledge seeding pipeline):** Scale continual LoRA adaptation and curated skill seeding on the isolated `eval/tasks/train/` pool using Phase 5's `tier1` gatekeeper and immutable `model_route` provenance to verify zero Teacher contamination before promoting candidate adapters.
 
 ---
 

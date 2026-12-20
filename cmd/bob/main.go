@@ -74,6 +74,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		netVal            string
 		imageVal          string
 		modelVal          string
+		tierVal           string
 		maxIterVal        int
 		timeoutVal        time.Duration
 		allowDomains      stringSliceFlag
@@ -106,6 +107,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	fs.StringVar(&netVal, "net", "", "Sandbox network mode ('none', 'restricted', 'full')")
 	fs.StringVar(&imageVal, "image", "", "Docker container image")
 	fs.StringVar(&modelVal, "model", "", "LLM model override")
+	fs.StringVar(&tierVal, "tier", "", "Model routing tier ('auto', 'tier1', or 'tier2'). WARNING: 'tier2' explicitly authorizes transmitting prompts, tool outputs, and workspace data to the configured teacher endpoint.")
 	fs.IntVar(&maxIterVal, "max-iterations", 0, "Maximum tool iterations (default 20)")
 	fs.DurationVar(&timeoutVal, "timeout", 1*time.Hour, "Overall execution timeout")
 	fs.Var(&allowDomains, "allow-domain", "Allowed domain in restricted network mode (repeatable)")
@@ -152,6 +154,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			visited["image"] = true
 		case "model":
 			visited["model"] = true
+		case "tier":
+			visited["tier"] = true
 		case "max-iterations":
 			visited["max-iterations"] = true
 		case "timeout":
@@ -194,7 +198,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		}
 		if visited["mount"] || visited["sandbox"] || visited["net"] || visited["image"] ||
 			visited["allow-domain"] || visited["extra-path"] || visited["auto-toolchains"] ||
-			visited["max-iterations"] || visited["model"] {
+			visited["max-iterations"] || visited["model"] || visited["tier"] {
 			_, _ = fmt.Fprintln(stderr, "Error: --check-models cannot be combined with sandbox or model execution flags")
 			return 2
 		}
@@ -262,7 +266,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	if sleepMode || skillMode || memoryMode {
 		if visited["mount"] || visited["sandbox"] || visited["net"] || visited["image"] ||
 			visited["allow-domain"] || visited["extra-path"] || visited["auto-toolchains"] ||
-			visited["max-iterations"] || visited["model"] {
+			visited["max-iterations"] || visited["model"] || visited["tier"] {
 			_, _ = fmt.Fprintln(stderr, "Error: --sleep, --skill, and --memory cannot be combined with -p or sandbox/model execution flags")
 			return 2
 		}
@@ -336,6 +340,16 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		_, _ = fmt.Fprintln(stderr, "Error: --model cannot be empty")
 		return 2
 	}
+	normTier := ""
+	if visited["tier"] {
+		normTier = strings.ToLower(strings.TrimSpace(tierVal))
+		switch normTier {
+		case config.TierAuto, config.Tier1, config.Tier2:
+		default:
+			_, _ = fmt.Fprintf(stderr, "Error: invalid --tier %q (must be 'auto', 'tier1', or 'tier2')\n", tierVal)
+			return 2
+		}
+	}
 
 	// 4. Resolve and load configuration
 	cfgPath := configVal
@@ -390,6 +404,9 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
+	if visited["tier"] && normTier == config.Tier2 {
+		slog.Warn("explicit --tier tier2 enabled: prompts, tool outputs, and workspace data may be sent to the configured teacher endpoint")
+	}
 
 	// 6. Signal handling and execution timeout
 	sigCtx, stopSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -507,6 +524,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	opts.Quiet = quietVal
 	opts.Sandbox = sbSpec
 	opts.Model = modelVal
+	opts.Tier = normTier
+	opts.CLIExplicitTier2 = visited["tier"] && normTier == config.Tier2
 	opts.MaxIterations = maxIterVal
 	opts.Timeout = timeoutVal
 

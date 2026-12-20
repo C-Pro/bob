@@ -71,12 +71,12 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Run `make check`
 
 ## Step 6 (`cli-eval-harness-and-docs`): CLI `--tier`, Eval Harness Hardening, Baseline Evidence & Docs
-- [ ] Add `--tier auto|tier1|tier2` to `cmd/bob/main.go` and thread into `internal/cli/runner.go` with prominent privacy warning in `--tier` help text for `tier2`
-- [ ] Harden `eval/harness/runner.py`
-  - [ ] Replace role-unaware `api_key:` YAML scanning / `"dummy-key"` fallback (`resolve_llm_config`, lines `1055-1100`) with role-aware credential resolution allowing genuinely keyless loopback primary actors and preventing cross-origin secret reuse
-  - [ ] Propagate `teacher.*` / `router.*` into temporary YAML generation when requested
-  - [ ] Add `--tier tier1|tier2|auto`, pin `tier1` by default for local gatekeeper runs, record requested/effective tier, model, and `adapter_id`, and fail/flag any Tier 2 dispatch (including failed attempts across any generation) or missing route telemetry
-- [ ] Document operator serving recipes (`lemond`, `llama-server`, `vLLM` with preloaded `--lora` + `llm.adapter_id`) and capture Phase 5 baseline evidence (pinned model/quant/adapter, runtime version, hardware, context size, latency, memory, and `eval/tasks/smoke_4.json` pinned to `tier1` with route telemetry verified)
-- [ ] Update `README.md`, `ConfigTemplateContent` (`internal/config/file.go`), and `ROADMAP.md` (including refreshing the stale `Immediate Next Steps` section)
-- [ ] Run final `make check`, review diff with `gpt-6.3-astra` via `agent-pair` (read-only), and resolve any findings
+- [x] Add `--tier auto|tier1|tier2` to `cmd/bob/main.go` and thread into `internal/cli/runner.go` with prominent privacy warning in `--tier` help text for `tier2`
+- [x] Harden `eval/harness/runner.py`
+  - [x] Replace role-unaware `api_key:` YAML scanning / `"dummy-key"` fallback (`resolve_llm_config`, lines `1055-1100`) with role-aware credential resolution allowing genuinely keyless loopback primary actors and preventing cross-origin secret reuse
+  - [x] Propagate `teacher.*` / `router.*` into temporary YAML generation when requested
+  - [x] Add `--tier tier1|tier2|auto`, pin `tier1` by default for local gatekeeper runs, record requested/effective tier, model, and `adapter_id`, and fail/flag any Tier 2 dispatch (including failed attempts across any generation) or missing route telemetry
+- [x] Document operator serving recipes (`lemond`, `llama-server`, `vLLM` with preloaded `--lora` + `llm.adapter_id`) and capture Phase 5 baseline evidence (pinned model/quant/adapter, runtime version, hardware, context size, latency, memory, and `eval/tasks/smoke_4.json` pinned to `tier1` with route telemetry verified)
+- [x] Update `README.md`, `ConfigTemplateContent` (`internal/config/file.go`), and `ROADMAP.md` (including refreshing the stale `Immediate Next Steps` section)
+- [x] Run final `make check`, review diff with `gpt-6.3-astra` via `agent-pair` (read-only), and resolve any findings
 - [ ] Mark track completed in `conductor/index.md` and `metadata.json`
