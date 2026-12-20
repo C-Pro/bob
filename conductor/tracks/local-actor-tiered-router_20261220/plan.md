@@ -79,4 +79,4 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Document operator serving recipes (`lemond`, `llama-server`, `vLLM` with preloaded `--lora` + `llm.adapter_id`) and capture Phase 5 baseline evidence (pinned model/quant/adapter, runtime version, hardware, context size, latency, memory, and `eval/tasks/smoke_4.json` pinned to `tier1` with route telemetry verified)
 - [x] Update `README.md`, `ConfigTemplateContent` (`internal/config/file.go`), and `ROADMAP.md` (including refreshing the stale `Immediate Next Steps` section)
 - [x] Run final `make check`, review diff with `gpt-6.3-astra` via `agent-pair` (read-only), and resolve any findings
-- [ ] Mark track completed in `conductor/index.md` and `metadata.json`
+- [x] Mark track completed in `conductor/index.md` and `metadata.json`
