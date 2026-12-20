@@ -7,18 +7,18 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 ---
 
 ## Step 1 (`config-and-transport-hygiene`): Keyless Loopback Primary, Teacher/Router Config & Transport Hygiene
-- [ ] Add `Config.PrimaryLLMConfigured()` reusing `IsLoopbackURL(c.primaryLLMBaseURL())` without changing existing missing-model precedence or `Validate(false)` management-only bootstrap
-  - [ ] Wire into `Config.Validate(true)`, `Config.ValidateCLI()`, and `bootstrap.New` / `ResolveEmbedder` (`internal/config/config.go`, `internal/bootstrap/runtime.go`)
-  - [ ] Keep `sleep.proposer_allow_unauthenticated` independent and document both rules
-- [ ] Add `llm.adapter_id` (`LLM_ADAPTER_ID`), `teacher.*` (`TEACHER_*`, `api_key` with `json:"-"`), and `router.*` (`ROUTER_MODE=off|explicit|auto` default `off`, `ROUTER_ALLOW_PRIVATE` default `false`, `ROUTER_ESCALATE_ON_STALL` default `false`) in `internal/config/config.go` and `internal/config/file.go`
-  - [ ] Implement `EffectiveTeacherConfig()` with `SameOrigin` cross-origin secret isolation and loopback unauthenticated allowance; validate in both `Validate` and `ValidateCLI`
-  - [ ] Build isolated teacher client config clearing inherited `Gemini*` aliases and actor reasoning defaults while preserving explicit-`0` `teacher.reasoning_budget_tokens` and independent timeouts
-- [ ] Harden `geminiTransport` in `internal/llm/client.go`
-  - [ ] Scope observed `thought_signature` cache strictly by tool-call ID (remove function-name fallback) and isolate caches per client instance
-  - [ ] Guard synthetic `"skip_thought_signature_validator"` injection behind Gemini compatibility detection/override while preserving generic reasoning normalization, reasoning effort, Qwen4 budget injection, and compaction bypass
-  - [ ] Confirm `SameOrigin` redirect refusal applies to authenticated and prompt-bearing requests (`HTTP 307`/`308`)
-- [ ] Write unit tests (`internal/config/config_test.go`, `internal/config/file_test.go`, `internal/llm/client_test.go`, `internal/bootstrap/runtime_test.go`) covering IPv4/IPv6/`localhost` loopback, remote rejection, cross-origin teacher secret isolation, explicit-`0` teacher budget, keyless `bootstrap.New`, and `geminiTransport` isolation
-- [ ] Run `make check`
+- [x] Add `Config.PrimaryLLMConfigured()` reusing `IsLoopbackURL(c.primaryLLMBaseURL())` without changing existing missing-model precedence or `Validate(false)` management-only bootstrap
+  - [x] Wire into `Config.Validate(true)`, `Config.ValidateCLI()`, and `bootstrap.New` / `ResolveEmbedder` (`internal/config/config.go`, `internal/bootstrap/runtime.go`)
+  - [x] Keep `sleep.proposer_allow_unauthenticated` independent and document both rules
+- [x] Add `llm.adapter_id` (`LLM_ADAPTER_ID`), `teacher.*` (`TEACHER_*`, `api_key` with `json:"-"`), and `router.*` (`ROUTER_MODE=off|explicit|auto` default `off`, `ROUTER_ALLOW_PRIVATE` default `false`, `ROUTER_ESCALATE_ON_STALL` default `false`) in `internal/config/config.go` and `internal/config/file.go`
+  - [x] Implement `EffectiveTeacherConfig()` with `SameOrigin` cross-origin secret isolation and loopback unauthenticated allowance; validate in both `Validate` and `ValidateCLI`
+  - [x] Build isolated teacher client config clearing inherited `Gemini*` aliases and actor reasoning defaults while preserving explicit-`0` `teacher.reasoning_budget_tokens` and independent timeouts
+- [x] Harden `geminiTransport` in `internal/llm/client.go`
+  - [x] Scope observed `thought_signature` cache strictly by tool-call ID (remove function-name fallback) and isolate caches per client instance
+  - [x] Guard synthetic `"skip_thought_signature_validator"` injection behind Gemini compatibility detection/override while preserving generic reasoning normalization, reasoning effort, Qwen4 budget injection, and compaction bypass
+  - [x] Confirm `SameOrigin` redirect refusal applies to authenticated and prompt-bearing requests (`HTTP 307`/`308`)
+- [x] Write unit tests (`internal/config/config_test.go`, `internal/config/file_test.go`, `internal/llm/client_test.go`, `internal/bootstrap/runtime_test.go`) covering IPv4/IPv6/`localhost` loopback, remote rejection, cross-origin teacher secret isolation, explicit-`0` teacher budget, keyless `bootstrap.New`, and `geminiTransport` isolation
+- [x] Run `make check`
 
 ## Step 2 (`serving-diagnostics`): Backend Probing & CLI Model Diagnostics
 - [ ] Implement `internal/llm/probe.go` (`ProbeBackend`)

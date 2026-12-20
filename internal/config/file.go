@@ -82,6 +82,7 @@ type fileConfig struct {
 		RetryOnTimeout        *bool          `yaml:"retry_on_timeout"`
 		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
 		ReasoningEffort       *string        `yaml:"reasoning_effort"`
+		AdapterID             *string        `yaml:"adapter_id"`
 		Timeout               *time.Duration `yaml:"timeout"`
 		EmbeddingModel        *string        `yaml:"embedding_model"`
 		EmbeddingPrecision    *string        `yaml:"embedding_precision"`
@@ -100,6 +101,20 @@ type fileConfig struct {
 		Model     *string `yaml:"model"`
 		Precision *string `yaml:"precision"`
 	} `yaml:"embedding"`
+	Teacher struct {
+		BaseURL               *string        `yaml:"base_url"`
+		APIKey                *string        `yaml:"api_key"`
+		Model                 *string        `yaml:"model"`
+		ReasoningEffort       *string        `yaml:"reasoning_effort"`
+		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
+		RequestTimeout        *time.Duration `yaml:"request_timeout"`
+		FirstByteTimeout      *time.Duration `yaml:"first_byte_timeout"`
+	} `yaml:"teacher"`
+	Router struct {
+		Mode            *string `yaml:"mode"`
+		AllowPrivate    *bool   `yaml:"allow_private"`
+		EscalateOnStall *bool   `yaml:"escalate_on_stall"`
+	} `yaml:"router"`
 	Web struct {
 		ExaAPIKey               *string        `yaml:"exa_api_key"`
 		ExaBaseURL              *string        `yaml:"exa_base_url"`
@@ -307,6 +322,51 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.LLM.ReasoningEffort != nil {
 		cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(*fc.LLM.ReasoningEffort))
+	}
+	if fc.LLM.AdapterID != nil {
+		cfg.LLMAdapterID = strings.TrimSpace(*fc.LLM.AdapterID)
+	}
+
+	if fc.Teacher.BaseURL != nil {
+		cfg.TeacherBaseURL = strings.TrimSpace(*fc.Teacher.BaseURL)
+		if cfg.TeacherBaseURL != "" && !strings.HasSuffix(cfg.TeacherBaseURL, "/") {
+			cfg.TeacherBaseURL += "/"
+		}
+	}
+	if fc.Teacher.APIKey != nil {
+		cfg.TeacherAPIKey = strings.TrimSpace(*fc.Teacher.APIKey)
+	}
+	if fc.Teacher.Model != nil {
+		cfg.TeacherModel = strings.TrimSpace(*fc.Teacher.Model)
+	}
+	if fc.Teacher.ReasoningEffort != nil {
+		cfg.TeacherReasoningEffort = strings.ToLower(strings.TrimSpace(*fc.Teacher.ReasoningEffort))
+	}
+	if fc.Teacher.ReasoningBudgetTokens != nil {
+		cfg.TeacherReasoningBudgetTokens = *fc.Teacher.ReasoningBudgetTokens
+		cfg.TeacherReasoningBudgetExplicit = true
+	}
+	if fc.Teacher.RequestTimeout != nil {
+		cfg.TeacherRequestTimeout = *fc.Teacher.RequestTimeout
+		if *fc.Teacher.RequestTimeout <= 0 {
+			cfg.teacherRequestTimeoutExplicitInv = true
+		}
+	}
+	if fc.Teacher.FirstByteTimeout != nil {
+		cfg.TeacherFirstByteTimeout = *fc.Teacher.FirstByteTimeout
+		if *fc.Teacher.FirstByteTimeout <= 0 {
+			cfg.teacherFirstByteTimeoutExplicitInv = true
+		}
+	}
+
+	if fc.Router.Mode != nil {
+		cfg.RouterMode = strings.ToLower(strings.TrimSpace(*fc.Router.Mode))
+	}
+	if fc.Router.AllowPrivate != nil {
+		cfg.RouterAllowPrivate = *fc.Router.AllowPrivate
+	}
+	if fc.Router.EscalateOnStall != nil {
+		cfg.RouterEscalateOnStall = *fc.Router.EscalateOnStall
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
@@ -634,8 +694,8 @@ func LoadFromFile(path string) (*Config, error) {
 
 // ValidateCLI checks that configuration is valid for CLI execution mode.
 func (c *Config) ValidateCLI() error {
-	if strings.TrimSpace(c.OpenAIAPIKey) == "" && strings.TrimSpace(c.GeminiAPIKey) == "" {
-		return errors.New("api_key is required in config")
+	if !c.PrimaryLLMConfigured() {
+		return errors.New("api_key is required in config unless primary base_url is loopback")
 	}
 	if strings.TrimSpace(c.OpenAIModel) == "" && strings.TrimSpace(c.GeminiModel) == "" {
 		return errors.New("model is required in config")
@@ -725,6 +785,9 @@ func (c *Config) ValidateCLI() error {
 		return err
 	}
 	if err := c.ValidateSleep(); err != nil {
+		return err
+	}
+	if err := c.ValidateRouter(); err != nil {
 		return err
 	}
 

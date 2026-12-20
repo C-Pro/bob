@@ -2553,3 +2553,247 @@ func TestSystemOneProtocol_ValidationAndURLNormalization(t *testing.T) {
 		assert.ErrorContains(t, cfgEmb.Validate(false), "EMBEDDING_*")
 	})
 }
+
+func TestPhase5_PrimaryLoopbackTeacherAndRouterConfig(t *testing.T) {
+	t.Run("PrimaryLLMConfigured allows loopback and rejects remote/google/empty", func(t *testing.T) {
+		loopbackCases := []string{
+			"http://127.0.0.1:15432/v1",
+			"http://localhost:8080/v1/",
+			"http://[::1]:8000/v1",
+			"https://127.0.0.1:8443/v1",
+		}
+		for _, baseURL := range loopbackCases {
+			cfg := Defaults()
+			cfg.OpenAIAPIKey = ""
+			cfg.GeminiAPIKey = ""
+			cfg.OpenAIBaseURL = baseURL
+			cfg.GeminiBaseURL = baseURL
+			cfg.OpenAIModel = "qwen4-35B-A3B"
+			assert.True(t, cfg.PrimaryLLMConfigured(), "loopback %s should pass", baseURL)
+			assert.NoError(t, cfg.Validate(true), "Validate(true) for loopback %s", baseURL)
+		}
+
+		rejectedCases := []string{
+			"",
+			"https://generativelanguage.googleapis.com/v1beta/openai/",
+			"https://openrouter.ai/api/v1",
+			"http://192.168.1.50:8080/v1",
+			"http://user:pass@127.0.0.1:8080/v1",
+		}
+		for _, baseURL := range rejectedCases {
+			cfg := Defaults()
+			cfg.OpenAIAPIKey = ""
+			cfg.GeminiAPIKey = ""
+			cfg.OpenAIBaseURL = baseURL
+			cfg.GeminiBaseURL = baseURL
+			cfg.OpenAIModel = "qwen4-35B-A3B"
+			assert.False(t, cfg.PrimaryLLMConfigured(), "non-loopback %s should fail", baseURL)
+			assert.ErrorContains(t, cfg.Validate(true), "OPENAI_API_KEY")
+		}
+
+		// Missing model still fails when loopback is keyless.
+		noModel := Defaults()
+		noModel.OpenAIAPIKey = ""
+		noModel.GeminiAPIKey = ""
+		noModel.OpenAIBaseURL = "http://127.0.0.1:15432/v1"
+		noModel.OpenAIModel = ""
+		noModel.GeminiModel = ""
+		assert.ErrorContains(t, noModel.Validate(true), "OPENAI_MODEL")
+
+		// Validate(false) management-only bootstrap remains unchanged.
+		mgmt := Defaults()
+		mgmt.OpenAIAPIKey = ""
+		mgmt.GeminiAPIKey = ""
+		mgmt.OpenAIBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		assert.NoError(t, mgmt.Validate(false))
+	})
+
+	t.Run("EffectiveTeacherConfig enforces SameOrigin secret isolation and loopback keyless", func(t *testing.T) {
+		// Same origin inherits primary API key when teacher.api_key is unset.
+		same := Defaults()
+		same.OpenAIBaseURL = "https://api.example.com/v1/"
+		same.OpenAIAPIKey = "primary-secret"
+		same.TeacherModel = "teacher-large"
+		tc, err := same.EffectiveTeacherConfig()
+		require.NoError(t, err)
+		assert.True(t, tc.Configured)
+		assert.Equal(t, "primary-secret", tc.APIKey)
+		assert.Equal(t, "https://api.example.com:443", tc.Origin)
+
+		// Distinct remote origin NEVER inherits primary API key.
+		cross := Defaults()
+		cross.OpenAIBaseURL = "https://api.example.com/v1/"
+		cross.OpenAIAPIKey = "primary-secret"
+		cross.TeacherBaseURL = "https://openrouter.ai/api/v1"
+		cross.TeacherModel = "anthropic/claude-sonnet"
+		_, err = cross.EffectiveTeacherConfig()
+		require.ErrorContains(t, err, "TEACHER_API_KEY is required")
+
+		// Distinct remote origin with explicit key works and stays isolated.
+		cross.TeacherAPIKey = "teacher-secret"
+		tc, err = cross.EffectiveTeacherConfig()
+		require.NoError(t, err)
+		assert.Equal(t, "teacher-secret", tc.APIKey)
+		assert.Equal(t, "https://openrouter.ai:443", tc.Origin)
+
+		// Distinct loopback origin allows keyless teacher.
+		loopback := Defaults()
+		loopback.OpenAIBaseURL = "https://api.example.com/v1/"
+		loopback.OpenAIAPIKey = "primary-secret"
+		loopback.TeacherBaseURL = "http://127.0.0.1:9001/v1"
+		loopback.TeacherModel = "local-teacher"
+		tc, err = loopback.EffectiveTeacherConfig()
+		require.NoError(t, err)
+		assert.Empty(t, tc.APIKey)
+		assert.Equal(t, "http://127.0.0.1:9001", tc.Origin)
+
+		// Partial teacher config missing model fails.
+		partial := Defaults()
+		partial.TeacherBaseURL = "http://127.0.0.1:9001/v1"
+		_, err = partial.EffectiveTeacherConfig()
+		require.ErrorContains(t, err, "TEACHER_MODEL")
+
+		// Userinfo/query/fragment rejected without leaking credentials.
+		bad := Defaults()
+		bad.TeacherBaseURL = "https://alice:super-secret@openrouter.ai/api/v1?x=1"
+		bad.TeacherAPIKey = "k"
+		bad.TeacherModel = "m"
+		_, err = bad.EffectiveTeacherConfig()
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "super-secret")
+	})
+
+	t.Run("BuildTeacherLLMConfig clears primary aliases and preserves explicit-0 budget", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.OpenAIBaseURL = "http://127.0.0.1:15432/v1/"
+		cfg.OpenAIAPIKey = "primary-key"
+		cfg.OpenAIModel = "qwen4-35B-A3B"
+		cfg.GeminiBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+		cfg.GeminiAPIKey = "gemini-key"
+		cfg.GeminiModel = "gemini-3.8-flash"
+		cfg.LLMAdapterID = "lora-v1"
+		cfg.LLMReasoningEffort = "high"
+		cfg.LLMReasoningBudgetTokens = 2048
+		cfg.LLMReasoningBudgetExplicit = true
+		cfg.LLMRequestTimeout = 10 * time.Minute
+		cfg.LLMFirstByteTimeout = 1 * time.Minute
+
+		cfg.TeacherBaseURL = "https://openrouter.ai/api/v1"
+		cfg.TeacherAPIKey = "teacher-key"
+		cfg.TeacherModel = "qwen/qwen4-235b"
+		cfg.TeacherReasoningBudgetTokens = 0
+		cfg.TeacherReasoningBudgetExplicit = true
+		cfg.TeacherRequestTimeout = 2 * time.Minute
+		cfg.TeacherFirstByteTimeout = 15 * time.Second
+
+		teacherCfg, tc, err := cfg.BuildTeacherLLMConfig()
+		require.NoError(t, err)
+		require.True(t, tc.Configured)
+		assert.Equal(t, "teacher-key", teacherCfg.OpenAIAPIKey)
+		assert.Equal(t, "qwen/qwen4-235b", teacherCfg.OpenAIModel)
+		assert.Empty(t, teacherCfg.GeminiAPIKey)
+		assert.Empty(t, teacherCfg.GeminiBaseURL)
+		assert.Empty(t, teacherCfg.GeminiModel)
+		assert.Empty(t, teacherCfg.LLMAdapterID)
+		assert.Empty(t, teacherCfg.LLMReasoningEffort)
+		assert.Equal(t, 0, teacherCfg.LLMReasoningBudgetTokens)
+		assert.True(t, teacherCfg.LLMReasoningBudgetExplicit)
+		assert.Equal(t, 0, teacherCfg.EffectiveLLMReasoningBudgetTokens("qwen/qwen4-235b"))
+		assert.Equal(t, 2*time.Minute, teacherCfg.LLMRequestTimeout)
+		assert.Equal(t, 15*time.Second, teacherCfg.LLMFirstByteTimeout)
+	})
+
+	t.Run("LoadFromEnv parses adapter, teacher, and router settings and redacts TeacherAPIKey", func(t *testing.T) {
+		t.Setenv("LLM_ADAPTER_ID", "bob-lora-v2")
+		t.Setenv("TEACHER_BASE_URL", "https://openrouter.ai/api/v1")
+		t.Setenv("TEACHER_API_KEY", "secret-teacher-value")
+		t.Setenv("TEACHER_MODEL", "qwen/qwen4-235b")
+		t.Setenv("TEACHER_REASONING_EFFORT", "medium")
+		t.Setenv("TEACHER_REASONING_BUDGET_TOKENS", "0")
+		t.Setenv("TEACHER_REQUEST_TIMEOUT", "3m")
+		t.Setenv("TEACHER_FIRST_BYTE_TIMEOUT", "20s")
+		t.Setenv("ROUTER_MODE", "AUTO")
+		t.Setenv("ROUTER_ALLOW_PRIVATE", "true")
+		t.Setenv("ROUTER_ESCALATE_ON_STALL", "true")
+
+		cfg, err := LoadFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, "bob-lora-v2", cfg.LLMAdapterID)
+		assert.Equal(t, "https://openrouter.ai/api/v1/", cfg.TeacherBaseURL)
+		assert.Equal(t, "secret-teacher-value", cfg.TeacherAPIKey)
+		assert.Equal(t, "qwen/qwen4-235b", cfg.TeacherModel)
+		assert.Equal(t, "medium", cfg.TeacherReasoningEffort)
+		assert.Equal(t, 0, cfg.TeacherReasoningBudgetTokens)
+		assert.True(t, cfg.TeacherReasoningBudgetExplicit)
+		assert.Equal(t, 3*time.Minute, cfg.TeacherRequestTimeout)
+		assert.Equal(t, 20*time.Second, cfg.TeacherFirstByteTimeout)
+		assert.Equal(t, RouterModeAuto, cfg.RouterMode)
+		assert.True(t, cfg.RouterAllowPrivate)
+		assert.True(t, cfg.RouterEscalateOnStall)
+
+		encoded, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), "secret-teacher-value")
+
+		t.Setenv("ROUTER_MODE", "bogus")
+		_, err = LoadFromEnv()
+		assert.ErrorContains(t, err, "invalid ROUTER_MODE")
+	})
+
+	t.Run("sleep.proposer_allow_unauthenticated remains independent of loopback primary", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.OpenAIAPIKey = ""
+		cfg.GeminiAPIKey = ""
+		cfg.OpenAIBaseURL = "http://127.0.0.1:15432/v1/"
+		cfg.OpenAIModel = "qwen4-35B-A3B"
+		cfg.SleepEnabled = true
+		cfg.SleepProposerBaseURL = "http://127.0.0.1:9999/v1"
+		cfg.SleepProposerAPIKey = ""
+		cfg.SleepProposerAllowUnauthenticated = false
+
+		assert.True(t, cfg.PrimaryLLMConfigured())
+		assert.Error(t, cfg.Validate(true))
+	})
+
+	t.Run("Validate and ValidateCLI enforce identical teacher origin and missing-key rules", func(t *testing.T) {
+		badCases := []struct {
+			name    string
+			mutate  func(*Config)
+			wantErr string
+		}{
+			{
+				name: "invalid teacher URL with userinfo",
+				mutate: func(c *Config) {
+					c.TeacherBaseURL = "https://user:pw@openrouter.ai/api/v1"
+					c.TeacherAPIKey = "k"
+					c.TeacherModel = "m"
+				},
+				wantErr: "userinfo",
+			},
+			{
+				name: "cross-origin teacher missing API key",
+				mutate: func(c *Config) {
+					c.OpenAIBaseURL = "https://api.example.com/v1/"
+					c.OpenAIAPIKey = "primary-key"
+					c.TeacherBaseURL = "https://openrouter.ai/api/v1"
+					c.TeacherAPIKey = ""
+					c.TeacherModel = "teacher-m"
+				},
+				wantErr: "TEACHER_API_KEY is required",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg1 := Defaults()
+				cfg1.OpenAIBaseURL = "http://127.0.0.1:8080/v1/"
+				cfg1.OpenAIModel = "qwen4-35B-A3B"
+				cfg1.SandboxEnabled = false
+				tc.mutate(cfg1)
+
+				cfg2 := *cfg1
+				assert.ErrorContains(t, cfg1.Validate(true), tc.wantErr)
+				assert.ErrorContains(t, cfg2.ValidateCLI(), tc.wantErr)
+			})
+		}
+	})
+}

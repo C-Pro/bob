@@ -80,7 +80,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	}
 
 	llmClient := opts.LLMClient
-	if llmClient == nil && (strings.TrimSpace(cfg.OpenAIAPIKey) != "" || strings.TrimSpace(cfg.GeminiAPIKey) != "") {
+	if llmClient == nil && cfg.PrimaryLLMConfigured() {
 		llmClient = llm.NewClient(cfg, httpClient)
 	}
 
@@ -359,7 +359,7 @@ func ResolveEmbedder(cfg *config.Config, httpClient *http.Client, llmClient *llm
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
-	if llmClient == nil && (strings.TrimSpace(cfg.OpenAIAPIKey) != "" || strings.TrimSpace(cfg.GeminiAPIKey) != "") {
+	if llmClient == nil && cfg.PrimaryLLMConfigured() {
 		llmClient = llm.NewClient(cfg, httpClient)
 	}
 	if systemOneClient == nil && cfg.SystemOneEnabled() {

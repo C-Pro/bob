@@ -63,6 +63,16 @@ const (
 	// DefaultTavilyRateLimitCooldown is the base cooldown after Tavily HTTP 429.
 	DefaultTavilyRateLimitCooldown = 60 * time.Second
 
+	// Tiered model router defaults and valid values (Phase 5).
+	RouterModeOff      = "off"
+	RouterModeExplicit = "explicit"
+	RouterModeAuto     = "auto"
+	DefaultRouterMode  = RouterModeOff
+
+	TierAuto = "auto"
+	Tier1    = "tier1"
+	Tier2    = "tier2"
+
 	// Non-parametric Sleep defaults (Phase 2).
 	DefaultSleepCron                       = "0 3 * * *"
 	DefaultSleepMaxTrajectoriesPerChat     = 20
@@ -99,6 +109,20 @@ type Config struct {
 	LLMReasoningBudgetTokens          int
 	LLMReasoningBudgetExplicit        bool
 	LLMReasoningEffort                string
+	LLMAdapterID                      string
+	TeacherBaseURL                    string
+	TeacherAPIKey                     string `json:"-"`
+	TeacherModel                      string
+	TeacherReasoningEffort            string
+	TeacherReasoningBudgetTokens      int
+	TeacherReasoningBudgetExplicit    bool
+	TeacherRequestTimeout             time.Duration
+	TeacherFirstByteTimeout           time.Duration
+	teacherRequestTimeoutExplicitInv  bool
+	teacherFirstByteTimeoutExplicitInv bool
+	RouterMode                        string
+	RouterAllowPrivate                bool
+	RouterEscalateOnStall             bool
 	TownhallMaxParagraphs             int
 	DMMaxParagraphs                   int
 	MsgRingBufferSize                 int
@@ -255,13 +279,41 @@ func IsQwen4Model(model string) bool {
 	return m != "" && qwen4ModelPattern.MatchString(m)
 }
 
+// TeacherConfig holds the resolved Tier 2 teacher/fallback configuration.
+type TeacherConfig struct {
+	Configured              bool
+	BaseURL                 string
+	Origin                  string
+	APIKey                  string `json:"-"`
+	Model                   string
+	ReasoningEffort         string
+	ReasoningBudgetTokens   int
+	ReasoningBudgetExplicit bool
+	RequestTimeout          time.Duration
+	FirstByteTimeout        time.Duration
+}
+
 // ValidateReasoningEffort validates an optional reasoning effort tier.
 func ValidateReasoningEffort(effort string) error {
+	return validateReasoningEffortForKey("LLM_REASONING_EFFORT", effort)
+}
+
+func validateReasoningEffortForKey(key, effort string) error {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "", "none", "minimal", "low", "medium", "high", "xhigh":
 		return nil
 	default:
-		return fmt.Errorf("invalid LLM_REASONING_EFFORT %q: must be one of none, minimal, low, medium, high, xhigh", effort)
+		return fmt.Errorf("invalid %s %q: must be one of none, minimal, low, medium, high, xhigh", key, effort)
+	}
+}
+
+// ValidateRouterMode validates the configured tiered router mode.
+func ValidateRouterMode(mode string) error {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", RouterModeOff, RouterModeExplicit, RouterModeAuto:
+		return nil
+	default:
+		return fmt.Errorf("invalid ROUTER_MODE %q: must be one of %s, %s, %s", mode, RouterModeOff, RouterModeExplicit, RouterModeAuto)
 	}
 }
 
@@ -460,6 +512,9 @@ func Defaults() *Config {
 		LLMRequestTimeout:                 10 * time.Minute,
 		LLMFirstByteTimeout:               1 * time.Minute,
 		LLMRetryOnTimeout:                 true,
+		RouterMode:                        DefaultRouterMode,
+		RouterAllowPrivate:                false,
+		RouterEscalateOnStall:             false,
 		ExaBaseURL:                        DefaultExaBaseURL,
 		TavilyBaseURL:                     "https://api.tavily.com",
 		ParallelBaseURL:                   DefaultParallelBaseURL,
@@ -595,6 +650,48 @@ func LoadFromEnv() (*Config, error) {
 	if err := ValidateReasoningEffort(cfg.LLMReasoningEffort); err != nil {
 		return nil, err
 	}
+	cfg.LLMAdapterID = strings.TrimSpace(os.Getenv("LLM_ADAPTER_ID"))
+
+	cfg.TeacherBaseURL = strings.TrimSpace(os.Getenv("TEACHER_BASE_URL"))
+	cfg.TeacherAPIKey = strings.TrimSpace(os.Getenv("TEACHER_API_KEY"))
+	cfg.TeacherModel = strings.TrimSpace(os.Getenv("TEACHER_MODEL"))
+	cfg.TeacherReasoningEffort = strings.ToLower(strings.TrimSpace(os.Getenv("TEACHER_REASONING_EFFORT")))
+	if err := validateReasoningEffortForKey("TEACHER_REASONING_EFFORT", cfg.TeacherReasoningEffort); err != nil {
+		return nil, err
+	}
+	if rawTeacherBudget, ok := os.LookupEnv("TEACHER_REASONING_BUDGET_TOKENS"); ok && strings.TrimSpace(rawTeacherBudget) != "" {
+		cfg.TeacherReasoningBudgetExplicit = true
+	}
+	teacherBudget, err := getEnvNonNegIntStrict("TEACHER_REASONING_BUDGET_TOKENS", cfg.TeacherReasoningBudgetTokens)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TeacherReasoningBudgetTokens = teacherBudget
+	teacherReqTimeout, err := getEnvDurationStrict("TEACHER_REQUEST_TIMEOUT", cfg.TeacherRequestTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TeacherRequestTimeout = teacherReqTimeout
+	teacherFirstByteTimeout, err := getEnvDurationStrict("TEACHER_FIRST_BYTE_TIMEOUT", cfg.TeacherFirstByteTimeout)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TeacherFirstByteTimeout = teacherFirstByteTimeout
+
+	cfg.RouterMode = strings.ToLower(strings.TrimSpace(getEnvOrDefault("ROUTER_MODE", cfg.RouterMode)))
+	if err := ValidateRouterMode(cfg.RouterMode); err != nil {
+		return nil, err
+	}
+	routerAllowPrivate, err := getEnvBoolOrDefault("ROUTER_ALLOW_PRIVATE", cfg.RouterAllowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RouterAllowPrivate = routerAllowPrivate
+	routerEscalateOnStall, err := getEnvBoolOrDefault("ROUTER_ESCALATE_ON_STALL", cfg.RouterEscalateOnStall)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RouterEscalateOnStall = routerEscalateOnStall
 
 	cfg.BotHandle = getEnvOrDefault("BOT_HANDLE", cfg.BotHandle)
 	cfg.ExaAPIKey = strings.TrimSpace(getEnvOrDefault("EXA_API_KEY", ""))
@@ -1054,6 +1151,9 @@ func LoadFromEnv() (*Config, error) {
 		cfg.OpenAIBaseURL = cfg.OpenAIBaseURL + "/"
 	}
 	cfg.GeminiBaseURL = cfg.OpenAIBaseURL
+	if cfg.TeacherBaseURL != "" && !strings.HasSuffix(cfg.TeacherBaseURL, "/") {
+		cfg.TeacherBaseURL = cfg.TeacherBaseURL + "/"
+	}
 
 	return cfg, nil
 }
@@ -1089,8 +1189,8 @@ func (c *Config) SandboxConfig() sandbox.Config {
 // Validate checks required fields for runtime readiness.
 func (c *Config) Validate(requireAPIKey bool) error {
 	if requireAPIKey {
-		if strings.TrimSpace(c.OpenAIAPIKey) == "" && strings.TrimSpace(c.GeminiAPIKey) == "" {
-			return errors.New("OPENAI_API_KEY (or GEMINI_API_KEY) is required")
+		if !c.PrimaryLLMConfigured() {
+			return errors.New("OPENAI_API_KEY (or GEMINI_API_KEY) is required unless primary base URL is loopback")
 		}
 		if strings.TrimSpace(c.OpenAIModel) == "" && strings.TrimSpace(c.GeminiModel) == "" {
 			return errors.New("OPENAI_MODEL (or GEMINI_MODEL) cannot be empty")
@@ -1251,6 +1351,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if err := c.ValidateSleep(); err != nil {
 		return err
 	}
+	if err := c.ValidateRouter(); err != nil {
+		return err
+	}
 	sbxCfg := c.SandboxConfig()
 	if err := sbxCfg.Validate(); err != nil {
 		return err
@@ -1286,6 +1389,173 @@ func (c *Config) primaryLLMAPIKey() string {
 		return apiKey
 	}
 	return strings.TrimSpace(c.GeminiAPIKey)
+}
+
+// PrimaryLLMConfigured reports whether the primary actor endpoint has credentials
+// or explicitly targets a loopback URL (allowing keyless local inference).
+func (c *Config) PrimaryLLMConfigured() bool {
+	if c == nil {
+		return false
+	}
+	if c.primaryLLMAPIKey() != "" {
+		return true
+	}
+	return IsLoopbackURL(c.primaryLLMBaseURL())
+}
+
+// TeacherConfigured reports whether any Tier 2 teacher configuration field is set.
+func (c *Config) TeacherConfigured() bool {
+	if c == nil {
+		return false
+	}
+	return strings.TrimSpace(c.TeacherBaseURL) != "" ||
+		strings.TrimSpace(c.TeacherAPIKey) != "" ||
+		strings.TrimSpace(c.TeacherModel) != ""
+}
+
+// EffectiveTeacherConfig resolves and validates Tier 2 teacher settings while enforcing
+// SameOrigin cross-origin credential isolation and loopback keyless allowance.
+func (c *Config) EffectiveTeacherConfig() (TeacherConfig, error) {
+	if c == nil {
+		return TeacherConfig{}, errors.New("configuration is required")
+	}
+	if c.teacherRequestTimeoutExplicitInv || c.TeacherRequestTimeout < 0 {
+		return TeacherConfig{}, fmt.Errorf("invalid TEACHER_REQUEST_TIMEOUT: %v", c.TeacherRequestTimeout)
+	}
+	if c.teacherFirstByteTimeoutExplicitInv || c.TeacherFirstByteTimeout < 0 {
+		return TeacherConfig{}, fmt.Errorf("invalid TEACHER_FIRST_BYTE_TIMEOUT: %v", c.TeacherFirstByteTimeout)
+	}
+	if c.TeacherReasoningBudgetTokens < 0 {
+		return TeacherConfig{}, fmt.Errorf("invalid TEACHER_REASONING_BUDGET_TOKENS: %d", c.TeacherReasoningBudgetTokens)
+	}
+	effort := strings.ToLower(strings.TrimSpace(c.TeacherReasoningEffort))
+	if err := validateReasoningEffortForKey("TEACHER_REASONING_EFFORT", effort); err != nil {
+		return TeacherConfig{}, err
+	}
+
+	if !c.TeacherConfigured() {
+		return TeacherConfig{Configured: false}, nil
+	}
+
+	model := strings.TrimSpace(c.TeacherModel)
+	if model == "" {
+		return TeacherConfig{}, errors.New("TEACHER_MODEL (teacher.model) is required when teacher is configured")
+	}
+
+	primaryBase := c.primaryLLMBaseURL()
+	primaryKey := c.primaryLLMAPIKey()
+	teacherBase := strings.TrimSpace(c.TeacherBaseURL)
+	teacherKey := strings.TrimSpace(c.TeacherAPIKey)
+
+	effectiveBase := teacherBase
+	if effectiveBase == "" {
+		effectiveBase = primaryBase
+	}
+	if err := validateStrictEndpointURL(effectiveBase); err != nil {
+		return TeacherConfig{}, fmt.Errorf("invalid TEACHER_BASE_URL: %w", err)
+	}
+	origin, err := NormalizeOrigin(effectiveBase)
+	if err != nil {
+		return TeacherConfig{}, fmt.Errorf("invalid TEACHER_BASE_URL: %w", err)
+	}
+	if !strings.HasSuffix(effectiveBase, "/") {
+		effectiveBase += "/"
+	}
+
+	sameOrigin := false
+	if teacherBase == "" {
+		sameOrigin = primaryBase != ""
+	} else if primaryBase != "" {
+		same, originErr := SameOrigin(effectiveBase, primaryBase)
+		if originErr == nil && same {
+			sameOrigin = true
+		}
+	}
+
+	effectiveKey := teacherKey
+	if sameOrigin {
+		if effectiveKey == "" {
+			effectiveKey = primaryKey
+		}
+		if effectiveKey == "" && !IsLoopbackURL(effectiveBase) {
+			return TeacherConfig{}, errors.New("TEACHER_API_KEY is required when teacher endpoint is non-loopback and primary API key is unset")
+		}
+	} else if effectiveKey == "" && !IsLoopbackURL(effectiveBase) {
+		return TeacherConfig{}, errors.New("TEACHER_API_KEY is required when TEACHER_BASE_URL uses a different remote origin from the primary LLM endpoint")
+	}
+
+	reqTimeout := c.TeacherRequestTimeout
+	if reqTimeout == 0 {
+		reqTimeout = c.LLMRequestTimeout
+	}
+	if reqTimeout <= 0 {
+		reqTimeout = 10 * time.Minute
+	}
+	fbTimeout := c.TeacherFirstByteTimeout
+	if fbTimeout == 0 {
+		fbTimeout = c.LLMFirstByteTimeout
+	}
+	if fbTimeout <= 0 {
+		fbTimeout = 1 * time.Minute
+	}
+
+	return TeacherConfig{
+		Configured:              true,
+		BaseURL:                 effectiveBase,
+		Origin:                  origin,
+		APIKey:                  effectiveKey,
+		Model:                   model,
+		ReasoningEffort:         effort,
+		ReasoningBudgetTokens:   c.TeacherReasoningBudgetTokens,
+		ReasoningBudgetExplicit: c.TeacherReasoningBudgetExplicit,
+		RequestTimeout:          reqTimeout,
+		FirstByteTimeout:        fbTimeout,
+	}, nil
+}
+
+// BuildTeacherLLMConfig creates an isolated Config clone for constructing the Tier 2 teacher
+// *llm.Client, clearing primary actor Gemini* aliases and reasoning defaults.
+func (c *Config) BuildTeacherLLMConfig() (*Config, TeacherConfig, error) {
+	tc, err := c.EffectiveTeacherConfig()
+	if err != nil {
+		return nil, TeacherConfig{}, err
+	}
+	if !tc.Configured {
+		return nil, tc, nil
+	}
+	cloned := *c
+	cloned.OpenAIBaseURL = tc.BaseURL
+	cloned.OpenAIAPIKey = tc.APIKey
+	cloned.OpenAIModel = tc.Model
+	cloned.GeminiBaseURL = ""
+	cloned.GeminiAPIKey = ""
+	cloned.GeminiModel = ""
+	cloned.LLMAdapterID = ""
+	cloned.LLMReasoningEffort = tc.ReasoningEffort
+	cloned.LLMReasoningBudgetTokens = tc.ReasoningBudgetTokens
+	cloned.LLMReasoningBudgetExplicit = tc.ReasoningBudgetExplicit
+	cloned.LLMRequestTimeout = tc.RequestTimeout
+	cloned.LLMFirstByteTimeout = tc.FirstByteTimeout
+	return &cloned, tc, nil
+}
+
+// ValidateRouter validates router mode and optional Tier 2 teacher configuration.
+func (c *Config) ValidateRouter() error {
+	if c == nil {
+		return nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(c.RouterMode))
+	if mode == "" {
+		mode = DefaultRouterMode
+	}
+	if err := ValidateRouterMode(mode); err != nil {
+		return err
+	}
+	c.RouterMode = mode
+	if _, err := c.EffectiveTeacherConfig(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // IsLoopbackURL reports whether rawURL is a valid http/https URL targeting a loopback host
@@ -1383,6 +1653,10 @@ func (c *Config) EffectiveEmbeddingConfig() (baseURL, apiKey string, err error) 
 }
 
 func validateEmbeddingBaseURL(rawURL string) error {
+	return validateStrictEndpointURL(rawURL)
+}
+
+func validateStrictEndpointURL(rawURL string) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return errors.New("URL cannot be empty")

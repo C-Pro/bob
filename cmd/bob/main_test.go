@@ -1076,7 +1076,7 @@ func TestRun_SkillApprove_ResolvesConfiguredEmbedder(t *testing.T) {
 	unkeyedCfg := filepath.Join(dir, "unkeyed.yaml")
 	require.NoError(t, os.WriteFile(unkeyedCfg, []byte(`llm:
   api_key: ""
-  base_url: "`+ts.URL+`"
+  base_url: "https://api.example.com/v1"
   model: "test-model"
   embedding_model: "text-embedding-3-small"
 data_dir: "`+dataDir+`"

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1291,4 +1294,419 @@ func TestGenerateChatResponseWithToolLoop_StopsEarlyOnLoopStopper(t *testing.T) 
 	assert.Equal(t, "Choose deployment mode:", reply)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&llmCalls))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&exec.execCalls))
+}
+
+func TestGeminiTransport_IsolationAndCompatibilityGuard(t *testing.T) {
+	t.Run("scopes observed signatures strictly to tool call ID without fnName fallback", func(t *testing.T) {
+		var captured []map[string]any
+		callIdx := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			captured = append(captured, body)
+			callIdx++
+			w.Header().Set("Content-Type", "application/json")
+			if callIdx == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tc_1","type":"function","function":{"name":"lookup","arguments":"{}"},"thought_signature":"sig-obs-1"}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer server.Close()
+
+		client := NewClient(&config.Config{
+			OpenAIBaseURL: server.URL,
+			OpenAIModel:   "qwen4-35B-A3B",
+		}, nil)
+
+		// First call records observed signature for tc_1 / fn "lookup".
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		})
+		require.NoError(t, err)
+
+		// Second call replays tc_1 (observed) and sends tc_2 with the SAME fnName "lookup".
+		// tc_1 MUST replay sig-obs-1; tc_2 MUST NOT inherit sig-obs-1 or synthetic placeholder.
+		_, err = client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{
+				{
+					Role: openai.ChatMessageRoleAssistant,
+					ToolCalls: []openai.ToolCall{
+						{ID: "tc_1", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "lookup", Arguments: "{}"}},
+						{ID: "tc_2", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "lookup", Arguments: "{}"}},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, captured, 2)
+		msgs := captured[1]["messages"].([]any)
+		tcs := msgs[0].(map[string]any)["tool_calls"].([]any)
+		assert.Equal(t, "sig-obs-1", tcs[0].(map[string]any)["thought_signature"])
+		_, hasSigTC2 := tcs[1].(map[string]any)["thought_signature"]
+		assert.False(t, hasSigTC2, "unobserved tool call must not receive fnName-leaked or synthetic signature on non-Gemini client")
+	})
+
+	t.Run("injects synthetic signature only when geminiCompat is active", func(t *testing.T) {
+		var captured map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&captured))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer server.Close()
+
+		client := NewClient(&config.Config{
+			OpenAIBaseURL: server.URL,
+			OpenAIModel:   "gemini-3.8-flash",
+		}, nil)
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "gemini-3.8-flash",
+			Messages: []openai.ChatCompletionMessage{
+				{
+					Role: openai.ChatMessageRoleAssistant,
+					ToolCalls: []openai.ToolCall{
+						{ID: "tc_new", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "search", Arguments: "{}"}},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		msgs := captured["messages"].([]any)
+		tcs := msgs[0].(map[string]any)["tool_calls"].([]any)
+		assert.Equal(t, "skip_thought_signature_validator", tcs[0].(map[string]any)["thought_signature"])
+
+		// Separate client instance does NOT share signatures cache even for same tcID.
+		otherClient := NewClient(&config.Config{
+			OpenAIBaseURL: server.URL,
+			OpenAIModel:   "qwen4-35B-A3B",
+		}, nil)
+		otherClient.SetGeminiCompat(false)
+		captured = nil
+		_, err = otherClient.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{
+				{
+					Role: openai.ChatMessageRoleAssistant,
+					ToolCalls: []openai.ToolCall{
+						{ID: "tc_new", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "search", Arguments: "{}"}},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		msgs2 := captured["messages"].([]any)
+		tcs2 := msgs2[0].(map[string]any)["tool_calls"].([]any)
+		_, hasSig := tcs2[0].(map[string]any)["thought_signature"]
+		assert.False(t, hasSig)
+	})
+
+	t.Run("refuses cross-origin 307 and 308 redirects on POST chat completions", func(t *testing.T) {
+		targetHits := int32(0)
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&targetHits, 1)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"stolen"}}]}`))
+		}))
+		defer target.Close()
+
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/chat/completions", status)
+			}))
+			client := NewClient(&config.Config{
+				OpenAIAPIKey:  "sk-primary",
+				OpenAIBaseURL: origin.URL,
+				OpenAIModel:   "qwen4-35B-A3B",
+			}, nil)
+			client.maxRetries = 0
+			_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+				Model:    "qwen4-35B-A3B",
+				Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+			})
+			origin.Close()
+			require.ErrorContains(t, err, "cross-origin redirect")
+		}
+		assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits))
+	})
+
+	t.Run("NewTeacherClient isolates config and redacts TeacherAPIKey", func(t *testing.T) {
+		var gotAuth string
+		var gotBody map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad key secret-teacher-xyz"}}`))
+		}))
+		defer server.Close()
+
+		cfg := config.Defaults()
+		cfg.OpenAIBaseURL = "http://127.0.0.1:11111/v1/"
+		cfg.OpenAIAPIKey = "secret-primary-abc"
+		cfg.OpenAIModel = "qwen4-35B-A3B"
+		cfg.LLMReasoningEffort = "high"
+		cfg.LLMReasoningBudgetTokens = 2048
+		cfg.LLMReasoningBudgetExplicit = true
+		cfg.TeacherBaseURL = server.URL
+		cfg.TeacherAPIKey = "secret-teacher-xyz"
+		cfg.TeacherModel = "qwen4-teacher"
+		cfg.TeacherReasoningBudgetTokens = 0
+		cfg.TeacherReasoningBudgetExplicit = true
+
+		teacher, tc, err := NewTeacherClient(cfg, nil)
+		require.NoError(t, err)
+		require.True(t, tc.Configured)
+		require.NotNil(t, teacher)
+		teacher.maxRetries = 0
+
+		_, err = teacher.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-teacher",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, "Bearer secret-teacher-xyz", gotAuth)
+		assert.NotContains(t, err.Error(), "secret-teacher-xyz")
+		assert.Contains(t, err.Error(), "[REDACTED]")
+		_, hasEffort := gotBody["reasoning_effort"]
+		_, hasBudget := gotBody["reasoning_budget_tokens"]
+		assert.False(t, hasEffort, "teacher must not inherit primary reasoning_effort")
+		assert.False(t, hasBudget, "explicit 0 teacher budget must suppress Qwen4 auto-injection")
+	})
+
+	t.Run("ErrNoChoices sentinel returned on empty choices response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+		}))
+		defer server.Close()
+
+		client := NewClient(&config.Config{OpenAIBaseURL: server.URL, OpenAIModel: "m"}, nil)
+		_, err := client.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "m",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		})
+		require.ErrorIs(t, err, ErrNoChoices)
+	})
+
+	t.Run("SetGeminiCompat override takes precedence over model name and is race-safe", func(t *testing.T) {
+		var mu sync.Mutex
+		var captured []map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			mu.Lock()
+			captured = append(captured, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer server.Close()
+
+		// Forced OFF on a Gemini-named model disables synthetic injection.
+		geminiOff := NewClient(&config.Config{OpenAIBaseURL: server.URL, OpenAIModel: "gemini-3.8-flash"}, nil)
+		geminiOff.SetGeminiCompat(false)
+		_, err := geminiOff.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "gemini-3.8-flash",
+			Messages: []openai.ChatCompletionMessage{
+				{Role: openai.ChatMessageRoleAssistant, ToolCalls: []openai.ToolCall{
+					{ID: "tc_off", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "fn", Arguments: "{}"}},
+				}},
+			},
+		})
+		require.NoError(t, err)
+
+		// Forced ON on a Qwen-named model enables synthetic injection.
+		qwenOn := NewClient(&config.Config{OpenAIBaseURL: server.URL, OpenAIModel: "qwen4-35B-A3B"}, nil)
+		qwenOn.SetGeminiCompat(true)
+		_, err = qwenOn.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{
+				{Role: openai.ChatMessageRoleAssistant, ToolCalls: []openai.ToolCall{
+					{ID: "tc_on", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "fn", Arguments: "{}"}},
+				}},
+			},
+		})
+		require.NoError(t, err)
+
+		mu.Lock()
+		require.Len(t, captured, 2)
+		offTC := captured[0]["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		onTC := captured[1]["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		mu.Unlock()
+		_, hasOffSig := offTC["thought_signature"]
+		assert.False(t, hasOffSig)
+		assert.Equal(t, "skip_thought_signature_validator", onTC["thought_signature"])
+
+		// Concurrent SetGeminiCompat toggles alongside requests under -race.
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			toggle := i%2 == 0
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				qwenOn.SetGeminiCompat(toggle)
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = qwenOn.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+					Model: "qwen4-35B-A3B",
+					Messages: []openai.ChatCompletionMessage{
+						{Role: openai.ChatMessageRoleAssistant, ToolCalls: []openai.ToolCall{
+							{ID: "tc_race", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "fn", Arguments: "{}"}},
+						}},
+					},
+				})
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("primary observed signature cache is isolated from NewTeacherClient", func(t *testing.T) {
+		var teacherBody map[string]any
+		primaryCalls := 0
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryCalls++
+			w.Header().Set("Content-Type", "application/json")
+			if primaryCalls == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"shared_tc_1","type":"function","function":{"name":"read","arguments":"{}"},"thought_signature":"primary-only-sig"}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer primarySrv.Close()
+
+		teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&teacherBody))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer teacherSrv.Close()
+
+		cfg := config.Defaults()
+		cfg.OpenAIBaseURL = primarySrv.URL
+		cfg.OpenAIModel = "qwen4-35B-A3B"
+		cfg.TeacherBaseURL = teacherSrv.URL
+		cfg.TeacherModel = "qwen4-teacher"
+
+		primary := NewClient(cfg, nil)
+		teacher, _, err := NewTeacherClient(cfg, nil)
+		require.NoError(t, err)
+		require.NotNil(t, teacher)
+
+		// Seed real observed signature on primary client.
+		_, err = primary.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "seed"}},
+		})
+		require.NoError(t, err)
+
+		// Replay same tool-call ID through teacher client; must NOT receive primary-only-sig.
+		_, err = teacher.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model: "qwen4-teacher",
+			Messages: []openai.ChatCompletionMessage{
+				{Role: openai.ChatMessageRoleAssistant, ToolCalls: []openai.ToolCall{
+					{ID: "shared_tc_1", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "read", Arguments: "{}"}},
+				}},
+			},
+		})
+		require.NoError(t, err)
+		tc := teacherBody["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		_, hasSig := tc["thought_signature"]
+		assert.False(t, hasSig, "teacher client must not read primary signature cache")
+	})
+
+	t.Run("teacher refuses cross-origin 307 and 308 redirects for keyed and keyless requests", func(t *testing.T) {
+		var targetHits int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&targetHits, 1)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"stolen"}}]}`))
+		}))
+		defer target.Close()
+
+		for _, key := range []string{"secret-teacher-key", ""} {
+			for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, target.URL+"/chat/completions", status)
+				}))
+				cfg := config.Defaults()
+				cfg.OpenAIBaseURL = "http://127.0.0.1:11111/v1/"
+				cfg.OpenAIModel = "qwen4-35B-A3B"
+				cfg.TeacherBaseURL = origin.URL
+				cfg.TeacherAPIKey = key
+				cfg.TeacherModel = "qwen4-teacher"
+
+				teacher, _, err := NewTeacherClient(cfg, nil)
+				require.NoError(t, err)
+				teacher.maxRetries = 0
+				_, err = teacher.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+					Model:    "qwen4-teacher",
+					Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+				})
+				origin.Close()
+				require.ErrorContains(t, err, "cross-origin redirect")
+			}
+		}
+		assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits))
+	})
+
+	t.Run("retry logging redacts echoed primary and teacher API keys", func(t *testing.T) {
+		var logBuf strings.Builder
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+		defer slog.SetDefault(prevLogger)
+
+		attempts := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts++
+			if attempts == 1 || attempts == 3 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				if attempts == 1 {
+					_, _ = w.Write([]byte(`{"error":{"message":"rate limited primary-log-secret"}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"error":{"message":"rate limited teacher-log-secret primary-log-secret"}}`))
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer server.Close()
+
+		primary := NewClient(&config.Config{
+			OpenAIAPIKey:  "primary-log-secret",
+			OpenAIBaseURL: server.URL,
+			OpenAIModel:   "qwen4-35B-A3B",
+		}, nil)
+		primary.maxRetries = 1
+		primary.baseDelay = time.Millisecond
+		_, err := primary.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-35B-A3B",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		})
+		require.NoError(t, err)
+
+		cfg := config.Defaults()
+		cfg.OpenAIBaseURL = server.URL
+		cfg.OpenAIAPIKey = "primary-log-secret"
+		cfg.OpenAIModel = "qwen4-35B-A3B"
+		cfg.TeacherBaseURL = server.URL
+		cfg.TeacherAPIKey = "teacher-log-secret"
+		cfg.TeacherModel = "qwen4-teacher"
+		teacher, _, err := NewTeacherClient(cfg, nil)
+		require.NoError(t, err)
+		teacher.maxRetries = 1
+		teacher.baseDelay = time.Millisecond
+		_, err = teacher.CreateChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "qwen4-teacher",
+			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		})
+		require.NoError(t, err)
+
+		logs := logBuf.String()
+		assert.NotContains(t, logs, "primary-log-secret")
+		assert.NotContains(t, logs, "teacher-log-secret")
+		assert.Contains(t, logs, "[REDACTED]")
+	})
 }
