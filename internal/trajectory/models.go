@@ -58,6 +58,33 @@ func ConsolidationTier(t *Trajectory) int {
 	return 5
 }
 
+// Canonical trajectory event type identifiers.
+const (
+	EventTypeTurnStart       = "turn_start"
+	EventTypeToolAttempt     = "tool_attempt"
+	EventTypeLLMResponse     = "llm_response"
+	EventTypeCompaction      = "compaction"
+	EventTypeTurnTerminal    = "turn_terminal"
+	EventTypeSystemOneChoice = "system1_decision"
+	EventTypeModelRoute      = "model_route"
+)
+
+// ModelRoutePayload records an immutable routing decision/dispatch event without secrets, URLs, or prompt text.
+type ModelRoutePayload struct {
+	DispatchSeq  int    `json:"dispatch_seq"`
+	Phase        string `json:"phase"`
+	Attempt      int    `json:"attempt"`
+	FromTier     string `json:"from_tier,omitempty"`
+	TargetTier   string `json:"target_tier"`
+	SelectedTier string `json:"selected_tier,omitempty"`
+	Model        string `json:"model,omitempty"`
+	AdapterID    string `json:"adapter_id,omitempty"`
+	Reason       string `json:"reason"`
+	Outcome      string `json:"outcome"`
+	ErrorClass   string `json:"error_class,omitempty"`
+	LatencyMS    int64  `json:"latency_ms,omitempty"`
+}
+
 // Event represents an immutable lifecycle event in the execution outbox.
 type Event struct {
 	ID           string          `json:"id"`            // UUID
@@ -124,9 +151,17 @@ type Trajectory struct {
 	ActiveMemories []string      `json:"active_memories,omitempty"`
 	Steps          []Step        `json:"steps"` // (z, a, o) sequence
 	FinalOutput    string        `json:"y"`     // y: final assistant response
-	Reward         float64       `json:"r_eval"`
-	Breakdown      EvalBreakdown `json:"eval_breakdown"`
-	Revision       int           `json:"revision"` // Monotonic revision counter (starts at 1)
+	Reward            float64             `json:"r_eval"`
+	Breakdown         EvalBreakdown       `json:"eval_breakdown"`
+	Revision          int                 `json:"revision"` // Monotonic revision counter (starts at 1)
+	InitialTier       string              `json:"initial_tier,omitempty"`
+	FinalTier         string              `json:"final_tier,omitempty"`
+	FinalModel        string              `json:"final_model,omitempty"`
+	FinalAdapterID    string              `json:"final_adapter_id,omitempty"`
+	EscalationCount   int                 `json:"escalation_count,omitempty"`
+	EscalationReason  string              `json:"escalation_reason,omitempty"`
+	EscalationBlocked bool                `json:"escalation_blocked,omitempty"`
+	RoutingHistory    []ModelRoutePayload `json:"routing_history,omitempty"`
 }
 
 // FeedbackRequest encapsulates an incoming user feedback command or reaction.

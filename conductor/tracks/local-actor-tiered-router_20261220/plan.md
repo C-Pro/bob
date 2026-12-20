@@ -42,16 +42,16 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Run `make check`
 
 ## Step 4 (`trajectory-routing-telemetry`): Immutable `model_route` Events & Materialization
-- [ ] Extend `internal/trajectory/models.go` and `internal/trajectory/recorder.go`
-  - [ ] Add `ModelRoutePayload` (`dispatch_seq`, `phase`, `attempt`, `from_tier`, `target_tier`, `selected_tier`, `model`, `adapter_id`, `reason`, `outcome`, `error_class`, `latency_ms`) and `MakeModelRouteEvent` with collision-free deterministic `step_id`
-  - [ ] Extend `LLMResponsePayload` with `tier`, `model`, `adapter_id` (`omitempty`)
-  - [ ] Extend `Trajectory` with `initial_tier`, `final_tier`, `final_model`, `final_adapter_id`, `escalation_count`, `escalation_reason`, `escalation_blocked`, `routing_history` (`omitempty`)
-- [ ] Update `internal/trajectory/store.go` (and `exporter.go` verification)
-  - [ ] Update `ReconcileTerminalRuns` and `BuildTrajectoryProjection` to order `routing_history` by `dispatch_seq` across **all** generations, keep `Trajectory.Model` as originally requested model, and derive `final_*` strictly from successful terminal-generation actor responses
-  - [ ] Update `trajectoriesSubstantivelyEqual` and verify feedback/revision updates preserve routing fields
-  - [ ] Confirm `.jsonl.zst` export preserves new fields without leaking secrets, URLs, raw errors, or prompt text
-- [ ] Write unit tests (`internal/trajectory/`) covering multi-generation escalation + blocked attempts, `dispatch_seq` ordering across phases, feedback revision preservation, and export round-trip
-- [ ] Run `make check`
+- [x] Extend `internal/trajectory/models.go` and `internal/trajectory/recorder.go`
+  - [x] Add `ModelRoutePayload` (`dispatch_seq`, `phase`, `attempt`, `from_tier`, `target_tier`, `selected_tier`, `model`, `adapter_id`, `reason`, `outcome`, `error_class`, `latency_ms`) and `MakeModelRouteEvent` with collision-free deterministic `step_id`
+  - [x] Extend `LLMResponsePayload` with `tier`, `model`, `adapter_id` (`omitempty`)
+  - [x] Extend `Trajectory` with `initial_tier`, `final_tier`, `final_model`, `final_adapter_id`, `escalation_count`, `escalation_reason`, `escalation_blocked`, `routing_history` (`omitempty`)
+- [x] Update `internal/trajectory/store.go` (and `exporter.go` verification)
+  - [x] Update `ReconcileTerminalRuns` and `BuildTrajectoryProjection` to order `routing_history` by `dispatch_seq` across **all** generations, keep `Trajectory.Model` as originally requested model, and derive `final_*` strictly from successful terminal-generation actor responses
+  - [x] Update `trajectoriesSubstantivelyEqual` and verify feedback/revision updates preserve routing fields
+  - [x] Confirm `.jsonl.zst` export preserves new fields without leaking secrets, URLs, raw errors, or prompt text
+- [x] Write unit tests (`internal/trajectory/`) covering multi-generation escalation + blocked attempts, `dispatch_seq` ordering across phases, feedback revision preservation, and export round-trip
+- [x] Run `make check`
 
 ## Step 5 (`fsm-durable-routing-and-escalation`): FSM Schema v5, Privacy Monotonicity & Bounded Escalation
 - [ ] Add typed routing intent fields (`RequestedTier`, `CLIExplicitTier2`) on `agentapi.RunDescriptor` (`internal/agentapi/session.go`, `internal/agentapi/turn.go`) — never read from untrusted chat/tool/model metadata

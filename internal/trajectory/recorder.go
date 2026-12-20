@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -79,25 +80,36 @@ func MakeToolAttemptEvent(trajID, runID string, gen, iteration int, phase, stepI
 	}, nil
 }
 
-// LLMResponsePayload stores assistant generation output and reasoning traces.
+// LLMResponsePayload stores assistant generation output, reasoning traces, and serving provenance.
 type LLMResponsePayload struct {
 	Content          string            `json:"content"`
 	ReasoningContent string            `json:"reasoning_content,omitempty"`
 	ToolCalls        []openai.ToolCall `json:"tool_calls,omitempty"`
+	DispatchSeq      int               `json:"dispatch_seq,omitempty"`
+	Tier             string            `json:"tier,omitempty"`
+	Model            string            `json:"model,omitempty"`
+	AdapterID        string            `json:"adapter_id,omitempty"`
 }
 
 // MakeLLMResponseEvent constructs an immutable llm_response outbox event.
 func MakeLLMResponseEvent(trajID, runID string, gen, iteration int, phase string, content, reasoning string, toolCalls []openai.ToolCall) (*Event, error) {
+	return MakeLLMResponseEventWithMeta(trajID, runID, gen, iteration, phase, "", 1, LLMResponsePayload{
+		Content:          content,
+		ReasoningContent: reasoning,
+		ToolCalls:        toolCalls,
+	})
+}
+
+// MakeLLMResponseEventWithMeta constructs an immutable llm_response event with explicit step/attempt and tier metadata.
+func MakeLLMResponseEventWithMeta(trajID, runID string, gen, iteration int, phase, stepID string, attempt int, payload LLMResponsePayload) (*Event, error) {
 	if gen <= 0 {
 		gen = 1
 	}
 	if phase == "" {
 		phase = "loop"
 	}
-	payload := LLMResponsePayload{
-		Content:          content,
-		ReasoningContent: reasoning,
-		ToolCalls:        toolCalls,
+	if attempt <= 0 {
+		attempt = 1
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -110,12 +122,158 @@ func MakeLLMResponseEvent(trajID, runID string, gen, iteration int, phase string
 		Generation:   gen,
 		Iteration:    iteration,
 		Phase:        phase,
-		StepID:       "",
-		Attempt:      1,
-		EventType:    "llm_response",
+		StepID:       stepID,
+		Attempt:      attempt,
+		EventType:    EventTypeLLMResponse,
 		Payload:      payloadBytes,
 		CreatedAt:    time.Now().UTC(),
 	}, nil
+}
+
+// MakeModelRouteEvent constructs an immutable model_route outbox event with a deterministic,
+// collision-free step_id scoped to (phase, attempt, dispatch_seq).
+func MakeModelRouteEvent(trajID, runID string, gen, iteration int, payload ModelRoutePayload) (*Event, error) {
+	if payload.DispatchSeq <= 0 {
+		return nil, fmt.Errorf("model_route dispatch_seq must be positive, got %d", payload.DispatchSeq)
+	}
+	if gen <= 0 {
+		gen = 1
+	}
+	phase := strings.TrimSpace(payload.Phase)
+	if phase == "" {
+		phase = "loop"
+	}
+	payload.Phase = phase
+	attempt := payload.Attempt
+	if attempt <= 0 {
+		attempt = 1
+	}
+	payload.Attempt = attempt
+
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal model_route payload: %w", err)
+	}
+	stepID := fmt.Sprintf("route_%s_a%d_seq%d", phase, attempt, payload.DispatchSeq)
+	return &Event{
+		ID:           newEventID(),
+		TrajectoryID: trajID,
+		RunID:        runID,
+		Generation:   gen,
+		Iteration:    iteration,
+		Phase:        phase,
+		StepID:       stepID,
+		Attempt:      attempt,
+		EventType:    EventTypeModelRoute,
+		Payload:      payloadBytes,
+		CreatedAt:    time.Now().UTC(),
+	}, nil
+}
+
+// ActorResponseMeta pairs a recorded llm_response payload with its phase and timestamp for materialization.
+type ActorResponseMeta struct {
+	Phase     string
+	CreatedAt time.Time
+	Payload   LLMResponsePayload
+}
+
+// ApplyRoutingProjection materializes routing audit fields onto traj from immutable route and response events.
+// It resets all derived routing fields first so repeated invocations are idempotent.
+// allRoutes contains events from ALL generations (for contamination auditing); terminalResponses is scoped
+// to the terminal generation for strict response-only final_* attribution.
+func ApplyRoutingProjection(traj *Trajectory, allRoutes []ModelRoutePayload, _ []ModelRoutePayload, terminalResponses []ActorResponseMeta) {
+	if traj == nil {
+		return
+	}
+	traj.InitialTier = ""
+	traj.FinalTier = ""
+	traj.FinalModel = ""
+	traj.FinalAdapterID = ""
+	traj.EscalationCount = 0
+	traj.EscalationReason = ""
+	traj.EscalationBlocked = false
+	traj.RoutingHistory = nil
+
+	if len(allRoutes) > 0 {
+		sorted := make([]ModelRoutePayload, len(allRoutes))
+		copy(sorted, allRoutes)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			return sorted[i].DispatchSeq < sorted[j].DispatchSeq
+		})
+		traj.RoutingHistory = sorted
+
+		for _, r := range sorted {
+			if !strings.EqualFold(r.Phase, "compaction") && r.SelectedTier != "" {
+				traj.InitialTier = r.SelectedTier
+				break
+			}
+		}
+
+		for _, r := range sorted {
+			if r.TargetTier == "tier2" && (r.Outcome == "denied" || r.Outcome == "unavailable") {
+				traj.EscalationBlocked = true
+			}
+			if r.FromTier == "tier1" && r.SelectedTier == "tier2" {
+				traj.EscalationCount++
+				if traj.EscalationReason == "" {
+					traj.EscalationReason = r.Reason
+				}
+			}
+		}
+	}
+
+	// Derive final_* strictly from the latest qualifying non-compaction actor response in the terminal generation,
+	// ordered by dispatch_seq (never falling back to routes without an actor response).
+	var bestResp *ActorResponseMeta
+	for i := range terminalResponses {
+		ar := &terminalResponses[i]
+		if strings.EqualFold(ar.Phase, "compaction") {
+			continue
+		}
+		if ar.Payload.Tier == "" && ar.Payload.Model == "" && ar.Payload.AdapterID == "" {
+			continue
+		}
+		if bestResp == nil {
+			bestResp = ar
+			continue
+		}
+		if ar.Payload.DispatchSeq > 0 && bestResp.Payload.DispatchSeq > 0 {
+			if ar.Payload.DispatchSeq >= bestResp.Payload.DispatchSeq {
+				bestResp = ar
+			}
+			continue
+		}
+		if ar.Payload.DispatchSeq > 0 && bestResp.Payload.DispatchSeq == 0 {
+			bestResp = ar
+			continue
+		}
+		if ar.Payload.DispatchSeq == 0 && bestResp.Payload.DispatchSeq == 0 {
+			if !ar.CreatedAt.IsZero() && !bestResp.CreatedAt.IsZero() {
+				if !ar.CreatedAt.Before(bestResp.CreatedAt) {
+					bestResp = ar
+				}
+			} else {
+				bestResp = ar
+			}
+		}
+	}
+	if bestResp != nil {
+		traj.FinalTier = bestResp.Payload.Tier
+		traj.FinalModel = bestResp.Payload.Model
+		traj.FinalAdapterID = bestResp.Payload.AdapterID
+	}
+
+	if traj.InitialTier == "" {
+		for _, ar := range terminalResponses {
+			if strings.EqualFold(ar.Phase, "compaction") {
+				continue
+			}
+			if ar.Payload.Tier != "" {
+				traj.InitialTier = ar.Payload.Tier
+				break
+			}
+		}
+	}
 }
 
 // MakeTurnTerminalEvent constructs an immutable turn_terminal outbox event.
@@ -252,6 +410,22 @@ func DerivePrivacyLevel(isDM bool, userInput, taskState string, activeSkills []s
 		}
 	}
 	return "public", true
+}
+
+// BuildTrajectoryProjectionWithRouting constructs a canonical Trajectory and materializes routing audit fields.
+func BuildTrajectoryProjectionWithRouting(
+	start TurnStartPayload,
+	terminal TurnTerminalPayload,
+	steps []Step,
+	finalOutput string,
+	delay time.Duration,
+	allRoutes []ModelRoutePayload,
+	terminalGenRoutes []ModelRoutePayload,
+	terminalResponses []ActorResponseMeta,
+) *Trajectory {
+	traj := BuildTrajectoryProjection(start, terminal, steps, finalOutput, delay)
+	ApplyRoutingProjection(traj, allRoutes, terminalGenRoutes, terminalResponses)
+	return traj
 }
 
 // BuildTrajectoryProjection constructs a canonical Trajectory record from turn start, terminal payload, and steps.
