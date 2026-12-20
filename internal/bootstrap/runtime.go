@@ -33,6 +33,8 @@ import (
 // Options configures runtime initialization and optional subsystem overrides.
 type Options struct {
 	LLMClient       *llm.Client
+	TeacherClient   *llm.Client
+	LLMRouter       *llm.Router
 	SystemOneClient *llm.SystemOneClient
 	HTTPClient      *http.Client
 	SessionLocker   *agent.SessionLocker
@@ -46,6 +48,7 @@ type Runtime struct {
 	Config           *config.Config
 	HTTPClient       *http.Client
 	LLMClient        *llm.Client
+	LLMRouter        *llm.Router
 	SystemOneClient  *llm.SystemOneClient
 	MemoryManager    *memory.Manager
 	StoreProvider    *agentstore.MemoryStoreProvider
@@ -184,8 +187,24 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 
 	var fsmEngine *fsm.Engine
 	var agentEngine *agent.Engine
+	llmRouter := opts.LLMRouter
 
 	if llmClient != nil {
+		if llmRouter == nil {
+			var rErr error
+			if opts.TeacherClient != nil {
+				llmRouter, rErr = llm.NewRouter(cfg, llmClient, opts.TeacherClient)
+			} else {
+				llmRouter, rErr = llm.NewRouterFromConfig(cfg, llmClient, httpClient)
+			}
+			if rErr != nil {
+				if sandboxManager != nil {
+					_ = sandboxManager.Close()
+				}
+				_ = memoryManager.Close()
+				return nil, fmt.Errorf("failed to initialize LLM router: %w", rErr)
+			}
+		}
 		fsmOpts := []fsm.EngineOption{
 			fsm.WithDefaultModel(cfg.OpenAIModel),
 			fsm.WithPollInterval(2 * time.Second),
@@ -238,7 +257,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 				}),
 			)
 		}
-		fsmEngine = fsm.NewEngine(storeProvider, llmClient, toolsRegistry, fsmOpts...)
+		fsmEngine = fsm.NewEngine(storeProvider, llmRouter, toolsRegistry, fsmOpts...)
 
 		var err error
 		agentEngine, err = agent.NewEngine(agent.Dependencies{
@@ -247,7 +266,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 				MaxIterations: cfg.TownhallToolMaxIterations,
 				LockTimeout:   30 * time.Second,
 			},
-			LLMClient:          llmClient,
+			LLMClient:          llmRouter,
 			FSMEngine:          fsmEngine,
 			SessionLocker:      sessionLocker,
 			Frontends:          opts.Frontends,
@@ -327,6 +346,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 		Config:           cfg,
 		HTTPClient:       httpClient,
 		LLMClient:        llmClient,
+		LLMRouter:        llmRouter,
 		SystemOneClient:  systemOneClient,
 		MemoryManager:    memoryManager,
 		StoreProvider:    storeProvider,

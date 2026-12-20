@@ -32,14 +32,14 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Run `make check`
 
 ## Step 3 (`llm-router-and-privacy-gate`): `llm.Router`, Override Precedence & Privacy Evaluator
-- [ ] Implement `internal/llm/router.go`
-  - [ ] Define `RoutedClient` (`CreateRoutedChatCompletion(ctx, req, RouteRequest) (*openai.ChatCompletionResponse, RouteDecision, error)`) and typed errors (`ErrRouteDenied`, `ErrTeacherUnavailable`, `ErrExhaustedRetryableProvider`)
-  - [ ] Wrap `primary *llm.Client` and optional `teacher *llm.Client` without embedding `*llm.Client`; perform one logical dispatch per call, rewrite `req.Model` on teacher dispatch, and always return populated `RouteDecision`
-  - [ ] Implement the exact override precedence matrix (`off` / `explicit` / `auto` × no override/`auto` / `tier1` / `tier2`) and privacy evaluator
-  - [ ] Implement `fsm.LLMClient` and `agent.LLMClient` compatibility methods (defaulting legacy unrouted calls to primary-only) plus `GenerateRoutedChatResponseWithToolLoop` for `agent.Engine` volatile loops
-- [ ] Wire `Runtime.LLMRouter *llm.Router` alongside `Runtime.LLMClient *llm.Client` in `internal/bootstrap/runtime.go`, injecting the router into `fsm.NewEngine` and `agent.NewEngine` while leaving embeddings and `sleep.NewLLMProposer` isolated
-- [ ] Write unit tests (`internal/llm/router_test.go`, `internal/bootstrap/runtime_test.go`) covering the full precedence matrix, privacy allow/deny cases, `req.Model` rewriting, typed errors, unrouted primary-only fallback, and routed volatile tool loops
-- [ ] Run `make check`
+- [x] Implement `internal/llm/router.go`
+  - [x] Define `RoutedClient` (`CreateRoutedChatCompletion(ctx, req, RouteRequest) (*openai.ChatCompletionResponse, RouteDecision, error)`) and typed errors (`ErrRouteDenied`, `ErrTeacherUnavailable`, `ErrExhaustedRetryableProvider`)
+  - [x] Wrap `primary *llm.Client` and optional `teacher *llm.Client` without embedding `*llm.Client`; perform one logical dispatch per call, rewrite `req.Model` on teacher dispatch, and always return populated `RouteDecision`
+  - [x] Implement the exact override precedence matrix (`off` / `explicit` / `auto` × no override/`auto` / `tier1` / `tier2`) and privacy evaluator
+  - [x] Implement `fsm.LLMClient` and `agent.LLMClient` compatibility methods (defaulting legacy unrouted calls to primary-only) plus `GenerateRoutedChatResponseWithToolLoop` for `agent.Engine` volatile loops
+- [x] Wire `Runtime.LLMRouter *llm.Router` alongside `Runtime.LLMClient *llm.Client` in `internal/bootstrap/runtime.go`, injecting the router into `fsm.NewEngine` and `agent.NewEngine` while leaving embeddings and `sleep.NewLLMProposer` isolated
+- [x] Write unit tests (`internal/llm/router_test.go`, `internal/bootstrap/runtime_test.go`) covering the full precedence matrix, privacy allow/deny cases, `req.Model` rewriting, typed errors, unrouted primary-only fallback, and routed volatile tool loops
+- [x] Run `make check`
 
 ## Step 4 (`trajectory-routing-telemetry`): Immutable `model_route` Events & Materialization
 - [ ] Extend `internal/trajectory/models.go` and `internal/trajectory/recorder.go`
