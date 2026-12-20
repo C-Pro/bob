@@ -102,6 +102,7 @@ type CompactionProbeInput struct {
 	ActiveSkills     []string
 	ActiveMemories   []string
 	PromotedItems    []PromotedContextSummary
+	OnRoute          func(attempt int, dec llm.RouteDecision)
 }
 
 // CompactionDecider evaluates the SelfCompact rubric and optionally produces a CompactedTaskState.
@@ -764,11 +765,29 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 		},
 	}
 
-	resp, err := client.CreateChatCompletion(ctx, req)
+	callCompaction := func(callCtx context.Context, attempt int, r openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+		if routed, ok := client.(llm.RoutedClient); ok {
+			resp, dec, err := routed.CreateRoutedChatCompletion(callCtx, r, llm.RouteRequest{
+				RequestedTier: llm.TierPrimary,
+				ActiveTier:    llm.TierPrimary,
+				TargetTier:    llm.TierPrimary,
+				Phase:         "compaction",
+				Reason:        "compaction_pinned_tier1",
+				IsCompaction:  true,
+			})
+			if input.OnRoute != nil {
+				input.OnRoute(attempt, dec)
+			}
+			return resp, err
+		}
+		return client.CreateChatCompletion(callCtx, r)
+	}
+
+	resp, err := callCompaction(ctx, 1, req)
 	if err != nil && isUnsupportedReasoningEffortError(err) {
 		slog.Debug("compaction backend rejected reasoning_effort=none; retrying without reasoning_effort", "model", input.Model, "error", err)
 		req.ReasoningEffort = ""
-		resp, err = client.CreateChatCompletion(llm.WithSkipReasoningBudget(ctx), req)
+		resp, err = callCompaction(llm.WithSkipReasoningBudget(ctx), 2, req)
 	}
 	if err != nil {
 		return nil, err
@@ -1388,6 +1407,20 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 		StepsToCompact:   stepsToCompact,
 		TailSteps:        tailSteps,
 		OriginalUserGoal: originalGoal,
+		OnRoute: func(attempt int, dec llm.RouteDecision) {
+			if store == nil {
+				return
+			}
+			seqCtx := ctx
+			var cancel context.CancelFunc
+			if ctx.Err() != nil {
+				seqCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+			}
+			if seq, seqErr := store.NextDispatchSeq(seqCtx, run.ID); seqErr == nil {
+				recordModelRoute(seqCtx, store, run, "compaction", attempt, seq, dec)
+			}
+		},
 		ActiveBytes:      activeBytes,
 		ActiveSkills:     activeSkills,
 		ActiveMemories:   activeMemories,

@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"bob/internal/agentapi"
+	"bob/internal/llm"
 	"bob/internal/tools"
-	"bob/internal/trajectory"
 
 	openai "github.com/sashabaranov/go-openai"
 )
@@ -343,7 +343,8 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		Tools:    tools,
 	}
 
-	resp, err := r.requestAssistantTurn(ctx, req)
+	dispatchRes, err := r.requestRoutedAssistantTurn(ctx, run, store, req, "loop")
+	resp := dispatchRes.resp
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -371,9 +372,7 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 		assistantMsg.Content = assistantMsg.Refusal
 	}
 
-	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "loop", assistantMsg.Content, assistantMsg.ReasoningContent, assistantMsg.ToolCalls); evErr == nil {
-		_ = store.RecordEvent(ctx, ev)
-	}
+	recordLLMResponseEvent(ctx, store, run, "loop", assistantMsg, assistantMsg.ToolCalls, dispatchRes)
 
 	// If model requested tool calls, enforce strict tool authority
 	if len(assistantMsg.ToolCalls) > 0 {
@@ -433,43 +432,6 @@ func (r *ToolLoopRunner) handleLLMRequest(ctx context.Context, run *FSMRun, stor
 	run.Iteration++
 	run.CurrentState = StatePrepareSteps
 	return store.UpdateRun(ctx, run)
-}
-
-func (r *ToolLoopRunner) requestAssistantTurn(ctx context.Context, req openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	resp, err := r.llmClient.CreateChatCompletion(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, errors.New("llm returned no response")
-	}
-	if len(resp.Choices) == 0 {
-		return resp, nil
-	}
-
-	retryHint := assistantTurnRetryHint(resp.Choices[0].Message, req.Tools)
-	if retryHint == "" {
-		return resp, nil
-	}
-
-	retryMessages := append([]openai.ChatCompletionMessage(nil), req.Messages...)
-	req.Messages = append(retryMessages, openai.ChatCompletionMessage{
-		Role: openai.ChatMessageRoleUser, Content: retryHint,
-	})
-	resp, err = r.llmClient.CreateChatCompletion(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, errors.New("llm returned no response")
-	}
-	if len(resp.Choices) == 0 {
-		return resp, nil
-	}
-	if assistantTurnRetryHint(resp.Choices[0].Message, req.Tools) != "" {
-		return nil, errors.New("llm returned another empty or malformed response after retry")
-	}
-	return resp, nil
 }
 
 func assistantTurnRetryHint(msg openai.ChatCompletionMessage, schemas []openai.Tool) string {
@@ -590,6 +552,25 @@ func (r *ToolLoopRunner) handlePrepareSteps(ctx context.Context, run *FSMRun, st
 	}
 	if err != nil {
 		return err
+	}
+	if verdict.Action == LoopActionForceSynthesis {
+		if router := r.routerClient(); router != nil && router.EscalateOnStall() && run.Iteration < run.MaxIterations {
+			escalated, escErr := r.tryEscalateToTeacher(ctx, run, store, "loop", 1, escalationReasonStall)
+			if escErr != nil {
+				return escErr
+			}
+			if escalated {
+				slog.Warn("loop guard detected stuck loop; escalating next turn to tier2 with blocked calls", "run_id", run.ID, "reason", verdict.Reason)
+				verdict.Action = LoopActionIntercept
+				if verdict.NoticeByCall == nil {
+					verdict.NoticeByCall = make(map[int]string, len(lastMsg.ToolCalls))
+				}
+				notice := "Loop guard intercepted these repeated tool calls and escalated to the Tier 2 model. Do not repeat the same calls; choose a different approach or conclude."
+				for i := range lastMsg.ToolCalls {
+					verdict.NoticeByCall[i] = notice
+				}
+			}
+		}
 	}
 	if verdict.Action == LoopActionForceSynthesis {
 		slog.Warn("loop guard detected stuck loop; forcing synthesis", "run_id", run.ID, "reason", verdict.Reason)
@@ -747,6 +728,22 @@ func (r *ToolLoopRunner) handleExecuteSteps(ctx context.Context, run *FSMRun, st
 
 	for _, s := range stepPtrs {
 		slog.Info("fsm step finished", "tool", s.ToolName, "status", s.Status, "run_id", run.ID)
+		if s.Status == StepStatusCompleted || s.Status == StepStatusFailed || s.Status == StepStatusTimedOut {
+			var resPtr *agentapi.ToolResult
+			if s.Status == StepStatusCompleted {
+				if decoded, decErr := DecodeStoredToolResult(s.ResultJSON); decErr == nil {
+					resPtr = &decoded
+				}
+			}
+			if ToolResultMayIntroducePrivateData(s.ToolName, resPtr) {
+				run.PrivacySensitivity = llm.SensitivityPrivate
+			}
+		}
+	}
+	if run.PrivacySensitivity != llm.SensitivityPrivate {
+		if fresh, getErr := store.GetRun(ctx, run.ID); getErr == nil && fresh.PrivacySensitivity == llm.SensitivityPrivate {
+			run.PrivacySensitivity = llm.SensitivityPrivate
+		}
 	}
 
 	for _, s := range stepPtrs {
@@ -805,7 +802,8 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 		Tools:    nil,
 	}
 
-	resp, err := r.requestAssistantTurn(ctx, req)
+	dispatchRes, err := r.requestRoutedAssistantTurn(ctx, run, store, req, "synthesis")
+	resp := dispatchRes.resp
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -834,9 +832,7 @@ func (r *ToolLoopRunner) handleSynthesis(ctx context.Context, run *FSMRun, store
 		finalMsg.Content = finalMsg.Refusal
 	}
 
-	if ev, evErr := trajectory.MakeLLMResponseEvent(run.ID, run.ID, 1, run.Iteration, "synthesis", finalMsg.Content, finalMsg.ReasoningContent, nil); evErr == nil {
-		_ = store.RecordEvent(ctx, ev)
-	}
+	recordLLMResponseEvent(ctx, store, run, "synthesis", finalMsg, nil, dispatchRes)
 
 	baseMessages, err := DecodeMessages(run.ContextJSON)
 	if err != nil {

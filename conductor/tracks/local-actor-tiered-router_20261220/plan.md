@@ -54,21 +54,21 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Run `make check`
 
 ## Step 5 (`fsm-durable-routing-and-escalation`): FSM Schema v5, Privacy Monotonicity & Bounded Escalation
-- [ ] Add typed routing intent fields (`RequestedTier`, `CLIExplicitTier2`) on `agentapi.RunDescriptor` (`internal/agentapi/session.go`, `internal/agentapi/turn.go`) — never read from untrusted chat/tool/model metadata
-- [ ] Bump FSM `SchemaVersion` to `5` in `internal/fsm/schema.go` with idempotent migrations on `fsm_runs`: `requested_tier`, `active_tier`, `escalation_count`, `escalation_reason`, `privacy_sensitivity` (default `'unknown'`), `authorized_teacher_origin`
-  - [ ] Update fresh DDL, column detection, all `CreateRun`/`UpdateRun`/`scanRun` paths in `internal/fsm/store.go`, and migration fixtures (including partially upgraded DBs)
-- [ ] Implement monotonic mid-turn privacy sensitivity & fail-closed recovery in `internal/fsm` and `internal/agent`
-  - [ ] Promote to `private` atomically with tool-result/context persistence for private memories, DM skills, attachments, workspace/sandbox outputs, or unclassified tool outputs
-  - [ ] Preserve sensitivity across compaction & recovery; deserialize legacy missing metadata as `'unknown'`; keep legacy recovered runs primary-only; fail closed on recovery if `authorized_teacher_origin` changed
-  - [ ] Recheck privacy before every Tier 2 dispatch (including repair retries and synthesis), blocking cloud transmission and resuming locally when feasible
-  - [ ] Block `ErrRouteDenied` from falling back into generic volatile replay in `internal/agent/engine.go`, preserving `escalation_count` and authorization boundaries
-- [ ] Implement bounded single automatic escalation (`router.mode=auto`, max `1` per run, sticky across eligible actor/synthesis calls, compaction pinned to primary)
-  - [ ] Persist escalated state before dispatch
-  - [ ] Trigger on: (1) exhausted retryable Tier 1 failures (HTTP `429`, `5xx`, transport errors, per-request timeout with remaining deadline), (2) repeated empty/zero-choice/malformed tool-call output after repair attempt (`internal/fsm/tool_loop.go:438-473`, handling `Client.CreateChatCompletion`'s zero-choice error), (3) optional confirmed loop-guard stall when `router.escalate_on_stall=true` (without unblocking prohibited calls or resetting iteration limits)
-  - [ ] Never escalate `context.Canceled`/overall deadline, non-`429` `4xx`, explicit refusals, or exhausted iteration limits
-  - [ ] Emit immutable `model_route` events and tier-annotated `llm_response` events on every actor, synthesis, and volatile dispatch
-- [ ] Write integration tests (`internal/fsm/`, `internal/agent/`) covering Schema v4→v5 + partial migration, legacy `'unknown'` recovery, changed-origin fail-closed recovery, atomic mid-turn private tool promotion, single-escalation stickiness without duplicate tool execution, and `429` vs `401` vs refusal classification
-- [ ] Run `make check`
+- [x] Add typed routing intent fields (`RequestedTier`, `CLIExplicitTier2`) on `agentapi.RunDescriptor` (`internal/agentapi/session.go`, `internal/agentapi/turn.go`) — never read from untrusted chat/tool/model metadata
+- [x] Bump FSM `SchemaVersion` to `5` in `internal/fsm/schema.go` with idempotent migrations on `fsm_runs`: `requested_tier`, `active_tier`, `escalation_count`, `escalation_reason`, `privacy_sensitivity` (default `'unknown'`), `authorized_teacher_origin`
+  - [x] Update fresh DDL, column detection, all `CreateRun`/`UpdateRun`/`scanRun` paths in `internal/fsm/store.go`, and migration fixtures (including partially upgraded DBs)
+- [x] Implement monotonic mid-turn privacy sensitivity & fail-closed recovery in `internal/fsm` and `internal/agent`
+  - [x] Promote to `private` atomically with tool-result/context persistence for private memories, DM skills, attachments, workspace/sandbox outputs, or unclassified tool outputs
+  - [x] Preserve sensitivity across compaction & recovery; deserialize legacy missing metadata as `'unknown'`; keep legacy recovered runs primary-only; fail closed on recovery if `authorized_teacher_origin` changed
+  - [x] Recheck privacy before every Tier 2 dispatch (including repair retries and synthesis), blocking cloud transmission and resuming locally when feasible
+  - [x] Block `ErrRouteDenied` from falling back into generic volatile replay in `internal/agent/engine.go`, preserving `escalation_count` and authorization boundaries
+- [x] Implement bounded single automatic escalation (`router.mode=auto`, max `1` per run, sticky across eligible actor/synthesis calls, compaction pinned to primary)
+  - [x] Persist escalated state before dispatch
+  - [x] Trigger on: (1) exhausted retryable Tier 1 failures (HTTP `429`, `5xx`, transport errors, per-request timeout with remaining deadline), (2) repeated empty/zero-choice/malformed tool-call output after repair attempt (`internal/fsm/tool_loop.go:438-473`, handling `Client.CreateChatCompletion`'s zero-choice error), (3) optional confirmed loop-guard stall when `router.escalate_on_stall=true` (without unblocking prohibited calls or resetting iteration limits)
+  - [x] Never escalate `context.Canceled`/overall deadline, non-`429` `4xx`, explicit refusals, or exhausted iteration limits
+  - [x] Emit immutable `model_route` events and tier-annotated `llm_response` events on every actor, synthesis, and volatile dispatch
+- [x] Write integration tests (`internal/fsm/`, `internal/agent/`) covering Schema v4→v5 + partial migration, legacy `'unknown'` recovery, changed-origin fail-closed recovery, atomic mid-turn private tool promotion, single-escalation stickiness without duplicate tool execution, and `429` vs `401` vs refusal classification
+- [x] Run `make check`
 
 ## Step 6 (`cli-eval-harness-and-docs`): CLI `--tier`, Eval Harness Hardening, Baseline Evidence & Docs
 - [ ] Add `--tier auto|tier1|tier2` to `cmd/bob/main.go` and thread into `internal/cli/runner.go` with prominent privacy warning in `--tier` help text for `tier2`

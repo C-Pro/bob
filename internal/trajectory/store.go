@@ -1316,6 +1316,20 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 	})
 }
 
+// NextDispatchSeq returns the next monotonic positive dispatch_seq for model_route events on runID.
+func (s *SQLiteStore) NextDispatchSeq(ctx context.Context, runID string) (int, error) {
+	var maxSeq int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(CAST(json_extract(payload, '$.dispatch_seq') AS INTEGER)), 0)
+		FROM agent_trajectory_events
+		WHERE run_id = ? AND event_type = ?
+	`, runID, EventTypeModelRoute).Scan(&maxSeq)
+	if err != nil {
+		return 0, fmt.Errorf("failed to query next dispatch_seq for run %s: %w", runID, err)
+	}
+	return maxSeq + 1, nil
+}
+
 // withRetryTx executes fn within an explicit SQLite transaction, retrying on busy/locked errors.
 func (s *SQLiteStore) withRetryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	var err error

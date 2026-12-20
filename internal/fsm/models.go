@@ -98,10 +98,16 @@ type FSMRun struct {
 	ResultJSON          string `json:"result_json"`
 	ErrorText        string                 `json:"error_text"`
 	ResumeAt         *int64                 `json:"resume_at"` // Unix timestamp in seconds; nil if not waiting
-	Version          int                    `json:"version"`
-	SourceMessageSeq *int64                 `json:"source_message_seq,omitempty"`
-	CreatedAt        int64                  `json:"created_at"`
-	UpdatedAt        int64                  `json:"updated_at"`
+	Version                 int    `json:"version"`
+	SourceMessageSeq        *int64 `json:"source_message_seq,omitempty"`
+	RequestedTier           string `json:"requested_tier,omitempty"`
+	ActiveTier              string `json:"active_tier,omitempty"`
+	EscalationCount         int    `json:"escalation_count,omitempty"`
+	EscalationReason        string `json:"escalation_reason,omitempty"`
+	PrivacySensitivity      string `json:"privacy_sensitivity,omitempty"`
+	AuthorizedTeacherOrigin string `json:"authorized_teacher_origin,omitempty"`
+	CreatedAt               int64  `json:"created_at"`
+	UpdatedAt               int64  `json:"updated_at"`
 
 	// Unexported fields tracking database synchronization to avoid unnecessary rewrites of context_json.
 	lastSavedContextJSON string

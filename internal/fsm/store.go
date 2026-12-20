@@ -57,6 +57,9 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 	if run.CurrentState == "" {
 		run.CurrentState = StateInit
 	}
+	if run.PrivacySensitivity == "" {
+		run.PrivacySensitivity = "unknown"
+	}
 
 	isDMInt := 0
 	if run.IsDM {
@@ -68,8 +71,10 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 			id, chat_id, user_id, is_dm, frontend_id, scope_id, model, execution_kind,
 			fsm_type, status, current_state,
 			iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
-			error_text, resume_at, version, source_message_seq, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			error_text, resume_at, version, source_message_seq,
+			requested_tier, active_tier, escalation_count, escalation_reason, privacy_sensitivity, authorized_teacher_origin,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	var resumeAt sql.NullInt64
@@ -85,7 +90,9 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 		run.ID, run.ChatID, run.UserID, isDMInt, run.FrontendID, run.ScopeID, run.Model, string(run.ExecutionKind),
 		string(run.FSMType), string(run.Status), string(run.CurrentState),
 		run.Iteration, run.MaxIterations, run.WaitCycles, run.ContextJSON, run.PromotedContextJSON, run.ResultJSON,
-		run.ErrorText, resumeAt, run.Version, sourceMsgSeq, run.CreatedAt, run.UpdatedAt,
+		run.ErrorText, resumeAt, run.Version, sourceMsgSeq,
+		run.RequestedTier, run.ActiveTier, run.EscalationCount, run.EscalationReason, run.PrivacySensitivity, run.AuthorizedTeacherOrigin,
+		run.CreatedAt, run.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to insert fsm_run %s: %w", run.ID, err)
@@ -102,7 +109,9 @@ type rowScanner interface {
 const runSelectColumns = `id, chat_id, user_id, is_dm, frontend_id, scope_id, model, execution_kind,
        fsm_type, status, current_state,
        iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
-       error_text, resume_at, version, source_message_seq, created_at, updated_at`
+       error_text, resume_at, version, source_message_seq,
+       requested_tier, active_tier, escalation_count, escalation_reason, privacy_sensitivity, authorized_teacher_origin,
+       created_at, updated_at`
 
 func scanRun(scanner rowScanner) (*FSMRun, error) {
 	var run FSMRun
@@ -112,13 +121,16 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	var resumeAt sql.NullInt64
 	var sourceMsgSeq sql.NullInt64
 	var promotedContextJSON, resultJSON, errorText sql.NullString
+	var requestedTier, activeTier, escalationReason, privacySensitivity, authorizedTeacherOrigin sql.NullString
 
 	err := scanner.Scan(
 		&run.ID, &run.ChatID, &run.UserID, &isDMInt,
 		&run.FrontendID, &run.ScopeID, &run.Model, &executionKind,
 		&fsmType, &status, &currentState,
 		&run.Iteration, &run.MaxIterations, &run.WaitCycles, &run.ContextJSON, &promotedContextJSON, &resultJSON,
-		&errorText, &resumeAt, &run.Version, &sourceMsgSeq, &run.CreatedAt, &run.UpdatedAt,
+		&errorText, &resumeAt, &run.Version, &sourceMsgSeq,
+		&requestedTier, &activeTier, &run.EscalationCount, &escalationReason, &privacySensitivity, &authorizedTeacherOrigin,
+		&run.CreatedAt, &run.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -145,6 +157,24 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	if sourceMsgSeq.Valid {
 		val := sourceMsgSeq.Int64
 		run.SourceMessageSeq = &val
+	}
+	if requestedTier.Valid {
+		run.RequestedTier = requestedTier.String
+	}
+	if activeTier.Valid {
+		run.ActiveTier = activeTier.String
+	}
+	if escalationReason.Valid {
+		run.EscalationReason = escalationReason.String
+	}
+	// Legacy or missing privacy metadata MUST deserialize as "unknown", never "public".
+	if privacySensitivity.Valid && privacySensitivity.String != "" {
+		run.PrivacySensitivity = privacySensitivity.String
+	} else {
+		run.PrivacySensitivity = "unknown"
+	}
+	if authorizedTeacherOrigin.Valid {
+		run.AuthorizedTeacherOrigin = authorizedTeacherOrigin.String
 	}
 	run.MarkContextSynced()
 
@@ -193,28 +223,44 @@ func (s *Store) UpdateRunState(ctx context.Context, run *FSMRun) error {
 	isDirty := run.IsContextDirty()
 	var res sql.Result
 	var err error
+	privacy := run.PrivacySensitivity
+	if privacy == "" {
+		privacy = "unknown"
+	}
 
 	if isDirty {
 		query := `
 			UPDATE fsm_runs
 			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?, context_json = ?, promoted_context_json = ?,
-			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?, version = ?, updated_at = ?
+			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?,
+			    requested_tier = ?, active_tier = ?, escalation_count = ?, escalation_reason = ?,
+			    privacy_sensitivity = CASE WHEN privacy_sensitivity = 'private' THEN 'private' WHEN privacy_sensitivity = 'unknown' AND ? = 'public' THEN 'unknown' ELSE ? END,
+			    authorized_teacher_origin = ?,
+			    version = ?, updated_at = ?
 			WHERE id = ? AND version = ?
 		`
 		res, err = s.db.ExecContext(ctx, query,
 			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles, run.ContextJSON, run.PromotedContextJSON,
-			run.ResultJSON, run.ErrorText, resumeAt, isDMInt, newVersion, now, run.ID, oldVersion,
+			run.ResultJSON, run.ErrorText, resumeAt, isDMInt,
+			run.RequestedTier, run.ActiveTier, run.EscalationCount, run.EscalationReason, privacy, privacy, run.AuthorizedTeacherOrigin,
+			newVersion, now, run.ID, oldVersion,
 		)
 	} else {
 		query := `
 			UPDATE fsm_runs
 			SET status = ?, current_state = ?, iteration = ?, wait_cycles = ?, promoted_context_json = ?,
-			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?, version = ?, updated_at = ?
+			    result_json = ?, error_text = ?, resume_at = ?, is_dm = ?,
+			    requested_tier = ?, active_tier = ?, escalation_count = ?, escalation_reason = ?,
+			    privacy_sensitivity = CASE WHEN privacy_sensitivity = 'private' THEN 'private' WHEN privacy_sensitivity = 'unknown' AND ? = 'public' THEN 'unknown' ELSE ? END,
+			    authorized_teacher_origin = ?,
+			    version = ?, updated_at = ?
 			WHERE id = ? AND version = ?
 		`
 		res, err = s.db.ExecContext(ctx, query,
 			string(run.Status), string(run.CurrentState), run.Iteration, run.WaitCycles, run.PromotedContextJSON,
-			run.ResultJSON, run.ErrorText, resumeAt, isDMInt, newVersion, now, run.ID, oldVersion,
+			run.ResultJSON, run.ErrorText, resumeAt, isDMInt,
+			run.RequestedTier, run.ActiveTier, run.EscalationCount, run.EscalationReason, privacy, privacy, run.AuthorizedTeacherOrigin,
+			newVersion, now, run.ID, oldVersion,
 		)
 	}
 	if err != nil {
@@ -561,6 +607,12 @@ func (s *Store) UpdateStepTx(ctx context.Context, tx *sql.Tx, step *FSMStep) err
 
 // UpdateStepWithEvent updates a step and atomically logs an outbox event in the same transaction.
 func (s *Store) UpdateStepWithEvent(ctx context.Context, step *FSMStep, event *trajectory.Event) error {
+	return s.UpdateStepWithEventAndPrivacy(ctx, step, event, false)
+}
+
+// UpdateStepWithEventAndPrivacy updates a step, records an optional trajectory event, and optionally
+// promotes the parent run's privacy_sensitivity monotonically to 'private' in a single SQLite transaction.
+func (s *Store) UpdateStepWithEventAndPrivacy(ctx context.Context, step *FSMStep, event *trajectory.Event, promotePrivate bool) error {
 	if step == nil {
 		return fmt.Errorf("step cannot be nil")
 	}
@@ -581,11 +633,50 @@ func (s *Store) UpdateStepWithEvent(ctx context.Context, step *FSMStep, event *t
 		}
 	}
 
+	if promotePrivate && step.RunID != "" {
+		now := time.Now().Unix()
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE fsm_runs
+			SET privacy_sensitivity = 'private', updated_at = ?
+			WHERE id = ? AND privacy_sensitivity != 'private'
+		`, now, step.RunID); err != nil {
+			return fmt.Errorf("failed to promote privacy sensitivity for run %s: %w", step.RunID, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit step and event tx: %w", err)
 	}
 
 	return nil
+}
+
+// NextDispatchSeq returns the next monotonic positive dispatch_seq for model_route events on runID.
+func (s *Store) NextDispatchSeq(ctx context.Context, runID string) (int, error) {
+	var maxSeq int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(CAST(json_extract(payload, '$.dispatch_seq') AS INTEGER)), 0)
+		FROM agent_trajectory_events
+		WHERE run_id = ? AND event_type = ?
+	`, runID, trajectory.EventTypeModelRoute).Scan(&maxSeq)
+	if err != nil {
+		return 0, fmt.Errorf("failed to query next dispatch_seq for run %s: %w", runID, err)
+	}
+	return maxSeq + 1, nil
+}
+
+// HasDispatchedTier reports whether any model_route event for runID has selected the given tier.
+func (s *Store) HasDispatchedTier(ctx context.Context, runID, tier string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM agent_trajectory_events
+		WHERE run_id = ? AND event_type = ? AND json_extract(payload, '$.selected_tier') = ?
+	`, runID, trajectory.EventTypeModelRoute, tier).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("failed to check dispatched tier %q for run %s: %w", tier, runID, err)
+	}
+	return count > 0, nil
 }
 
 // UpdateStep updates the execution results, attempt counter, status, and timestamps of a step.
