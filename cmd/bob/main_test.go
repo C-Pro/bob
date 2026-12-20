@@ -1141,3 +1141,112 @@ data_dir: "`+dataDir+`"
 	assert.GreaterOrEqual(t, embedCalls, 1)
 	assert.Contains(t, stdout.String(), "has been approved and activated")
 }
+
+func TestRun_CheckModels(t *testing.T) {
+	t.Run("flag mutual exclusion and smoke requirement", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, 2, run([]string{"--smoke"}, nil, &stdout, &stderr))
+		assert.Contains(t, stderr.String(), "--smoke requires --check-models")
+
+		for _, args := range [][]string{
+			{"--check-models", "-p", "hi"},
+			{"--check-models", "--sleep"},
+			{"--check-models", "--skill", "list"},
+			{"--check-models", "--memory", "list"},
+			{"--check-models", "--init-config"},
+			{"--check-models", "--purge-caches"},
+			{"--check-models", "--model", "foo"},
+			{"--check-models", "--mount", ".:ro"},
+		} {
+			stdout.Reset()
+			stderr.Reset()
+			assert.Equal(t, 2, run(args, nil, &stdout, &stderr), "args=%v", args)
+		}
+	})
+
+	t.Run("probes configured roles without leaking secrets", func(t *testing.T) {
+		primaryCalls := 0
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-35B-A3B"}]}`))
+				return
+			}
+			primaryCalls++
+			if primaryCalls == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"echo_ping","arguments":"{\"ping\":\"pong\"}"}}]}}]}`))
+		}))
+		defer primarySrv.Close()
+
+		teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"rejected secret-teacher-token"}}`))
+		}))
+		defer teacherSrv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "check.yaml")
+		cfgYAML := `
+llm:
+  base_url: "` + primarySrv.URL + `/v1"
+  model: "qwen4-35B-A3B"
+  adapter_id: "lora-v1"
+teacher:
+  base_url: "` + teacherSrv.URL + `/api/v1"
+  api_key: "secret-teacher-token"
+  model: "qwen4-teacher"
+`
+		require.NoError(t, os.WriteFile(cfgPath, []byte(cfgYAML), 0o600))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--check-models", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 0, code, stderr.String())
+		out := stdout.String()
+		assert.Contains(t, out, "[tier1]")
+		assert.Contains(t, out, "model_listed=true")
+		assert.Contains(t, out, "adapter_id=lora-v1 adapter_verified=operator_asserted")
+		assert.Contains(t, out, "[tier2]")
+		assert.Contains(t, out, "model_listed=unknown")
+		assert.NotContains(t, out, "secret-teacher-token")
+		assert.NotContains(t, stderr.String(), "secret-teacher-token")
+
+		// --smoke runs completion + echo_ping check and exits non-zero when tier2 smoke fails.
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"--check-models", "--smoke", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout.String(), "tool_call_verified=true")
+		assert.Contains(t, stdout.String(), "tool_call_verified=false")
+		assert.NotContains(t, stdout.String(), "secret-teacher-token")
+	})
+
+	t.Run("discovery-only HTTP 401 returns non-zero exit code", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("do-not-leak-key"))
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "unauth.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`
+llm:
+  base_url: "`+srv.URL+`/v1"
+  api_key: "do-not-leak-key"
+  model: "qwen4"
+`), 0o600))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--check-models", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout.String(), "reachable=true")
+		assert.Contains(t, stdout.String(), "HTTP 401")
+		assert.NotContains(t, stdout.String(), "do-not-leak-key")
+	})
+}

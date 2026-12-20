@@ -21,15 +21,15 @@ Tracks **Roadmap Phase 5 (Local Open-Weights Actor Backend & Tiered Model Router
 - [x] Run `make check`
 
 ## Step 2 (`serving-diagnostics`): Backend Probing & CLI Model Diagnostics
-- [ ] Implement `internal/llm/probe.go` (`ProbeBackend`)
-  - [ ] Append `/models` to the normalized configured API base (no hardcoded `/v1/models`), with bounded timeouts, bounded error reads, and `SameOrigin` redirect refusal
-  - [ ] Report distinct `reachable`, `model_listed` (`404`/`405`/`501` -> `unknown`), `tool_call_verified`, and `adapter_verified` (`operator_asserted` unless server-reported)
-  - [ ] Add optional synthetic `--smoke` check (minimal completion + structured tool-call schema check, zero user data)
-- [ ] Add `--check-models` and `--smoke` flags to `cmd/bob/main.go`
-  - [ ] Enforce mutual exclusion with `-p`/`--prompt`, `--sleep`, `--skill`, `--memory`, `--init-config`, `--purge-caches`; require `--check-models` for `--smoke`
-  - [ ] Print sanitized role, normalized origin, model, `adapter_id`, and probe results with zero credentials
-- [ ] Write unit tests (`internal/llm/probe_test.go`, `cmd/bob/` tests) covering versioned base URLs, `404`/`501` discovery, cross-origin redirect refusal, synthetic smoke pass/fail, and flag mutual exclusion
-- [ ] Run `make check`
+- [x] Implement `internal/llm/probe.go` (`ProbeBackend`)
+  - [x] Append `/models` to the normalized configured API base (no hardcoded `/v1/models`), with bounded timeouts, bounded error reads, and `SameOrigin` redirect refusal
+  - [x] Report distinct `reachable`, `model_listed` (`404`/`405`/`501` -> `unknown`), `tool_call_verified`, and `adapter_verified` (`operator_asserted` unless server-reported)
+  - [x] Add optional synthetic `--smoke` check (minimal completion + structured tool-call schema check, zero user data)
+- [x] Add `--check-models` and `--smoke` flags to `cmd/bob/main.go`
+  - [x] Enforce mutual exclusion with `-p`/`--prompt`, `--sleep`, `--skill`, `--memory`, `--init-config`, `--purge-caches`; require `--check-models` for `--smoke`
+  - [x] Print sanitized role, normalized origin, model, `adapter_id`, and probe results with zero credentials
+- [x] Write unit tests (`internal/llm/probe_test.go`, `cmd/bob/` tests) covering versioned base URLs, `404`/`501` discovery, cross-origin redirect refusal, synthetic smoke pass/fail, and flag mutual exclusion
+- [x] Run `make check`
 
 ## Step 3 (`llm-router-and-privacy-gate`): `llm.Router`, Override Precedence & Privacy Evaluator
 - [ ] Implement `internal/llm/router.go`

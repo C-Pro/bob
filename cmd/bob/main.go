@@ -25,6 +25,7 @@ import (
 	"bob/internal/cli"
 	"bob/internal/commands"
 	"bob/internal/config"
+	"bob/internal/llm"
 	"bob/internal/memory"
 	"bob/internal/sandbox"
 	"bob/internal/sleep"
@@ -83,6 +84,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		retryFailedVal    bool
 		skillVal          bool
 		memoryVal         bool
+		checkModelsVal    bool
+		smokeVal          bool
 	)
 
 	fs := flag.NewFlagSet("bob", flag.ContinueOnError)
@@ -114,6 +117,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	fs.BoolVar(&retryFailedVal, "retry-failed", false, "With --sleep, reset failed consolidation trajectories for retry")
 	fs.BoolVar(&skillVal, "skill", false, "Manage local CLI skills in dm_cli.db (list|show|approve|reject|disable|enable|archive|delete)")
 	fs.BoolVar(&memoryVal, "memory", false, "Manage local CLI memories in dm_cli.db (list|show|approve|reject|forget)")
+	fs.BoolVar(&checkModelsVal, "check-models", false, "Probe configured model endpoints (tier0, tier1, tier2) and print sanitized diagnostics")
+	fs.BoolVar(&smokeVal, "smoke", false, "With --check-models, run a minimal synthetic completion and structured tool-call check")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -167,8 +172,42 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			visited["skill"] = true
 		case "memory":
 			visited["memory"] = true
+		case "check-models":
+			visited["check-models"] = true
+		case "smoke":
+			visited["smoke"] = true
 		}
 	})
+
+	checkModelsMode := visited["check-models"] && checkModelsVal
+	smokeMode := visited["smoke"] && smokeVal
+	if smokeMode && !checkModelsMode {
+		_, _ = fmt.Fprintln(stderr, "Error: --smoke requires --check-models")
+		return 2
+	}
+	if checkModelsMode {
+		if (visited["purge-caches"] && purgeCachesVal) || visited["init-config"] ||
+			(visited["sleep"] && sleepVal) || (visited["skill"] && skillVal) || (visited["memory"] && memoryVal) ||
+			visited["prompt"] || (visited["dry-run"] && dryRunVal) || (visited["retry-failed"] && retryFailedVal) {
+			_, _ = fmt.Fprintln(stderr, "Error: --check-models is mutually exclusive with -p, --sleep, --skill, --memory, --init-config, and --purge-caches")
+			return 2
+		}
+		if visited["mount"] || visited["sandbox"] || visited["net"] || visited["image"] ||
+			visited["allow-domain"] || visited["extra-path"] || visited["auto-toolchains"] ||
+			visited["max-iterations"] || visited["model"] {
+			_, _ = fmt.Fprintln(stderr, "Error: --check-models cannot be combined with sandbox or model execution flags")
+			return 2
+		}
+		if len(fs.Args()) > 0 {
+			_, _ = fmt.Fprintf(stderr, "Error: unexpected argument %q\n", fs.Args()[0])
+			return 2
+		}
+		if visited["timeout"] && timeoutVal <= 0 {
+			_, _ = fmt.Fprintln(stderr, "Error: --timeout must be greater than 0")
+			return 2
+		}
+		return runCheckModelsMode(configVal, visited["config"], smokeMode, timeoutVal, stdout, stderr)
+	}
 
 	// 1. Handle --purge-caches
 	if visited["purge-caches"] && purgeCachesVal {
@@ -799,5 +838,127 @@ func runLocalManagementMode(
 		return 1
 	}
 	_, _ = fmt.Fprintln(stdout, res.Reply)
+	return 0
+}
+
+func runCheckModelsMode(configVal string, configVisited bool, smoke bool, timeout time.Duration, stdout, stderr io.Writer) int {
+	cfgPath := configVal
+	if !configVisited || cfgPath == "" {
+		defaultCfg, _, _ := config.DefaultPaths()
+		cfgPath = defaultCfg
+	}
+
+	cfg, err := config.LoadFromFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "Error: configuration file not found at %s. Run 'bob --init-config' to create one.\n", cfgPath)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "Error loading configuration: %v\n", err)
+		}
+		return 2
+	}
+	if err := cfg.ValidateCLI(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "Error: invalid configuration: %v\n", err)
+		return 2
+	}
+
+	probeTimeout := 10 * time.Second
+	if timeout > 0 && timeout < probeTimeout {
+		probeTimeout = timeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout*4)
+	defer cancel()
+
+	var results []llm.ProbeResult
+	if cfg.SystemOneEnabled() {
+		results = append(results, llm.ProbeSystemOne(ctx, cfg, nil))
+	}
+
+	primaryBase := strings.TrimSpace(cfg.OpenAIBaseURL)
+	if primaryBase == "" {
+		primaryBase = strings.TrimSpace(cfg.GeminiBaseURL)
+	}
+	primaryKey := strings.TrimSpace(cfg.OpenAIAPIKey)
+	if primaryKey == "" {
+		primaryKey = strings.TrimSpace(cfg.GeminiAPIKey)
+	}
+	extraSecrets := []string{cfg.OpenAIAPIKey, cfg.GeminiAPIKey, cfg.EmbeddingAPIKey, cfg.TeacherAPIKey, cfg.SystemOneAPIKey}
+
+	results = append(results, llm.ProbeBackend(ctx, llm.ProbeOptions{
+		Role:               "tier1",
+		BaseURL:            primaryBase,
+		APIKey:             primaryKey,
+		Model:              cfg.OpenAIModel,
+		AdapterID:          cfg.LLMAdapterID,
+		Smoke:              smoke,
+		Timeout:            probeTimeout,
+		ReasoningEffort:    cfg.LLMReasoningEffort,
+		ReasoningBudget:    cfg.LLMReasoningBudgetTokens,
+		ReasoningExplicit:  cfg.LLMReasoningBudgetExplicit,
+		ExtraRedactSecrets: extraSecrets,
+	}))
+
+	if cfg.TeacherConfigured() {
+		tc, tcErr := cfg.EffectiveTeacherConfig()
+		if tcErr != nil {
+			results = append(results, llm.ProbeResult{
+				Role:        "tier2",
+				Origin:      "[invalid-url]",
+				Model:       strings.TrimSpace(cfg.TeacherModel),
+				ModelListed: llm.ModelListedUnknown,
+				Error:       tcErr.Error(),
+			})
+		} else if tc.Configured {
+			results = append(results, llm.ProbeBackend(ctx, llm.ProbeOptions{
+				Role:               "tier2",
+				BaseURL:            tc.BaseURL,
+				APIKey:             tc.APIKey,
+				Model:              tc.Model,
+				Smoke:              smoke,
+				Timeout:            probeTimeout,
+				ReasoningEffort:    tc.ReasoningEffort,
+				ReasoningBudget:    tc.ReasoningBudgetTokens,
+				ReasoningExplicit:  tc.ReasoningBudgetExplicit,
+				ExtraRedactSecrets: extraSecrets,
+			}))
+		}
+	}
+
+	allOK := true
+	for _, r := range results {
+		_, _ = fmt.Fprintf(stdout, "[%s] origin=%s model=%s", r.Role, r.Origin, r.Model)
+		if r.AdapterID != "" {
+			_, _ = fmt.Fprintf(stdout, " adapter_id=%s adapter_verified=%s", r.AdapterID, r.AdapterVerified)
+		}
+		if r.Skipped {
+			_, _ = fmt.Fprintf(stdout, " skipped=true note=%q\n", r.Note)
+			continue
+		}
+		_, _ = fmt.Fprintf(stdout, " reachable=%t model_listed=%s", r.Reachable, r.ModelListed)
+		if r.HTTPStatus > 0 {
+			_, _ = fmt.Fprintf(stdout, " http_status=%d", r.HTTPStatus)
+		}
+		if r.ToolCallVerified != nil {
+			_, _ = fmt.Fprintf(stdout, " tool_call_verified=%t", *r.ToolCallVerified)
+		}
+		if r.LatencyMS > 0 {
+			_, _ = fmt.Fprintf(stdout, " latency_ms=%d", r.LatencyMS)
+		}
+		if r.Note != "" {
+			_, _ = fmt.Fprintf(stdout, " note=%q", r.Note)
+		}
+		if r.Error != "" {
+			_, _ = fmt.Fprintf(stdout, " error=%q", r.Error)
+		}
+		_, _ = fmt.Fprintln(stdout)
+		if !r.Reachable || r.Error != "" || (smoke && r.ToolCallVerified != nil && !*r.ToolCallVerified) {
+			allOK = false
+		}
+	}
+
+	if !allOK {
+		return 1
+	}
 	return 0
 }
