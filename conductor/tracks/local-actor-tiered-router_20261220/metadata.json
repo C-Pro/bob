@@ -1,0 +1,8 @@
+{
+  "track_id": "local-actor-tiered-router_20261220",
+  "type": "feature",
+  "status": "in_progress",
+  "created_at": "2026-12-20T12:55:00Z",
+  "updated_at": "2026-12-20T15:00:00Z",
+  "description": "Roadmap Phase 5: Local open-weights actor serving ergonomics (keyless loopback, diagnostics, adapter provenance) and privacy-aware three-tier model router with durable FSM state, trajectory telemetry, and eval harness isolation."
+}

@@ -47,5 +47,6 @@
 
 ---
 
+- [~] **Track: Roadmap Phase 5 — Local Open-Weights Actor Backend & Tiered Model Router** (`local-actor-tiered-router_20261220`) - [Plan](tracks/local-actor-tiered-router_20261220/plan.md) | [Spec](tracks/local-actor-tiered-router_20261220/spec.md)
 - [~] **Track: Phase 4 — Unified 0.8B Multimodal Decision & Embedding Model (`bob-s1`, dev codename `Jev`)**
 *Link: [./tracks/jev-multimodal-decision-embedder_20261114/](./tracks/jev-multimodal-decision-embedder_20261114/) (Steps 1–2 complete; Steps 3–5 shipped in `bob-s1-go-integration_20261119`; Step 6 `llama.cpp` fork deferred per `bob-s1-go-integration_20261119/spec.md`)*
