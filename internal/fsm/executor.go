@@ -223,15 +223,31 @@ func (e *StepExecutor) updateStep(ctx context.Context, store StepStore, step *FS
 	if len(event) > 0 && event[0] != nil {
 		ev = event[0]
 	}
+	return e.updateStepWithPrivacy(ctx, store, step, ev, false)
+}
 
+func (e *StepExecutor) updateStepWithPrivacy(ctx context.Context, store StepStore, step *FSMStep, ev *trajectory.Event, promotePrivate bool) error {
 	if store != nil {
-		if es, ok := store.(StepEventStore); ok && ev != nil {
-			if err := es.UpdateStepWithEvent(ctx, step, ev); err != nil {
-				return &StoreError{StepID: step.ID, Err: err}
+		var persisted bool
+		if promotePrivate {
+			if ps, ok := store.(interface {
+				UpdateStepWithEventAndPrivacy(context.Context, *FSMStep, *trajectory.Event, bool) error
+			}); ok {
+				if err := ps.UpdateStepWithEventAndPrivacy(ctx, step, ev, true); err != nil {
+					return &StoreError{StepID: step.ID, Err: err}
+				}
+				persisted = true
 			}
-		} else {
-			if err := store.UpdateStep(ctx, step); err != nil {
-				return &StoreError{StepID: step.ID, Err: err}
+		}
+		if !persisted {
+			if es, ok := store.(StepEventStore); ok && ev != nil {
+				if err := es.UpdateStepWithEvent(ctx, step, ev); err != nil {
+					return &StoreError{StepID: step.ID, Err: err}
+				}
+			} else {
+				if err := store.UpdateStep(ctx, step); err != nil {
+					return &StoreError{StepID: step.ID, Err: err}
+				}
 			}
 		}
 	}
@@ -558,7 +574,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 			step.ResultJSON = encoded
 			step.ErrorText = ""
 			step.CompletedAt = &completedTime
-			if updateErr := e.updateStep(ctx, store, step, ev); updateErr != nil {
+			if updateErr := e.updateStepWithPrivacy(ctx, store, step, ev, ToolResultMayIntroducePrivateData(step.ToolName, &res)); updateErr != nil {
 				return updateErr
 			}
 			return nil
@@ -590,7 +606,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 			ev, _ := trajectory.MakeToolAttemptEvent(step.RunID, step.RunID, 1, step.Iteration, "loop", step.ID, step.Attempt, trajStep)
 
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			updateErr := e.updateStep(cleanupCtx, store, step, ev)
+			updateErr := e.updateStepWithPrivacy(cleanupCtx, store, step, ev, ToolResultMayIntroducePrivateData(step.ToolName, &res))
 			cleanupCancel()
 			return errors.Join(ctx.Err(), updateErr)
 		}
@@ -631,7 +647,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 				"timeout", isTimeout,
 				"error", err,
 			)
-			if updateErr := e.updateStep(ctx, store, step, ev); updateErr != nil {
+			if updateErr := e.updateStepWithPrivacy(ctx, store, step, ev, ToolResultMayIntroducePrivateData(step.ToolName, &res)); updateErr != nil {
 				return updateErr
 			}
 			select {
@@ -640,7 +656,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 				step.Status = StepStatusFailed
 				step.ErrorText = ctx.Err().Error()
 				step.CompletedAt = &completedTime
-				updateErr := e.updateStep(cleanupCtx, store, step, nil)
+				updateErr := e.updateStepWithPrivacy(cleanupCtx, store, step, nil, ToolResultMayIntroducePrivateData(step.ToolName, &res))
 				cleanupCancel()
 				return errors.Join(ctx.Err(), updateErr)
 			case <-time.After(backoff):
@@ -653,7 +669,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 			step.Status = StepStatusTimedOut
 			step.ErrorText = fmt.Sprintf("tool execution timed out after %ds; specify a higher timeout_seconds in tool arguments if needed", step.TimeoutSeconds)
 			step.CompletedAt = &completedTime
-			updateErr := e.updateStep(ctx, store, step, ev)
+			updateErr := e.updateStepWithPrivacy(ctx, store, step, ev, ToolResultMayIntroducePrivateData(step.ToolName, &res))
 			return errors.Join(err, updateErr)
 		}
 
@@ -661,7 +677,7 @@ func (e *StepExecutor) executeSingleStep(ctx context.Context, store StepStore, s
 		step.Status = StepStatusFailed
 		step.ErrorText = err.Error()
 		step.CompletedAt = &completedTime
-		updateErr := e.updateStep(ctx, store, step, ev)
+		updateErr := e.updateStepWithPrivacy(ctx, store, step, ev, ToolResultMayIntroducePrivateData(step.ToolName, &res))
 		return errors.Join(err, updateErr)
 	}
 }

@@ -213,7 +213,7 @@ func TestEnsureDBSchema(t *testing.T) {
 
 		v, err := GetSchemaVersion(ctx, db)
 		require.NoError(t, err)
-		assert.Equal(t, 4, v)
+		assert.Equal(t, 5, v)
 
 		store := NewStore(db)
 		run, err := store.GetRun(ctx, "run_v3_1")

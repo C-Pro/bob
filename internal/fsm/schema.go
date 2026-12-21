@@ -10,9 +10,9 @@ import (
 
 const (
 	// SchemaVersion is the current schema version for FSM tables.
-	SchemaVersion = 4
+	SchemaVersion = 5
 	// SchemaDescription describes the current FSM schema.
-	SchemaDescription = "add fsm_compactions table for adaptive task compaction"
+	SchemaDescription = "add durable tiered model routing and privacy sensitivity columns to fsm_runs"
 )
 
 // EnsureDBSchema ensures that the namespaced FSM tables and version markers
@@ -69,6 +69,12 @@ func EnsureDBSchema(ctx context.Context, db *sql.DB) error {
 			resume_at INTEGER,
 			version INTEGER NOT NULL DEFAULT 0,
 			source_message_seq INTEGER,
+			requested_tier TEXT NOT NULL DEFAULT '',
+			active_tier TEXT NOT NULL DEFAULT '',
+			escalation_count INTEGER NOT NULL DEFAULT 0,
+			escalation_reason TEXT NOT NULL DEFAULT '',
+			privacy_sensitivity TEXT NOT NULL DEFAULT 'unknown',
+			authorized_teacher_origin TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		);
@@ -179,38 +185,49 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	hasModel := false
 	hasExecutionKind := false
 	hasPromotedContextJSON := false
+	hasRequestedTier := false
+	hasActiveTier := false
+	hasEscalationCount := false
+	hasEscalationReason := false
+	hasPrivacySensitivity := false
+	hasAuthorizedTeacherOrigin := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
 		var notnull, pk int
 		var dfltValue sql.NullString
 		if err := rows.Scan(&cid, &name, &colType, &notnull, &dfltValue, &pk); err == nil {
-			if name == "is_dm" {
+			switch name {
+			case "is_dm":
 				hasIsDM = true
-			}
-			if name == "wait_cycles" {
+			case "wait_cycles":
 				hasWaitCycles = true
-			}
-			if name == "version" {
+			case "version":
 				hasVersion = true
-			}
-			if name == "source_message_seq" {
+			case "source_message_seq":
 				hasSourceMessageSeq = true
-			}
-			if name == "frontend_id" {
+			case "frontend_id":
 				hasFrontendID = true
-			}
-			if name == "scope_id" {
+			case "scope_id":
 				hasScopeID = true
-			}
-			if name == "model" {
+			case "model":
 				hasModel = true
-			}
-			if name == "execution_kind" {
+			case "execution_kind":
 				hasExecutionKind = true
-			}
-			if name == "promoted_context_json" {
+			case "promoted_context_json":
 				hasPromotedContextJSON = true
+			case "requested_tier":
+				hasRequestedTier = true
+			case "active_tier":
+				hasActiveTier = true
+			case "escalation_count":
+				hasEscalationCount = true
+			case "escalation_reason":
+				hasEscalationReason = true
+			case "privacy_sensitivity":
+				hasPrivacySensitivity = true
+			case "authorized_teacher_origin":
+				hasAuthorizedTeacherOrigin = true
 			}
 		}
 	}
@@ -260,6 +277,36 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	if !hasPromotedContextJSON {
 		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN promoted_context_json TEXT NOT NULL DEFAULT ''"); err != nil {
 			return fmt.Errorf("failed to add promoted_context_json column to fsm_runs: %w", err)
+		}
+	}
+	if !hasRequestedTier {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN requested_tier TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add requested_tier column to fsm_runs: %w", err)
+		}
+	}
+	if !hasActiveTier {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN active_tier TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add active_tier column to fsm_runs: %w", err)
+		}
+	}
+	if !hasEscalationCount {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN escalation_count INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("failed to add escalation_count column to fsm_runs: %w", err)
+		}
+	}
+	if !hasEscalationReason {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN escalation_reason TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add escalation_reason column to fsm_runs: %w", err)
+		}
+	}
+	if !hasPrivacySensitivity {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN privacy_sensitivity TEXT NOT NULL DEFAULT 'unknown'"); err != nil {
+			return fmt.Errorf("failed to add privacy_sensitivity column to fsm_runs: %w", err)
+		}
+	}
+	if !hasAuthorizedTeacherOrigin {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN authorized_teacher_origin TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add authorized_teacher_origin column to fsm_runs: %w", err)
 		}
 	}
 	if err := trajectory.EnsureSchema(ctx, db); err != nil {

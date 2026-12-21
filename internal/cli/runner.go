@@ -35,13 +35,15 @@ type SandboxSpec struct {
 
 // Options configures one-shot CLI execution.
 type Options struct {
-	Prompt        string
-	Stdin         string
-	Model         string
-	MaxIterations int
-	Sandbox       *SandboxSpec
-	Quiet         bool
-	Timeout       time.Duration
+	Prompt           string
+	Stdin            string
+	Model            string
+	Tier             string
+	CLIExplicitTier2 bool
+	MaxIterations    int
+	Sandbox          *SandboxSpec
+	Quiet            bool
+	Timeout          time.Duration
 }
 
 func handleContextError(ctx context.Context, err error, timeout time.Duration, stderr io.Writer) (int, bool) {
@@ -239,9 +241,11 @@ func Run(ctx context.Context, rt *bootstrap.Runtime, opts Options, stdout, stder
 		Actor: agentapi.Actor{
 			ID: "local",
 		},
-		Kind:          agentapi.Interactive,
-		Model:         model,
-		MaxIterations: maxIter,
+		Kind:             agentapi.Interactive,
+		Model:            model,
+		MaxIterations:    maxIter,
+		RequestedTier:    strings.ToLower(strings.TrimSpace(opts.Tier)),
+		CLIExplicitTier2: opts.CLIExplicitTier2 && strings.EqualFold(strings.TrimSpace(opts.Tier), "tier2"),
 		Metadata: map[string]string{
 			"disable_volatile_fallback": "true",
 		},

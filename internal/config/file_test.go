@@ -775,7 +775,7 @@ system1:
 			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
 		}
 		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
-		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
+		uncommented = strings.Replace(uncommented, `api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)`, `api_key: "test-key"`, 1)
 
 		f := filepath.Join(tempDir, "template_system1.yaml")
 		require.NoError(t, os.WriteFile(f, []byte(uncommented), 0600))
@@ -806,7 +806,7 @@ system1:
 			block = strings.Replace(block, oldLine, strings.TrimPrefix(oldLine, "# "), 1)
 		}
 		uncommented := ConfigTemplateContent[:start] + block + ConfigTemplateContent[start+end:]
-		uncommented = strings.Replace(uncommented, `api_key: "" # Required: OpenAI or Google Gemini API key`, `api_key: "test-key"`, 1)
+		uncommented = strings.Replace(uncommented, `api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)`, `api_key: "test-key"`, 1)
 		uncommented = strings.Replace(uncommented, `base_url: "" # Optional dedicated OpenAI-compatible API base URL`, `base_url: "https://generativelanguage.googleapis.com/v1beta/openai/" # Optional dedicated OpenAI-compatible API base URL`, 1)
 		uncommented = strings.Replace(uncommented, `api_key: "" # Optional Bearer key for embedding.base_url`, `api_key: "emb-template-key" # Optional Bearer key for embedding.base_url`, 1)
 		uncommented = strings.Replace(uncommented, `model: "" # Overrides llm.embedding_model`, `model: "gemini-embedding-2" # Overrides llm.embedding_model`, 1)
@@ -1212,5 +1212,61 @@ system1:
 		cfgEmb, err := LoadFromFile(embTrue)
 		require.NoError(t, err)
 		assert.ErrorContains(t, cfgEmb.ValidateCLI(), "EMBEDDING_*")
+	})
+}
+
+func TestLoadFromFile_Phase5LocalActorTeacherAndRouter(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("keyless loopback primary passes ValidateCLI while remote fails", func(t *testing.T) {
+		loopback := filepath.Join(tempDir, "loopback_primary.yaml")
+		content := `
+llm:
+  base_url: "http://127.0.0.1:15432/v1"
+  model: "qwen4-35B-A3B"
+  adapter_id: "sft-r1"
+teacher:
+  base_url: "https://openrouter.ai/api/v1"
+  api_key: "teacher-secret"
+  model: "qwen/qwen4-235b"
+  reasoning_budget_tokens: 0
+  request_timeout: 2m
+  first_byte_timeout: 15s
+router:
+  mode: "explicit"
+  allow_private: false
+  escalate_on_stall: true
+`
+		require.NoError(t, os.WriteFile(loopback, []byte(content), 0600))
+		cfg, err := LoadFromFile(loopback)
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateCLI())
+		assert.Equal(t, "sft-r1", cfg.LLMAdapterID)
+		assert.Equal(t, "https://openrouter.ai/api/v1/", cfg.TeacherBaseURL)
+		assert.Equal(t, 0, cfg.TeacherReasoningBudgetTokens)
+		assert.True(t, cfg.TeacherReasoningBudgetExplicit)
+		assert.Equal(t, RouterModeExplicit, cfg.RouterMode)
+		assert.False(t, cfg.RouterAllowPrivate)
+		assert.True(t, cfg.RouterEscalateOnStall)
+
+		remote := filepath.Join(tempDir, "remote_no_key.yaml")
+		require.NoError(t, os.WriteFile(remote, []byte("llm:\n  base_url: \"https://openrouter.ai/api/v1\"\n  model: \"qwen4\"\n"), 0600))
+		cfgRemote, err := LoadFromFile(remote)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgRemote.ValidateCLI(), "api_key is required")
+	})
+
+	t.Run("explicit invalid teacher timeout and router mode fail ValidateCLI", func(t *testing.T) {
+		badTimeout := filepath.Join(tempDir, "bad_teacher_timeout.yaml")
+		require.NoError(t, os.WriteFile(badTimeout, []byte("llm:\n  base_url: \"http://127.0.0.1:8080/v1\"\n  model: \"m\"\nteacher:\n  model: \"t\"\n  request_timeout: 0s\n"), 0600))
+		cfgBadTimeout, err := LoadFromFile(badTimeout)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgBadTimeout.ValidateCLI(), "TEACHER_REQUEST_TIMEOUT")
+
+		badMode := filepath.Join(tempDir, "bad_router_mode.yaml")
+		require.NoError(t, os.WriteFile(badMode, []byte("llm:\n  base_url: \"http://127.0.0.1:8080/v1\"\n  model: \"m\"\nrouter:\n  mode: \"invalid\"\n"), 0600))
+		cfgBadMode, err := LoadFromFile(badMode)
+		require.NoError(t, err)
+		assert.ErrorContains(t, cfgBadMode.ValidateCLI(), "invalid ROUTER_MODE")
 	})
 }

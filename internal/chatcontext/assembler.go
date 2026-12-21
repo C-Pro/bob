@@ -142,6 +142,16 @@ type AssemblyManifest struct {
 	Usage                 SourceUsageSummary       `json:"usage"`
 }
 
+// HasProtectedContext reports whether the manifest records any injected structured memories,
+// procedural skills, episodes, or historical conversation chunks that must not be escalated
+// to a Tier 2 teacher when allow_private is false.
+func (m AssemblyManifest) HasProtectedContext() bool {
+	return len(m.MemoryVersions) > 0 || len(m.Memories) > 0 ||
+		len(m.SkillVersions) > 0 || len(m.Skills) > 0 ||
+		len(m.EpisodeIDs) > 0 || len(m.Episodes) > 0 ||
+		len(m.ChunkIDs) > 0 || len(m.Chunks) > 0
+}
+
 // JSON serializes the AssemblyManifest to compact JSON.
 func (m AssemblyManifest) JSON() (string, error) {
 	b, err := json.Marshal(m)

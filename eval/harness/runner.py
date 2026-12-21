@@ -20,9 +20,11 @@ import re
 import string
 import unicodedata
 import hashlib
+import ipaddress
 import tempfile
 import importlib.util
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -50,6 +52,13 @@ BASH_FIXTURES_DIR = BASE_DIR / "bash_fixtures"
 REPOS_DIR = BASE_DIR / "repos"
 
 VALID_LOOP_GUARD_MODES = ("off", "shadow", "warn", "hybrid", "enforce")
+VALID_ROUTING_TIERS = ("auto", "tier1", "tier2")
+VALID_ROUTER_MODES = ("off", "explicit", "auto")
+BLOCKED_ROUTE_OUTCOMES = ("blocked", "denied", "unavailable")
+DISPATCHED_ROUTE_OUTCOMES = ("succeeded", "failed")
+OPTIONAL_ROUTING_SIG_KEYS = ("requested_tier", "adapter_id", "router_mode", "teacher_origin", "teacher_model")
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -969,8 +978,13 @@ def build_run_config_signature(
     reasoning_budget_tokens: int,
     compaction_pressure_only: bool,
     compaction_min_iterations: int,
+    requested_tier: Optional[str] = None,
+    adapter_id: Optional[str] = None,
+    router_mode: Optional[str] = None,
+    teacher_origin: Optional[str] = None,
+    teacher_model: Optional[str] = None,
 ) -> dict:
-    return {
+    sig = {
         "model": model,
         "reasoning_budget_tokens": int(reasoning_budget_tokens),
         "compaction_pressure_only": bool(compaction_pressure_only),
@@ -978,6 +992,19 @@ def build_run_config_signature(
         "compaction_soft_threshold_bytes": 131072,
         "system1_compaction_enabled": False,
     }
+    if requested_tier:
+        sig["requested_tier"] = str(requested_tier).strip().lower()
+    if adapter_id:
+        sig["adapter_id"] = str(adapter_id).strip()
+    if router_mode:
+        sig["router_mode"] = str(router_mode).strip().lower()
+    if teacher_origin:
+        norm = normalize_origin(teacher_origin)
+        if norm:
+            sig["teacher_origin"] = norm
+    if teacher_model:
+        sig["teacher_model"] = str(teacher_model).strip()
+    return sig
 
 
 def _compare_run_config(existing: dict, expected: dict, source: str, require_all_keys: bool = False) -> None:
@@ -992,6 +1019,9 @@ def _compare_run_config(existing: dict, expected: dict, source: str, require_all
     for k in keys:
         if k in existing and existing[k] is not None and existing[k] != expected[k]:
             mismatches.append(f"{k}: existing={existing[k]!r} != requested={expected[k]!r}")
+    for k in OPTIONAL_ROUTING_SIG_KEYS:
+        if k in existing and existing[k] is not None and str(existing[k]).strip() != "" and k not in expected:
+            mismatches.append(f"{k}: existing={existing[k]!r} != requested=None")
     if mismatches:
         raise ValueError(f"Incompatible --resume configuration vs {source}: {'; '.join(mismatches)}")
 
@@ -1052,7 +1082,99 @@ def effective_reasoning_budget_tokens(model: Optional[str], explicit_budget: Opt
     return 0
 
 
-def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = None):
+def normalize_origin(raw_url: Optional[str]) -> str:
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    parsed = urllib.parse.urlsplit(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}:{port}"
+
+
+def is_loopback_url(raw_url: Optional[str]) -> bool:
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    parsed = urllib.parse.urlsplit(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    zone_idx = host.find("%")
+    if zone_idx != -1:
+        host = host[:zone_idx]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def same_origin(a: Optional[str], b: Optional[str]) -> bool:
+    na = normalize_origin(a)
+    nb = normalize_origin(b)
+    return bool(na and nb and na == nb)
+
+
+def _read_env_file_vars(env_file: Path) -> dict:
+    out = {}
+    if not env_file or not env_file.exists():
+        return out
+    try:
+        for raw_line in env_file.read_text().splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key:
+                out[key] = _parse_scalar_value(val)
+    except Exception:
+        pass
+    return out
+
+
+def _first_yaml_section_field(yaml_text: str, section: str, fields: tuple) -> str:
+    for field in fields:
+        val = _parse_yaml_section_field(yaml_text, section, field)
+        if val and not val.startswith("${"):
+            return val
+    return ""
+
+
+def resolve_llm_config(
+    model: str = None,
+    base_url: str = None,
+    api_key: str = None,
+    user_cfg: Optional[Path] = None,
+    env_file: Optional[Path] = None,
+):
     if not model:
         model = os.environ.get("BOB_EVAL_MODEL") or os.environ.get("GEMINI_MODEL") or os.environ.get("OPENAI_MODEL") or "Qwen3.6-35B-A3B-MTP-GGUF"
     if model in ("3.5-flash-lite", "gemini-3.5-flash-lite"):
@@ -1066,40 +1188,143 @@ def resolve_llm_config(model: str = None, base_url: str = None, api_key: str = N
         base_url = os.environ.get("BOB_EVAL_BASE_URL") or os.environ.get("GEMINI_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
         if not base_url:
             if "gemini" in model.lower():
-                base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+                base_url = DEFAULT_GEMINI_BASE_URL
             else:
                 base_url = "http://127.0.0.1:15432/v1"
 
-    if not api_key:
-        api_key = os.environ.get("BOB_EVAL_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            user_cfg = Path.home() / ".config" / "bob" / "config.yaml"
-            if user_cfg.exists():
-                try:
-                    for line in user_cfg.read_text().splitlines():
-                        if line.strip().startswith("api_key:"):
-                            k = line.split(":", 1)[1].strip().strip('\"').strip('\'')
-                            if k and not k.startswith("${"):
-                                api_key = k
-                                break
-                except Exception:
-                    pass
-        if not api_key:
-            env_file = REPO_ROOT / ".env"
-            if env_file.exists():
-                try:
-                    for line in env_file.read_text().splitlines():
-                        if line.startswith("GEMINI_API_KEY=") or line.startswith("OPENAI_API_KEY="):
-                            k = line.split("=", 1)[1].strip().strip('\"').strip('\'')
-                            if k:
-                                api_key = k
-                                break
-                except Exception:
-                    pass
-        if not api_key:
-            api_key = "dummy-key"
+    resolved_key = (api_key or "").strip()
+    if not resolved_key:
+        eval_origin = os.environ.get("BOB_EVAL_BASE_URL", "").strip()
+        eval_key = os.environ.get("BOB_EVAL_API_KEY", "").strip()
+        if eval_key and (
+            (eval_origin and same_origin(base_url, eval_origin))
+            or (not eval_origin and not is_loopback_url(base_url))
+        ):
+            resolved_key = eval_key
+    if not resolved_key:
+        gemini_origin = os.environ.get("GEMINI_BASE_URL", "").strip() or DEFAULT_GEMINI_BASE_URL
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if gemini_key and same_origin(base_url, gemini_origin):
+            resolved_key = gemini_key
+    if not resolved_key:
+        openai_origin = os.environ.get("OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL
+        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if openai_key and same_origin(base_url, openai_origin):
+            resolved_key = openai_key
+    if not resolved_key:
+        cfg_path = user_cfg if user_cfg is not None else (Path.home() / ".config" / "bob" / "config.yaml")
+        if cfg_path.exists():
+            try:
+                cfg_text = cfg_path.read_text()
+                cfg_base = _first_yaml_section_field(cfg_text, "llm", ("base_url", "openai_base_url", "gemini_base_url"))
+                if not cfg_base:
+                    cfg_base = DEFAULT_GEMINI_BASE_URL
+                if same_origin(base_url, cfg_base):
+                    cand = _first_yaml_section_field(cfg_text, "llm", ("api_key", "openai_api_key", "gemini_api_key"))
+                    if cand:
+                        resolved_key = cand
+            except Exception:
+                pass
+    if not resolved_key:
+        env_path = env_file if env_file is not None else (REPO_ROOT / ".env")
+        env_vars = _read_env_file_vars(env_path)
+        env_eval_origin = env_vars.get("BOB_EVAL_BASE_URL", "").strip()
+        env_gemini_origin = env_vars.get("GEMINI_BASE_URL", "").strip() or DEFAULT_GEMINI_BASE_URL
+        env_openai_origin = env_vars.get("OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL
+        if env_vars.get("BOB_EVAL_API_KEY") and (
+            (env_eval_origin and same_origin(base_url, env_eval_origin))
+            or (not env_eval_origin and not is_loopback_url(base_url))
+        ):
+            resolved_key = env_vars["BOB_EVAL_API_KEY"]
+        elif env_vars.get("GEMINI_API_KEY") and same_origin(base_url, env_gemini_origin):
+            resolved_key = env_vars["GEMINI_API_KEY"]
+        elif env_vars.get("OPENAI_API_KEY") and same_origin(base_url, env_openai_origin):
+            resolved_key = env_vars["OPENAI_API_KEY"]
 
-    return model, base_url, api_key
+    if not resolved_key and not is_loopback_url(base_url):
+        raise ValueError(
+            f"Missing API key for non-loopback LLM endpoint {normalize_origin(base_url) or '<invalid-url>'}"
+        )
+
+    return model, base_url, resolved_key
+
+
+def resolve_teacher_router_config(
+    teacher_base_url: Optional[str] = None,
+    teacher_api_key: Optional[str] = None,
+    teacher_model: Optional[str] = None,
+    router_mode: Optional[str] = None,
+    router_allow_private=None,
+    requested_tier: Optional[str] = None,
+    local_gatekeeper: bool = False,
+    user_cfg: Optional[Path] = None,
+    env_file: Optional[Path] = None,
+) -> dict:
+    local_gk = bool(local_gatekeeper)
+    tier = str(requested_tier or "").strip().lower()
+    if not tier:
+        tier = "tier1" if local_gk else ""
+    if tier and tier not in VALID_ROUTING_TIERS:
+        raise ValueError(f"Invalid --tier {requested_tier!r}; must be one of {', '.join(VALID_ROUTING_TIERS)}")
+    if local_gk and tier != "tier1":
+        raise ValueError(f"Cannot combine --local-gatekeeper with --tier {tier}; only 'tier1' is allowed")
+
+    mode = str(router_mode or "").strip().lower()
+    if mode and mode not in VALID_ROUTER_MODES:
+        raise ValueError(f"Invalid --router-mode {router_mode!r}; must be one of {', '.join(VALID_ROUTER_MODES)}")
+
+    allow_private = parse_bool_flag(router_allow_private, default=False) if router_allow_private is not None else False
+    t_url = str(teacher_base_url or "").strip()
+    t_model = str(teacher_model or "").strip()
+    t_key = str(teacher_api_key or "").strip()
+
+    if t_url and not t_key:
+        env_t_url = os.environ.get("TEACHER_BASE_URL", "").strip()
+        env_t_key = os.environ.get("TEACHER_API_KEY", "").strip()
+        if env_t_key and env_t_url and same_origin(t_url, env_t_url):
+            t_key = env_t_key
+    if t_url and not t_key:
+        cfg_path = user_cfg if user_cfg is not None else (Path.home() / ".config" / "bob" / "config.yaml")
+        if cfg_path.exists():
+            try:
+                cfg_text = cfg_path.read_text()
+                cfg_t_url = _first_yaml_section_field(cfg_text, "teacher", ("base_url",))
+                if cfg_t_url and same_origin(t_url, cfg_t_url):
+                    t_key = _first_yaml_section_field(cfg_text, "teacher", ("api_key",))
+            except Exception:
+                pass
+    if t_url and not t_key:
+        env_path = env_file if env_file is not None else (REPO_ROOT / ".env")
+        env_vars = _read_env_file_vars(env_path)
+        if env_vars.get("TEACHER_API_KEY") and env_vars.get("TEACHER_BASE_URL") and same_origin(t_url, env_vars["TEACHER_BASE_URL"]):
+            t_key = env_vars["TEACHER_API_KEY"]
+
+    if t_url and not t_key and not is_loopback_url(t_url):
+        raise ValueError(
+            f"Missing API key for non-loopback teacher endpoint {normalize_origin(t_url) or '<invalid-url>'}"
+        )
+
+    teacher_cfg = None
+    if t_url or t_model:
+        teacher_cfg = {
+            "base_url": t_url,
+            "api_key": t_key,
+            "model": t_model,
+        }
+
+    router_cfg = None
+    if mode or router_allow_private is not None or teacher_cfg is not None:
+        router_cfg = {
+            "mode": mode or "off",
+            "allow_private": allow_private,
+        }
+
+    return {
+        "requested_tier": tier or None,
+        "local_gatekeeper": local_gk,
+        "teacher_cfg": teacher_cfg,
+        "router_cfg": router_cfg,
+    }
 
 
 def resolve_docker_socket() -> str | None:
@@ -1256,11 +1481,20 @@ def build_config_yaml(
     exa_key: str = "",
     parallel_key: str = "",
     reasoning_budget_tokens: Optional[int] = None,
+    adapter_id: Optional[str] = None,
+    teacher_cfg: Optional[dict] = None,
+    router_cfg: Optional[dict] = None,
 ) -> str:
     if compaction_min_iterations < 1:
         raise ValueError("compaction_min_iterations must be positive")
     if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) < 0:
         raise ValueError("reasoning_budget_tokens must be >= 0")
+    api_key_line = ""
+    if resolved_api_key is not None and str(resolved_api_key).strip() != "":
+        api_key_line = f"  api_key: {_yaml_quote(str(resolved_api_key).strip())}\n"
+    adapter_line = ""
+    if adapter_id is not None and str(adapter_id).strip() != "":
+        adapter_line = f"  adapter_id: {_yaml_quote(str(adapter_id).strip())}\n"
     emb_line = ""
     if embedding_model is not None and str(embedding_model).strip() != "":
         emb_line = f"  embedding_model: {_yaml_quote(str(embedding_model).strip())}\n"
@@ -1276,10 +1510,9 @@ def build_config_yaml(
             f'  allowed_images: [{image}]\n'
         )
     cfg = f"""llm:
-  api_key: {_yaml_quote(resolved_api_key)}
-  base_url: {_yaml_quote(resolved_base_url)}
+{api_key_line}  base_url: {_yaml_quote(resolved_base_url)}
   model: {_yaml_quote(resolved_model)}
-{emb_line}  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
+{adapter_line}{emb_line}  first_byte_timeout: {_yaml_quote(first_byte_timeout)}
   request_timeout: {_yaml_quote(request_timeout)}
   retry_on_timeout: {json.dumps(retry_on_timeout)}
 {reasoning_line}
@@ -1322,6 +1555,23 @@ system1:
   loop_guard_mode: {_yaml_quote(system1_cfg.get("loop_guard_mode", "hybrid"))}
   loop_guard_stall_threshold: {system1_cfg.get("loop_guard_stall_threshold", 0.0)}
   fallback_on_error: {fallback_literal}
+"""
+    if teacher_cfg and (teacher_cfg.get("base_url") or teacher_cfg.get("model")):
+        t_lines = ["teacher:"]
+        if teacher_cfg.get("base_url"):
+            t_lines.append(f"  base_url: {_yaml_quote(teacher_cfg['base_url'])}")
+        if teacher_cfg.get("api_key"):
+            t_lines.append(f"  api_key: {_yaml_quote(teacher_cfg['api_key'])}")
+        if teacher_cfg.get("model"):
+            t_lines.append(f"  model: {_yaml_quote(teacher_cfg['model'])}")
+        cfg += "\n" + "\n".join(t_lines) + "\n"
+    if router_cfg:
+        r_mode = str(router_cfg.get("mode") or "off").strip().lower()
+        r_allow_priv = "true" if router_cfg.get("allow_private", False) else "false"
+        cfg += f"""
+router:
+  mode: {_yaml_quote(r_mode)}
+  allow_private: {r_allow_priv}
 """
     return cfg
 
@@ -1438,7 +1688,146 @@ def extract_task_knowledge_metrics(traj: dict) -> dict:
     return metrics
 
 
-def summarize_batch_metrics(results: list) -> dict:
+def extract_task_routing_metrics(
+    traj: dict,
+    requested_tier: Optional[str] = None,
+    adapter_id: Optional[str] = None,
+    local_gatekeeper: bool = False,
+) -> dict:
+    req_tier = str(requested_tier or "").strip().lower() or None
+    cfg_adapter = str(adapter_id or "").strip() or None
+    effective_tiers = []
+    effective_models = []
+    adapter_ids = []
+    route_event_count = 0
+    verified_tier1_actor_dispatches = 0
+    ambiguous_dispatch = False
+    tier2_dispatched = False
+    escalation_blocked = False
+    escalation_count = 0
+
+    def _append_unique(lst: list, val):
+        s = str(val or "").strip()
+        if s and s not in lst:
+            lst.append(s)
+
+    if isinstance(traj, dict):
+        route_events = []
+        for ev in traj.get("events", []) or []:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("event_type") != "model_route":
+                continue
+            payload = ev.get("payload")
+            if not isinstance(payload, dict):
+                ambiguous_dispatch = True
+                continue
+            route_events.append((ev, payload))
+
+        route_events.sort(key=lambda pair: (
+            int(pair[1].get("dispatch_seq") or 0),
+            int(pair[0].get("generation") or 0),
+            str(pair[0].get("created_at") or ""),
+        ))
+        route_event_count = len(route_events)
+
+        for _, payload in route_events:
+            sel_tier = str(payload.get("selected_tier") or "").strip().lower()
+            tgt_tier = str(payload.get("target_tier") or "").strip().lower()
+            outcome = str(payload.get("outcome") or "").strip().lower()
+            phase = str(payload.get("phase") or "").strip().lower()
+            model_name = str(payload.get("model") or "").strip()
+            try:
+                dispatch_seq = int(payload.get("dispatch_seq") or 0)
+            except (TypeError, ValueError):
+                dispatch_seq = 0
+            _append_unique(effective_tiers, sel_tier)
+            _append_unique(effective_models, model_name)
+            _append_unique(adapter_ids, payload.get("adapter_id"))
+            if sel_tier == "tier2" or (tgt_tier == "tier2" and outcome not in BLOCKED_ROUTE_OUTCOMES):
+                tier2_dispatched = True
+            elif tgt_tier == "tier2" and outcome in BLOCKED_ROUTE_OUTCOMES:
+                escalation_blocked = True
+            if sel_tier not in ("", "tier1", "tier2") or tgt_tier not in ("", "tier1", "tier2"):
+                ambiguous_dispatch = True
+            elif sel_tier == "" and outcome not in BLOCKED_ROUTE_OUTCOMES:
+                ambiguous_dispatch = True
+            if (
+                phase != "compaction"
+                and dispatch_seq > 0
+                and sel_tier == "tier1"
+                and outcome in DISPATCHED_ROUTE_OUTCOMES
+                and model_name
+            ):
+                verified_tier1_actor_dispatches += 1
+
+        inner = traj.get("trajectory") or {}
+        t_payload = inner.get("payload") if isinstance(inner, dict) else {}
+        if isinstance(t_payload, dict):
+            if str(t_payload.get("initial_tier") or "").strip().lower() == "tier2":
+                tier2_dispatched = True
+            if str(t_payload.get("final_tier") or "").strip().lower() == "tier2":
+                tier2_dispatched = True
+            if t_payload.get("escalation_blocked"):
+                escalation_blocked = True
+            escalation_count = max(escalation_count, int(t_payload.get("escalation_count") or 0))
+            _append_unique(effective_models, t_payload.get("final_model"))
+            _append_unique(adapter_ids, t_payload.get("final_adapter_id"))
+            for hist in t_payload.get("routing_history") or []:
+                if not isinstance(hist, dict):
+                    ambiguous_dispatch = True
+                    continue
+                h_sel = str(hist.get("selected_tier") or "").strip().lower()
+                h_tgt = str(hist.get("target_tier") or "").strip().lower()
+                h_out = str(hist.get("outcome") or "").strip().lower()
+                _append_unique(effective_tiers, h_sel)
+                _append_unique(effective_models, hist.get("model"))
+                _append_unique(adapter_ids, hist.get("adapter_id"))
+                if h_sel == "tier2" or (h_tgt == "tier2" and h_out not in BLOCKED_ROUTE_OUTCOMES):
+                    tier2_dispatched = True
+                elif h_tgt == "tier2" and h_out in BLOCKED_ROUTE_OUTCOMES:
+                    escalation_blocked = True
+                if h_sel not in ("", "tier1", "tier2") or h_tgt not in ("", "tier1", "tier2"):
+                    ambiguous_dispatch = True
+                elif h_sel == "" and h_out not in BLOCKED_ROUTE_OUTCOMES:
+                    ambiguous_dispatch = True
+
+        run_row = traj.get("run") or {}
+        if isinstance(run_row, dict):
+            escalation_count = max(escalation_count, int(run_row.get("escalation_count") or 0))
+            if not req_tier and run_row.get("requested_tier"):
+                req_tier = str(run_row.get("requested_tier")).strip().lower() or None
+
+    telemetry_verified = verified_tier1_actor_dispatches > 0 and not ambiguous_dispatch
+    gatekeeper_violation = None
+    if local_gatekeeper or req_tier == "tier1":
+        if tier2_dispatched:
+            gatekeeper_violation = "tier2_contamination"
+        elif ambiguous_dispatch:
+            gatekeeper_violation = "ambiguous_route_telemetry"
+        elif not telemetry_verified:
+            gatekeeper_violation = "missing_route_telemetry"
+
+    return {
+        "requested_tier": req_tier,
+        "effective_tiers": effective_tiers,
+        "effective_models": effective_models,
+        "adapter_id": adapter_ids[0] if adapter_ids else cfg_adapter,
+        "adapter_ids": adapter_ids,
+        "route_event_count": route_event_count,
+        "tier2_dispatched": tier2_dispatched,
+        "escalation_blocked": escalation_blocked,
+        "escalation_count": escalation_count,
+        "telemetry_verified": telemetry_verified,
+        "gatekeeper_violation": gatekeeper_violation,
+    }
+
+
+def summarize_batch_metrics(
+    results: list,
+    requested_tier: Optional[str] = None,
+    local_gatekeeper: bool = False,
+) -> dict:
     per_benchmark = {}
     s1_totals = extract_task_system1_metrics({})
     know_totals = {
@@ -1452,6 +1841,16 @@ def summarize_batch_metrics(results: list) -> dict:
         "tasks_loading_skills": 0,
         "tasks_discovering_memories": 0,
         "tasks_loading_memories": 0,
+    }
+    routing_totals = {
+        "tasks_with_route_telemetry": 0,
+        "tasks_missing_route_telemetry": 0,
+        "route_event_count": 0,
+        "tier2_dispatched_tasks": 0,
+        "escalation_blocked_tasks": 0,
+        "effective_tiers": [],
+        "effective_models": [],
+        "gatekeeper_violations": [],
     }
 
     for r in results:
@@ -1495,6 +1894,39 @@ def summarize_batch_metrics(results: list) -> dict:
         if int(task_know.get("load_memory_calls", 0) or 0) > 0 or int(task_know.get("active_memories_count", 0) or 0) > 0:
             know_totals["tasks_loading_memories"] += 1
 
+        enforce_gk = local_gatekeeper or str(requested_tier or "").strip().lower() == "tier1"
+        if enforce_gk or not isinstance(r.get("routing_metrics"), dict):
+            cached_adapter = r["routing_metrics"].get("adapter_id") if isinstance(r.get("routing_metrics"), dict) else None
+            task_route = extract_task_routing_metrics(
+                r.get("trajectory"),
+                requested_tier=requested_tier,
+                adapter_id=cached_adapter,
+                local_gatekeeper=local_gatekeeper,
+            )
+        else:
+            task_route = r["routing_metrics"]
+        if task_route.get("telemetry_verified"):
+            routing_totals["tasks_with_route_telemetry"] += 1
+        else:
+            routing_totals["tasks_missing_route_telemetry"] += 1
+        routing_totals["route_event_count"] += int(task_route.get("route_event_count", 0) or 0)
+        if task_route.get("tier2_dispatched"):
+            routing_totals["tier2_dispatched_tasks"] += 1
+        if task_route.get("escalation_blocked"):
+            routing_totals["escalation_blocked_tasks"] += 1
+        for t in task_route.get("effective_tiers") or []:
+            if t not in routing_totals["effective_tiers"]:
+                routing_totals["effective_tiers"].append(t)
+        for m in task_route.get("effective_models") or []:
+            if m not in routing_totals["effective_models"]:
+                routing_totals["effective_models"].append(m)
+        violation = task_route.get("gatekeeper_violation")
+        if violation:
+            routing_totals["gatekeeper_violations"].append({
+                "task_id": r.get("task_id"),
+                "violation": violation,
+            })
+
     for bucket in per_benchmark.values():
         denom = bucket["graded"] or bucket["total"]
         bucket["pass_rate"] = (bucket["passed"] / denom) if denom else 0.0
@@ -1503,6 +1935,7 @@ def summarize_batch_metrics(results: list) -> dict:
         "per_benchmark": per_benchmark,
         "system1_metrics": s1_totals,
         "knowledge_metrics": know_totals,
+        "routing_metrics": routing_totals,
     }
 
 def resolve_swe_repo(task: dict) -> Path:
@@ -1536,7 +1969,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     seed_data_dir: Path = None, inject_grade_feedback_flag: bool = False,
                     embedding_model: str = None, swe_sandbox_image: str = None,
                     compaction_min_iterations: int = 10,
-                    reasoning_budget_tokens: Optional[int] = None) -> dict:
+                    reasoning_budget_tokens: Optional[int] = None,
+                    tier: Optional[str] = None,
+                    adapter_id: Optional[str] = None,
+                    teacher_cfg: Optional[dict] = None,
+                    router_cfg: Optional[dict] = None,
+                    local_gatekeeper: bool = False) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     if batch_dir is None:
@@ -1594,6 +2032,9 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
         docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
         reasoning_budget_tokens=reasoning_budget_tokens,
+        adapter_id=adapter_id,
+        teacher_cfg=teacher_cfg,
+        router_cfg=router_cfg,
     )
     cfg_file.write_text(cfg_content)
     cfg_file.chmod(0o600)
@@ -1691,6 +2132,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "--timeout", f"{timeout_sec}s",
             "-q"
         ]
+        if tier:
+            cmd.extend(["--tier", str(tier).strip().lower()])
         
         proc = subprocess.Popen(
             cmd,
@@ -1759,6 +2202,12 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "resolved": grade_res.get("resolved"),
             "system1_metrics": extract_task_system1_metrics(traj),
             "knowledge_metrics": extract_task_knowledge_metrics(traj),
+            "routing_metrics": extract_task_routing_metrics(
+                traj,
+                requested_tier=tier,
+                adapter_id=adapter_id,
+                local_gatekeeper=local_gatekeeper,
+            ),
             "grade_feedback_trajectory_id": feedback_traj_id,
             "stdout": stdout_output,
             "stderr": stderr_output,
@@ -1767,6 +2216,11 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                 effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens),
                 compaction_pressure_only,
                 compaction_min_iterations,
+                requested_tier=tier,
+                adapter_id=adapter_id,
+                router_mode=(router_cfg or {}).get("mode"),
+                teacher_origin=(teacher_cfg or {}).get("base_url"),
+                teacher_model=(teacher_cfg or {}).get("model"),
             ),
             "trajectory": traj
         }
@@ -1831,7 +2285,10 @@ def main():
             "[--embedding-model NAME] [--system1-url URL] [--system1-model NAME] "
             "[--system1-loop-guard-mode MODE] [--system1-fallback-on-error BOOL] "
             "[--compaction-probe-timeout DURATION] [--retry-on-timeout BOOL] "
-            "[--compaction-pressure-only [BOOL]] [--compaction-min-iterations N] [--swe-sandbox-image IMAGE]"
+            "[--compaction-pressure-only [BOOL]] [--compaction-min-iterations N] [--swe-sandbox-image IMAGE] "
+            "[--tier auto|tier1|tier2] [--adapter-id ID] [--teacher-base-url URL] "
+            "[--teacher-api-key KEY] [--teacher-model NAME] [--router-mode off|explicit|auto] "
+            "[--router-allow-private [BOOL]] [--local-gatekeeper]"
         )
         sys.exit(1)
         
@@ -1940,6 +2397,25 @@ def main():
         print("Error: --reasoning-budget-tokens must be a non-negative integer")
         sys.exit(2)
 
+    local_gatekeeper = "--local-gatekeeper" in sys.argv
+    try:
+        routing_cfg = resolve_teacher_router_config(
+            teacher_base_url=_extract_cli_value_strict(sys.argv, "--teacher-base-url"),
+            teacher_api_key=_extract_cli_value_strict(sys.argv, "--teacher-api-key"),
+            teacher_model=_extract_cli_value_strict(sys.argv, "--teacher-model"),
+            router_mode=_extract_cli_value_strict(sys.argv, "--router-mode"),
+            router_allow_private=_extract_cli_bool(sys.argv, "--router-allow-private"),
+            requested_tier=_extract_cli_value_strict(sys.argv, "--tier"),
+            local_gatekeeper=local_gatekeeper,
+        )
+        adapter_id = (_extract_cli_value_strict(sys.argv, "--adapter-id") or "").strip() or None
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(2)
+    requested_tier = routing_cfg["requested_tier"]
+    teacher_cfg = routing_cfg["teacher_cfg"]
+    router_cfg = routing_cfg["router_cfg"]
+
     system1_url = _extract_cli_value(sys.argv, "--system1-url")
     system1_model = _extract_cli_value(sys.argv, "--system1-model")
     system1_loop_guard_mode = _extract_cli_value(sys.argv, "--system1-loop-guard-mode")
@@ -1965,11 +2441,20 @@ def main():
         batch_dir = RESULTS_DIR / f"batch_{manifest_file.stem}_{batch_timestamp}"
     batch_dir.mkdir(parents=True, exist_ok=True)
     
-    resolved_model, resolved_base_url, _ = resolve_llm_config(model, base_url, api_key)
+    try:
+        resolved_model, resolved_base_url, _ = resolve_llm_config(model, base_url, api_key)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(2)
     eff_reasoning_budget = effective_reasoning_budget_tokens(resolved_model, reasoning_budget_tokens)
     rb_suffix = " (default)" if reasoning_budget_tokens is None else ""
     print(f"[+] Loaded {len(tasks)} tasks from {manifest_file} (Timeout: {timeout_sec}s, Max iterations: {max_iterations})")
-    print(f"[+] Model: {resolved_model} (Base URL: {resolved_base_url}, reasoning_budget_tokens={eff_reasoning_budget}{rb_suffix})")
+    print(f"[+] Model: {resolved_model} (Origin: {normalize_origin(resolved_base_url) or '<invalid-url>'}, reasoning_budget_tokens={eff_reasoning_budget}{rb_suffix})")
+    if requested_tier or adapter_id or local_gatekeeper:
+        print(
+            f"[+] Routing: tier={requested_tier or 'default'}, adapter_id={adapter_id or '(none)'}, "
+            f"local_gatekeeper={local_gatekeeper}"
+        )
     if shared_data_dir is not None:
         print(f"[+] Shared data_dir: {shared_data_dir} (inject_grade_feedback={inject_grade_feedback_flag})")
     elif seed_data_dir is not None:
@@ -2005,6 +2490,11 @@ def main():
         eff_reasoning_budget,
         compaction_pressure_only,
         compaction_min_iterations,
+        requested_tier=requested_tier,
+        adapter_id=adapter_id,
+        router_mode=(router_cfg or {}).get("mode"),
+        teacher_origin=(teacher_cfg or {}).get("base_url"),
+        teacher_model=(teacher_cfg or {}).get("model"),
     )
     meta_file = batch_dir / "batch_meta.json"
     batch_verified = False
@@ -2037,6 +2527,16 @@ def main():
                 elif not batch_verified and not allow_legacy_resume:
                     print(f"Error: Cannot --resume unverifiable legacy rollout {out_file}; pass --allow-legacy-resume to opt in")
                     sys.exit(2)
+                if local_gatekeeper or requested_tier == "tier1":
+                    r = {
+                        **r,
+                        "routing_metrics": extract_task_routing_metrics(
+                            r.get("trajectory"),
+                            requested_tier=requested_tier,
+                            adapter_id=adapter_id,
+                            local_gatekeeper=local_gatekeeper,
+                        ),
+                    }
                 print(f"\n[{i+1}/{len(tasks)}] Resuming {t_id} (already completed)")
                 results.append(r)
                 if r.get("grading_status") == "graded":
@@ -2079,6 +2579,16 @@ def main():
                 task_kwargs["embedding_model"] = embedding_model
             if swe_sandbox_image:
                 task_kwargs["swe_sandbox_image"] = swe_sandbox_image
+            if requested_tier:
+                task_kwargs["tier"] = requested_tier
+            if adapter_id:
+                task_kwargs["adapter_id"] = adapter_id
+            if teacher_cfg is not None:
+                task_kwargs["teacher_cfg"] = teacher_cfg
+            if router_cfg is not None:
+                task_kwargs["router_cfg"] = router_cfg
+            if local_gatekeeper:
+                task_kwargs["local_gatekeeper"] = True
             r = run_single_task(t, **task_kwargs)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")
@@ -2093,6 +2603,12 @@ def main():
                 "benchmark_reward": 0.0,
                 "resolved": False,
                 "eval_details": f"Execution error: {e}",
+                "routing_metrics": extract_task_routing_metrics(
+                    {},
+                    requested_tier=requested_tier,
+                    adapter_id=adapter_id,
+                    local_gatekeeper=local_gatekeeper,
+                ),
             }
             with open(out_file, "w") as f:
                 json.dump(r, f, indent=2)
@@ -2108,9 +2624,14 @@ def main():
             if r.get("resolved"):
                 swe_resolved_count += 1
                 
-    batch_agg = summarize_batch_metrics(results)
+    batch_agg = summarize_batch_metrics(
+        results,
+        requested_tier=requested_tier,
+        local_gatekeeper=local_gatekeeper,
+    )
     s1_agg = batch_agg["system1_metrics"]
     know_agg = batch_agg["knowledge_metrics"]
+    route_agg = batch_agg["routing_metrics"]
     per_bench = batch_agg["per_benchmark"]
 
     print(f"\n========================================================")
@@ -2147,6 +2668,15 @@ def main():
             f"fallbacks={s1_agg['fallback_count']}, errors={s1_agg['error_count']}"
         )
     
+    if requested_tier or local_gatekeeper or route_agg["route_event_count"] > 0 or route_agg["gatekeeper_violations"]:
+        print(
+            f"    Routing Telemetry: verified={route_agg['tasks_with_route_telemetry']}/{len(results)}, "
+            f"events={route_agg['route_event_count']}, "
+            f"tiers={route_agg['effective_tiers']}, "
+            f"tier2_dispatched_tasks={route_agg['tier2_dispatched_tasks']}, "
+            f"blocked_tasks={route_agg['escalation_blocked_tasks']}"
+        )
+
     summary_file = batch_dir / f"summary.json"
     with open(summary_file, "w") as f:
         json.dump({
@@ -2175,6 +2705,10 @@ def main():
             "per_benchmark": per_bench,
             "system1_metrics": s1_agg,
             "knowledge_metrics": know_agg,
+            "routing_metrics": route_agg,
+            "requested_tier": requested_tier,
+            "adapter_id": adapter_id,
+            "local_gatekeeper": local_gatekeeper,
             "swe_total": swe_total,
             "swe_patches_generated": swe_patch_count,
             "swe_patch_rate": swe_patch_count / swe_total if swe_total else 0,
@@ -2191,10 +2725,15 @@ def main():
                 "exit_code": r.get("exit_code", -1),
                 "system1_metrics": r.get("system1_metrics"),
                 "knowledge_metrics": r.get("knowledge_metrics"),
+                "routing_metrics": r.get("routing_metrics"),
                 "eval_details": r.get("eval_details"),
             } for r in results]
         }, f, indent=2)
     print(f"    Saved batch summary to {summary_file}")
+    if (local_gatekeeper or requested_tier == "tier1") and route_agg["gatekeeper_violations"]:
+        for v in route_agg["gatekeeper_violations"]:
+            print(f"[!] Gatekeeper violation on {v['task_id']}: {v['violation']}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

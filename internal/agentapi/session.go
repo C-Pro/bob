@@ -23,11 +23,13 @@ const (
 
 // RunDescriptor captures the execution context and constraints of an agent run.
 type RunDescriptor struct {
-	RunID         string            `json:"run_id"`
-	Session       SessionRef        `json:"session"`
-	Actor         Actor             `json:"actor"`
-	Kind          ExecutionKind     `json:"kind"`
-	Model         string            `json:"model"`
-	MaxIterations int               `json:"max_iterations"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
+	RunID            string            `json:"run_id"`
+	Session          SessionRef        `json:"session"`
+	Actor            Actor             `json:"actor"`
+	Kind             ExecutionKind     `json:"kind"`
+	Model            string            `json:"model"`
+	MaxIterations    int               `json:"max_iterations"`
+	RequestedTier    string            `json:"requested_tier,omitempty"`
+	CLIExplicitTier2 bool              `json:"cli_explicit_tier2,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 }

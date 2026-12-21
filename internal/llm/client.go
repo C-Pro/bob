@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,16 +69,24 @@ func (e *TimeoutError) Unwrap() error {
 	return e.Cause
 }
 
+// ErrNoChoices indicates the provider returned a 200 response with zero completion choices.
+var ErrNoChoices = errors.New("no completion choices returned by API")
+
+// ErrCrossOriginRedirect is returned when an HTTP client refuses to follow a cross-origin redirect.
+var ErrCrossOriginRedirect = errors.New("refusing cross-origin redirect for LLM request")
+
 // Client wraps the official go-openai client and configuration for LLM requests.
 type Client struct {
-	cfg              *config.Config
-	apiClient        *openai.Client
-	baseURL          string
-	apiKey           string
-	maxRetries       int
-	baseDelay        time.Duration
-	requestTimeout   time.Duration
-	firstByteTimeout time.Duration
+	cfg                *config.Config
+	apiClient          *openai.Client
+	baseURL            string
+	apiKey             string
+	maxRetries         int
+	baseDelay          time.Duration
+	requestTimeout     time.Duration
+	firstByteTimeout   time.Duration
+	transport          *geminiTransport
+	extraRedactSecrets []string
 }
 
 const maxEmbeddingErrorBodyBytes = 64 * 1024
@@ -103,7 +112,8 @@ func shouldSkipReasoningBudget(ctx context.Context) bool {
 	return skip
 }
 
-// geminiTransport preserves thought_signatures and extra_content metadata required by Google Gemini models during multi-turn tool calling.
+// geminiTransport preserves observed thought_signatures and extra_content metadata
+// (scoped strictly by tool-call ID) and applies reasoning normalization/budgeting.
 type geminiTransport struct {
 	base                    http.RoundTripper
 	mu                      sync.RWMutex
@@ -112,9 +122,28 @@ type geminiTransport struct {
 	reasoningBudgetExplicit bool
 	reasoningEffort         string
 	defaultModel            string
+	geminiCompat            bool
+	geminiCompatOverride    *bool
 }
 
-func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reasoningBudgetExplicit bool, reasoningEffort, defaultModel string) *geminiTransport {
+func isGeminiEndpoint(rawBaseURL string) bool {
+	trimmed := strings.TrimSpace(rawBaseURL)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	return host == "generativelanguage.googleapis.com"
+}
+
+func isGeminiModelName(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "gemini")
+}
+
+func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reasoningBudgetExplicit bool, reasoningEffort, defaultModel string, geminiCompat bool) *geminiTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
@@ -125,6 +154,7 @@ func newGeminiTransport(base http.RoundTripper, reasoningBudgetTokens int, reaso
 		reasoningBudgetExplicit: reasoningBudgetExplicit,
 		reasoningEffort:         strings.ToLower(strings.TrimSpace(reasoningEffort)),
 		defaultModel:            defaultModel,
+		geminiCompat:            geminiCompat,
 	}
 }
 
@@ -234,8 +264,6 @@ func (g *geminiTransport) extractThoughtSignaturesAndNormalize(data []byte) []by
 				continue
 			}
 			tcID, _ := tc["id"].(string)
-			fn, _ := tc["function"].(map[string]interface{})
-			fnName, _ := fn["name"].(string)
 
 			tcSig := msgSig
 			if sig, ok := tc["thought_signature"].(string); ok && sig != "" {
@@ -249,13 +277,8 @@ func (g *geminiTransport) extractThoughtSignaturesAndNormalize(data []byte) []by
 				}
 			}
 
-			if tcSig != "" {
-				if tcID != "" {
-					g.signatures[tcID] = tcSig
-				}
-				if fnName != "" {
-					g.signatures[fnName] = tcSig
-				}
+			if tcSig != "" && tcID != "" {
+				g.signatures[tcID] = tcSig
 			}
 		}
 	}
@@ -314,8 +337,15 @@ func (g *geminiTransport) injectThoughtSignatures(bodyMap map[string]interface{}
 		return false
 	}
 
+	modelName, _ := bodyMap["model"].(string)
+
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+
+	allowSynthetic := g.geminiCompat || isGeminiModelName(modelName)
+	if g.geminiCompatOverride != nil {
+		allowSynthetic = *g.geminiCompatOverride
+	}
 
 	modified := false
 	for _, msgVal := range messages {
@@ -341,19 +371,20 @@ func (g *geminiTransport) injectThoughtSignatures(bodyMap map[string]interface{}
 			}
 
 			tcID, _ := tc["id"].(string)
-			fn, _ := tc["function"].(map[string]interface{})
-			fnName, _ := fn["name"].(string)
 
 			if _, hasSig := tc["thought_signature"]; hasSig {
 				continue
 			}
 
-			sig := g.signatures[tcID]
-			if sig == "" {
-				sig = g.signatures[fnName]
+			sig := ""
+			if tcID != "" {
+				sig = g.signatures[tcID]
+			}
+			if sig == "" && allowSynthetic {
+				sig = "skip_thought_signature_validator"
 			}
 			if sig == "" {
-				sig = "skip_thought_signature_validator"
+				continue
 			}
 
 			tc["thought_signature"] = sig
@@ -449,17 +480,20 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 		defaultModel = cfg.OpenAIModel
 	}
 
+	geminiCompat := isGeminiEndpoint(effectiveBaseURL) || isGeminiModelName(defaultModel)
+	gt := newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel, geminiCompat)
+
 	var geminiWrappedClient *http.Client
 	var baseCheckRedirect func(req *http.Request, via []*http.Request) error
 	if httpClient != nil {
 		cCopy := *httpClient
 		baseCheckRedirect = httpClient.CheckRedirect
-		cCopy.Transport = newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel)
+		cCopy.Transport = gt
 		cCopy.Timeout = requestTimeout
 		geminiWrappedClient = &cCopy
 	} else {
 		geminiWrappedClient = &http.Client{
-			Transport: newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel),
+			Transport: gt,
 			Timeout:   requestTimeout,
 		}
 	}
@@ -467,7 +501,7 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 		if len(via) > 0 {
 			same, err := config.SameOrigin(via[0].URL.String(), req.URL.String())
 			if err != nil || !same {
-				return errors.New("refusing cross-origin redirect for LLM request")
+				return ErrCrossOriginRedirect
 			}
 		}
 		if baseCheckRedirect != nil {
@@ -489,7 +523,38 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 		baseDelay:        10 * time.Millisecond,
 		requestTimeout:   requestTimeout,
 		firstByteTimeout: firstByteTimeout,
+		transport:        gt,
 	}
+}
+
+// NewTeacherClient constructs an isolated Tier 2 teacher *Client from cfg.BuildTeacherLLMConfig().
+// Returns (nil, tc, nil) when no teacher endpoint/model is configured.
+func NewTeacherClient(cfg *config.Config, httpClient *http.Client) (*Client, config.TeacherConfig, error) {
+	if cfg == nil {
+		return nil, config.TeacherConfig{}, errors.New("configuration is required")
+	}
+	teacherCfg, tc, err := cfg.BuildTeacherLLMConfig()
+	if err != nil {
+		return nil, config.TeacherConfig{}, err
+	}
+	if !tc.Configured {
+		return nil, tc, nil
+	}
+	client := NewClient(teacherCfg, httpClient)
+	client.extraRedactSecrets = append(client.extraRedactSecrets, cfg.OpenAIAPIKey, cfg.GeminiAPIKey, cfg.EmbeddingAPIKey, cfg.TeacherAPIKey, cfg.SystemOneAPIKey)
+	return client, tc, nil
+}
+
+// SetGeminiCompat explicitly overrides whether synthetic Gemini thought_signature placeholders
+// are injected on outbound requests for this client instance.
+func (c *Client) SetGeminiCompat(enabled bool) {
+	if c == nil || c.transport == nil {
+		return
+	}
+	c.transport.mu.Lock()
+	val := enabled
+	c.transport.geminiCompatOverride = &val
+	c.transport.mu.Unlock()
 }
 
 // OpenAIClient returns the underlying *openai.Client instance.
@@ -565,9 +630,9 @@ func (c *Client) sanitizeErrorText(s string) string {
 	if s == "" || c == nil {
 		return s
 	}
-	secrets := []string{c.apiKey}
+	secrets := append([]string{c.apiKey}, c.extraRedactSecrets...)
 	if c.cfg != nil {
-		secrets = append(secrets, c.cfg.OpenAIAPIKey, c.cfg.GeminiAPIKey, c.cfg.EmbeddingAPIKey)
+		secrets = append(secrets, c.cfg.OpenAIAPIKey, c.cfg.GeminiAPIKey, c.cfg.EmbeddingAPIKey, c.cfg.TeacherAPIKey, c.cfg.SystemOneAPIKey)
 	}
 	out := s
 	for _, secret := range secrets {
@@ -620,10 +685,18 @@ func (c *Client) formatAPIError(ctx context.Context, err error) error {
 	}
 	errStr := c.sanitizeErrorText(err.Error())
 	if strings.HasPrefix(errStr, "LLM API") {
-		return errors.New(errStr)
+		return &sanitizedWrappedError{msg: errStr, err: err}
 	}
-	return fmt.Errorf("LLM API error: %s", errStr)
+	return &sanitizedWrappedError{msg: "LLM API error: " + errStr, err: err}
 }
+
+type sanitizedWrappedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedWrappedError) Error() string { return e.msg }
+func (e *sanitizedWrappedError) Unwrap() error { return e.err }
 
 func (c *Client) terminalTimeout(err error, attempt int) *TimeoutError {
 	var timeoutErr *TimeoutError
@@ -674,7 +747,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req openai.ChatComple
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if attempt > 0 {
 			delay := c.baseDelay * (1 << (attempt - 1))
-			slog.Warn("llm request failed, retrying", "attempt", attempt, "max_retries", c.maxRetries, "delay", delay, "error", lastErr)
+			slog.Warn("llm request failed, retrying", "attempt", attempt, "max_retries", c.maxRetries, "delay", delay, "error", c.sanitizeErrorText(lastErr.Error()))
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -693,7 +766,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req openai.ChatComple
 		}
 		if err == nil {
 			if len(resp.Choices) == 0 {
-				return nil, errors.New("no completion choices returned by API")
+				return nil, ErrNoChoices
 			}
 			return &resp, nil
 		}

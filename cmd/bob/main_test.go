@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1076,7 +1077,7 @@ func TestRun_SkillApprove_ResolvesConfiguredEmbedder(t *testing.T) {
 	unkeyedCfg := filepath.Join(dir, "unkeyed.yaml")
 	require.NoError(t, os.WriteFile(unkeyedCfg, []byte(`llm:
   api_key: ""
-  base_url: "`+ts.URL+`"
+  base_url: "https://api.example.com/v1"
   model: "test-model"
   embedding_model: "text-embedding-3-small"
 data_dir: "`+dataDir+`"
@@ -1140,4 +1141,186 @@ data_dir: "`+dataDir+`"
 	require.Equal(t, 0, code, stderr.String())
 	assert.GreaterOrEqual(t, embedCalls, 1)
 	assert.Contains(t, stdout.String(), "has been approved and activated")
+}
+
+func TestRun_CheckModels(t *testing.T) {
+	t.Run("flag mutual exclusion and smoke requirement", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, 2, run([]string{"--smoke"}, nil, &stdout, &stderr))
+		assert.Contains(t, stderr.String(), "--smoke requires --check-models")
+
+		for _, args := range [][]string{
+			{"--check-models", "-p", "hi"},
+			{"--check-models", "--sleep"},
+			{"--check-models", "--skill", "list"},
+			{"--check-models", "--memory", "list"},
+			{"--check-models", "--init-config"},
+			{"--check-models", "--purge-caches"},
+			{"--check-models", "--model", "foo"},
+			{"--check-models", "--mount", ".:ro"},
+		} {
+			stdout.Reset()
+			stderr.Reset()
+			assert.Equal(t, 2, run(args, nil, &stdout, &stderr), "args=%v", args)
+		}
+	})
+
+	t.Run("probes configured roles without leaking secrets", func(t *testing.T) {
+		primaryCalls := 0
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-35B-A3B"}]}`))
+				return
+			}
+			primaryCalls++
+			if primaryCalls == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"echo_ping","arguments":"{\"ping\":\"pong\"}"}}]}}]}`))
+		}))
+		defer primarySrv.Close()
+
+		teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"rejected secret-teacher-token"}}`))
+		}))
+		defer teacherSrv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "check.yaml")
+		cfgYAML := `
+llm:
+  base_url: "` + primarySrv.URL + `/v1"
+  model: "qwen4-35B-A3B"
+  adapter_id: "lora-v1"
+teacher:
+  base_url: "` + teacherSrv.URL + `/api/v1"
+  api_key: "secret-teacher-token"
+  model: "qwen4-teacher"
+`
+		require.NoError(t, os.WriteFile(cfgPath, []byte(cfgYAML), 0o600))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--check-models", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 0, code, stderr.String())
+		out := stdout.String()
+		assert.Contains(t, out, "[tier1]")
+		assert.Contains(t, out, "model_listed=true")
+		assert.Contains(t, out, "adapter_id=lora-v1 adapter_verified=operator_asserted")
+		assert.Contains(t, out, "[tier2]")
+		assert.Contains(t, out, "model_listed=unknown")
+		assert.NotContains(t, out, "secret-teacher-token")
+		assert.NotContains(t, stderr.String(), "secret-teacher-token")
+
+		// --smoke runs completion + echo_ping check and exits non-zero when tier2 smoke fails.
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"--check-models", "--smoke", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout.String(), "tool_call_verified=true")
+		assert.Contains(t, stdout.String(), "tool_call_verified=false")
+		assert.NotContains(t, stdout.String(), "secret-teacher-token")
+	})
+
+	t.Run("discovery-only HTTP 401 returns non-zero exit code", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("do-not-leak-key"))
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "unauth.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`
+llm:
+  base_url: "`+srv.URL+`/v1"
+  api_key: "do-not-leak-key"
+  model: "qwen4"
+`), 0o600))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--check-models", "--config", cfgPath}, nil, &stdout, &stderr)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout.String(), "reachable=true")
+		assert.Contains(t, stdout.String(), "HTTP 401")
+		assert.NotContains(t, stdout.String(), "do-not-leak-key")
+	})
+}
+
+func TestRun_TierFlagValidationAndHelpWarning(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--help"}, nil, &stdout, &stderr)
+	assert.Equal(t, 0, code)
+	assert.Contains(t, stderr.String(), "-tier")
+	assert.Contains(t, stderr.String(), "WARNING")
+	assert.Contains(t, stderr.String(), "teacher endpoint")
+
+	for _, args := range [][]string{
+		{"-p", "hi", "--tier", "invalid"},
+		{"-p", "hi", "--tier", ""},
+		{"--check-models", "--tier", "tier1"},
+		{"--sleep", "--tier", "tier1"},
+		{"--skill", "--tier", "tier1", "list"},
+		{"--memory", "--tier", "tier1", "list"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		assert.Equal(t, 2, run(args, nil, &stdout, &stderr), "args=%v", args)
+	}
+}
+
+func TestRun_TierFlagEndToEndCLIExplicitTier2(t *testing.T) {
+	var primaryCalls, teacherCalls int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&primaryCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"primary-reply"},"finish_reason":"stop"}]}`))
+	}))
+	defer primarySrv.Close()
+
+	teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&teacherCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"teacher-reply"},"finish_reason":"stop"}]}`))
+	}))
+	defer teacherSrv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+llm:
+  base_url: "`+primarySrv.URL+`/v1"
+  model: "local-actor"
+teacher:
+  base_url: "`+teacherSrv.URL+`/v1"
+  model: "cloud-teacher"
+router:
+  mode: "explicit"
+  allow_private: false
+data_dir: "`+dataDir+`"
+`), 0o600))
+
+	// --tier tier2 with explicit CLI flag authorizes the configured teacher origin.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--config", cfgPath, "--tier", "tier2", "-q", "-p", "Say hello"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "teacher-reply\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+	assert.Equal(t, int32(0), atomic.LoadInt32(&primaryCalls))
+	assert.Contains(t, stderr.String(), "explicit --tier tier2 enabled")
+
+	// --tier tier1 pins primary even when teacher is configured.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--config", cfgPath, "--tier", "tier1", "-q", "-p", "Say hello"}, nil, &stdout, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	assert.Equal(t, "primary-reply\n", stdout.String())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
 }

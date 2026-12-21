@@ -183,8 +183,9 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 	}
 	trajID := turn.Run.RunID
 
-	// Normalize session reference
-	feID := strings.ToLower(strings.TrimSpace(turn.Run.Session.FrontendID))
+	// Preserve raw frontend provenance independently of legacy defaulting for routing/privacy gating.
+	rawFeID := strings.ToLower(strings.TrimSpace(turn.Run.Session.FrontendID))
+	feID := rawFeID
 	if feID == "" {
 		feID = "besedka"
 		turn.Run.Session.FrontendID = feID
@@ -230,6 +231,8 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 		}
 	}
 	activeSkills, activeMemories, manifestJSON := extractTurnKnowledgeProvenance(ctx, turn.Run.Metadata, bindings.Tools)
+	missingBesedkaManifest := strings.EqualFold(feID, "besedka") && !turn.Run.Session.IsDM && strings.TrimSpace(turn.Run.Metadata["context_manifest"]) == ""
+	hasProtectedContext := len(activeSkills) > 0 || len(activeMemories) > 0 || metadataHasProtectedContext(turn.Run.Metadata) || missingBesedkaManifest
 
 	trajStore := e.resolveTrajectoryStore(ctx, turn.Run.Session.SessionID, turn.Run.Session.IsDM)
 	privacy, exportApproved := trajectory.DerivePrivacyLevel(turn.Run.Session.IsDM, userInput, turn.SystemPrompt, activeSkills)
@@ -330,19 +333,23 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 		}
 
 		fsmReq := fsm.ToolLoopRequest{
-			RunID:            turn.Run.RunID,
-			ChatID:           turn.Run.Session.SessionID,
-			UserID:           turn.Run.Actor.ID,
-			IsDM:             turn.Run.Session.IsDM,
-			FrontendID:       feID,
-			ScopeID:          turn.Run.Session.ScopeID,
-			ExecutionKind:    turn.Run.Kind,
-			Model:            model,
-			Messages:         llmMsgs,
-			Toolset:          bindings.Tools,
-			MaxIterations:    maxIterations,
-			SourceMessageSeq: sourceMsgSeq,
-			ProgressObserver: fsmProgObs,
+			RunID:                     turn.Run.RunID,
+			ChatID:                    turn.Run.Session.SessionID,
+			UserID:                    turn.Run.Actor.ID,
+			IsDM:                      turn.Run.Session.IsDM,
+			FrontendID:                feID,
+			ScopeID:                   turn.Run.Session.ScopeID,
+			ExecutionKind:             turn.Run.Kind,
+			Model:                     model,
+			Messages:                  llmMsgs,
+			Toolset:                   bindings.Tools,
+			MaxIterations:             maxIterations,
+			SourceMessageSeq:          sourceMsgSeq,
+			RequestedTier:             turn.Run.RequestedTier,
+			CLIExplicitTier2:          turn.Run.CLIExplicitTier2,
+			FrontendProvenanceMissing: rawFeID == "",
+			HasProtectedContext:       hasProtectedContext,
+			ProgressObserver:          fsmProgObs,
 		}
 
 		fsmRes, err := fsmEngine.RunToolLoop(ctx, fsmReq)
@@ -382,6 +389,17 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 				slog.Error("fsm tool loop persistence failure, blocking volatile fallback", "session", turn.Run.Session.SessionID, "error", err)
 				if trajStore != nil {
 					termPayload := buildTerminalPayload(1, "fsm_failed", true, "")
+					if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, 1, termPayload); evErr == nil {
+						_ = trajStore.RecordEvent(ctx, termEv)
+					}
+					_ = trajStore.ReconcileTerminalRuns(ctx)
+				}
+				return agentapi.Result{}, runErr
+			}
+			if errors.Is(err, llm.ErrRouteDenied) || errors.Is(err, llm.ErrTeacherUnavailable) {
+				slog.Warn("fsm tool loop blocked by routing policy, blocking volatile fallback", "session", turn.Run.Session.SessionID, "error", err)
+				if trajStore != nil {
+					termPayload := buildTerminalPayload(1, "route_denied", true, "")
 					if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, 1, termPayload); evErr == nil {
 						_ = trajStore.RecordEvent(ctx, termEv)
 					}
@@ -430,6 +448,113 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 
 		var reply string
 		var rawExec *toolsetExecutor
+		routerClient, _ := e.llmClient.(*llm.Router)
+		volDispatchSeq := 0
+		if trajStore != nil && routerClient != nil {
+			if seqProvider, ok := trajStore.(interface {
+				NextDispatchSeq(ctx context.Context, runID string) (int, error)
+			}); ok {
+				nextSeq, seqErr := seqProvider.NextDispatchSeq(ctx, turn.Run.RunID)
+				if seqErr != nil {
+					return agentapi.Result{}, fmt.Errorf("failed to allocate volatile route dispatch_seq: %w", seqErr)
+				}
+				if nextSeq > 0 {
+					volDispatchSeq = nextSeq - 1
+				}
+			}
+		}
+		recordVolDecision := func(dCtx context.Context, phase string, attempt int, d llm.RouteDecision, resp *openai.ChatCompletionResponse, _ error) {
+			if trajStore == nil {
+				return
+			}
+			volDispatchSeq++
+			recCtx := dCtx
+			var cancel context.CancelFunc
+			if dCtx.Err() != nil {
+				recCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+			}
+			if ev, evErr := trajectory.MakeModelRouteEvent(trajID, turn.Run.RunID, fallbackGen, attempt, trajectory.ModelRoutePayload{
+				DispatchSeq:  volDispatchSeq,
+				Phase:        phase,
+				Attempt:      attempt,
+				FromTier:     d.FromTier,
+				TargetTier:   d.TargetTier,
+				SelectedTier: d.SelectedTier,
+				Model:        d.Model,
+				AdapterID:    d.AdapterID,
+				Reason:       d.Reason,
+				Outcome:      d.Outcome,
+				ErrorClass:   d.ErrorClass,
+				LatencyMS:    d.LatencyMS,
+			}); evErr == nil {
+				_ = trajStore.RecordEvent(recCtx, ev)
+			}
+			if resp != nil && len(resp.Choices) > 0 {
+				msg := resp.Choices[0].Message
+				stepID := fmt.Sprintf("resp_vol_%s_seq%d", phase, volDispatchSeq)
+				if ev, evErr := trajectory.MakeLLMResponseEventWithMeta(trajID, turn.Run.RunID, fallbackGen, attempt, phase, stepID, attempt, trajectory.LLMResponsePayload{
+					Content:          msg.Content,
+					ReasoningContent: msg.ReasoningContent,
+					ToolCalls:        msg.ToolCalls,
+					DispatchSeq:      volDispatchSeq,
+					Tier:             d.SelectedTier,
+					Model:            d.Model,
+					AdapterID:        d.AdapterID,
+				}); evErr == nil {
+					_ = trajStore.RecordEvent(recCtx, ev)
+				}
+			}
+		}
+		buildVolRoute := func() llm.RouteRequest {
+			// On volatile fallback after FSM failure (fallbackGen == 2), conservatively pin to primary
+			// instead of recomputing Teacher authorization or resetting durable privacy/escalation state.
+			if fallbackGen >= 2 {
+				return llm.RouteRequest{
+					RequestedTier:      llm.TierPrimary,
+					ActiveTier:         llm.TierPrimary,
+					TargetTier:         llm.TierPrimary,
+					FrontendID:         rawFeID,
+					IsDM:               turn.Run.Session.IsDM,
+					PrivacySensitivity: llm.SensitivityUnknown,
+					Reason:             "volatile_fallback_primary_only",
+				}
+			}
+			sens := llm.SensitivityUnknown
+			if turn.Run.Session.IsDM || rawFeID == "" || !strings.EqualFold(rawFeID, "besedka") {
+				sens = llm.SensitivityPrivate
+			}
+			reqTier := strings.ToLower(strings.TrimSpace(turn.Run.RequestedTier))
+			if rawFeID == "" {
+				reqTier = llm.TierPrimary
+				sens = llm.SensitivityUnknown
+			} else if reqTier == "" {
+				reqTier = llm.TierAuto
+			}
+			authOrigin := ""
+			if turn.Run.CLIExplicitTier2 && strings.EqualFold(rawFeID, "cli") && reqTier == llm.TierTeacher && routerClient != nil {
+				authOrigin = routerClient.TeacherOrigin()
+			}
+			return llm.RouteRequest{
+				RequestedTier:           reqTier,
+				ActiveTier:              llm.TierPrimary,
+				FrontendID:              rawFeID,
+				IsDM:                    turn.Run.Session.IsDM,
+				PrivacySensitivity:      sens,
+				CLIExplicitTier2:        turn.Run.CLIExplicitTier2 && strings.EqualFold(rawFeID, "cli") && reqTier == llm.TierTeacher,
+				AuthorizedTeacherOrigin: authOrigin,
+			}
+		}
+		recordToollessFailure := func(reason string) {
+			if trajStore != nil {
+				termPayload := buildTerminalPayload(fallbackGen, reason, true, "")
+				if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, fallbackGen, termPayload); evErr == nil {
+					_ = trajStore.RecordEvent(ctx, termEv)
+				}
+				_ = trajStore.ReconcileTerminalRuns(ctx)
+			}
+		}
+
 		if bindings.Tools != nil {
 			defs, defErr := bindings.Tools.Definitions(ctx)
 			if defErr != nil {
@@ -449,26 +574,61 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 					runID:     turn.Run.RunID,
 					gen:       fallbackGen,
 				}
-				reply, err = e.llmClient.GenerateChatResponseWithToolLoop(ctx, llmMsgs, openaiTools, recExecutor, maxIterations)
+				if routerClient != nil {
+					prevAttachCount := 0
+					reply, err = routerClient.GenerateRoutedChatResponseWithToolLoop(ctx, llmMsgs, openaiTools, recExecutor, maxIterations, buildVolRoute(), llm.VolatileRouteHooks{
+						OnDecision: recordVolDecision,
+						OnToolExecuted: func(_ context.Context, toolName string, _ string, _ error) bool {
+							newCount := len(rawExec.Attachments())
+							hasNewAttachment := newCount > prevAttachCount
+							prevAttachCount = newCount
+							return hasNewAttachment || fsm.ToolResultMayIntroducePrivateData(toolName, nil)
+						},
+					})
+				} else {
+					reply, err = e.llmClient.GenerateChatResponseWithToolLoop(ctx, llmMsgs, openaiTools, recExecutor, maxIterations)
+				}
 				if err != nil {
-					if trajStore != nil {
-						termPayload := buildTerminalPayload(fallbackGen, "volatile_failed", true, "")
-						if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, fallbackGen, termPayload); evErr == nil {
-							_ = trajStore.RecordEvent(ctx, termEv)
-						}
-						_ = trajStore.ReconcileTerminalRuns(ctx)
-					}
+					recordToollessFailure("volatile_failed")
 					return agentapi.Result{}, fmt.Errorf("volatile tool loop failed: %w", err)
 				}
 			} else {
-				reply, err = e.llmClient.GenerateChatResponse(ctx, llmMsgs)
+				if routerClient != nil {
+					resp, dec, callErr := routerClient.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
+						Model:    model,
+						Messages: llmMsgs,
+					}, buildVolRoute())
+					recordVolDecision(ctx, "loop", 1, dec, resp, callErr)
+					if callErr != nil {
+						err = callErr
+					} else if resp != nil && len(resp.Choices) > 0 {
+						reply = resp.Choices[0].Message.Content
+					}
+				} else {
+					reply, err = e.llmClient.GenerateChatResponse(ctx, llmMsgs)
+				}
 				if err != nil {
+					recordToollessFailure("volatile_failed")
 					return agentapi.Result{}, fmt.Errorf("llm completion failed: %w", err)
 				}
 			}
 		} else {
-			reply, err = e.llmClient.GenerateChatResponse(ctx, llmMsgs)
+			if routerClient != nil {
+				resp, dec, callErr := routerClient.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
+					Model:    model,
+					Messages: llmMsgs,
+				}, buildVolRoute())
+				recordVolDecision(ctx, "loop", 1, dec, resp, callErr)
+				if callErr != nil {
+					err = callErr
+				} else if resp != nil && len(resp.Choices) > 0 {
+					reply = resp.Choices[0].Message.Content
+				}
+			} else {
+				reply, err = e.llmClient.GenerateChatResponse(ctx, llmMsgs)
+			}
 			if err != nil {
+				recordToollessFailure("volatile_failed")
 				return agentapi.Result{}, fmt.Errorf("llm completion failed: %w", err)
 			}
 		}
@@ -572,6 +732,42 @@ func extractTurnKnowledgeProvenance(
 	skills = trajectory.MergeVersionIDs(metaSkills, manifestSkills, ctxSkills, boundSkills)
 	memories = trajectory.MergeVersionIDs(metaMemories, manifestMemories, ctxMemories, boundMemories)
 	return skills, memories, manifestJSON
+}
+
+func metadataHasProtectedContext(metadata map[string]string) bool {
+	if metadata == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(metadata["has_attachments"]), "true") {
+		return true
+	}
+	rawManifest := strings.TrimSpace(metadata["context_manifest"])
+	if rawManifest == "" {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawManifest), &obj); err != nil || len(obj) == 0 {
+		return true
+	}
+	var parsed chatcontext.AssemblyManifest
+	if err := json.Unmarshal([]byte(rawManifest), &parsed); err != nil {
+		return true
+	}
+	if parsed.HasProtectedContext() {
+		return true
+	}
+	// Require all three non-null structural object fields emitted by Assembler.Assemble; otherwise fail closed.
+	for _, key := range []string{"ring_buffer", "budgets", "usage"} {
+		raw, ok := obj[key]
+		if !ok {
+			return true
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+			return true
+		}
+	}
+	return false
 }
 
 type recordingExecutor struct {

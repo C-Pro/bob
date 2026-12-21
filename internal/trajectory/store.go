@@ -1135,13 +1135,17 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 			}
 
 			var startPayload *TurnStartPayload
+			var originalModel string
 			var terminalPayload *TurnTerminalPayload
 			var startTime time.Time
 			var terminalTime time.Time
 			var stepsByGen = make(map[int][]Step)
 			var compSkillsByGen = make(map[int][]string)
 			var compMemoriesByGen = make(map[int][]string)
+			var allRoutes []ModelRoutePayload
+			var llmResponsesByGen = make(map[int][]ActorResponseMeta)
 			var latestOutput string
+			var latestOutputSeq int
 
 			for evRows.Next() {
 				var runID string
@@ -1162,6 +1166,9 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 				case "turn_start":
 					var sp TurnStartPayload
 					if err := json.Unmarshal(payloadBytes, &sp); err == nil {
+						if originalModel == "" && sp.Model != "" {
+							originalModel = sp.Model
+						}
 						startPayload = &sp
 					}
 				case "tool_attempt":
@@ -1185,12 +1192,29 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 							compMemoriesByGen[gen] = append(compMemoriesByGen[gen], state.ActiveMemories...)
 						}
 					}
-				case "llm_response":
-					var respPayload struct {
-						Content string `json:"content"`
-					}
+				case EventTypeLLMResponse:
+					var respPayload LLMResponsePayload
 					if err := json.Unmarshal(payloadBytes, &respPayload); err == nil {
-						latestOutput = respPayload.Content
+						if !strings.EqualFold(phase, "compaction") {
+							if respPayload.DispatchSeq > 0 {
+								if respPayload.DispatchSeq >= latestOutputSeq {
+									latestOutput = respPayload.Content
+									latestOutputSeq = respPayload.DispatchSeq
+								}
+							} else if latestOutputSeq == 0 {
+								latestOutput = respPayload.Content
+							}
+						}
+						llmResponsesByGen[gen] = append(llmResponsesByGen[gen], ActorResponseMeta{
+							Phase:     phase,
+							CreatedAt: evTime,
+							Payload:   respPayload,
+						})
+					}
+				case EventTypeModelRoute:
+					var rp ModelRoutePayload
+					if err := json.Unmarshal(payloadBytes, &rp); err == nil {
+						allRoutes = append(allRoutes, rp)
 					}
 				case "turn_terminal":
 					var tp TurnTerminalPayload
@@ -1252,6 +1276,9 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 			}
 			taskState := FormatTaskStateWithProvenance(startPayload.TaskState, manifestJSON, activeMemories, activeSkills)
 
+			if originalModel == "" {
+				originalModel = startPayload.Model
+			}
 			reconciled := &Trajectory{
 				ID:             trajID,
 				RunID:          startPayload.RunID,
@@ -1259,7 +1286,7 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 				SessionID:      startPayload.SessionID,
 				ScopeID:        startPayload.ScopeID,
 				ActorID:        startPayload.ActorID,
-				Model:          startPayload.Model,
+				Model:          originalModel,
 				ExecutionKind:  startPayload.ExecutionKind,
 				PrivacyLevel:   startPayload.PrivacyLevel,
 				ExportApproved: startPayload.ExportApproved,
@@ -1276,6 +1303,7 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 				Breakdown:      breakdown,
 				Revision:       1,
 			}
+			ApplyRoutingProjection(reconciled, allRoutes, llmResponsesByGen[terminalGen])
 
 			if err := s.insertStagedTx(ctx, tx, reconciled, s.getStagingDelay()); err != nil {
 				return fmt.Errorf("failed to reconcile staged trajectory %s: %w", trajID, err)
@@ -1284,6 +1312,20 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 
 		return nil
 	})
+}
+
+// NextDispatchSeq returns the next monotonic positive dispatch_seq for model_route events on runID.
+func (s *SQLiteStore) NextDispatchSeq(ctx context.Context, runID string) (int, error) {
+	var maxSeq int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(CAST(json_extract(payload, '$.dispatch_seq') AS INTEGER)), 0)
+		FROM agent_trajectory_events
+		WHERE run_id = ? AND event_type = ?
+	`, runID, EventTypeModelRoute).Scan(&maxSeq)
+	if err != nil {
+		return 0, fmt.Errorf("failed to query next dispatch_seq for run %s: %w", runID, err)
+	}
+	return maxSeq + 1, nil
 }
 
 // withRetryTx executes fn within an explicit SQLite transaction, retrying on busy/locked errors.
@@ -1399,6 +1441,23 @@ func trajectoriesSubstantivelyEqual(a, b *Trajectory) bool {
 		a.Breakdown.UserFeedback != b.Breakdown.UserFeedback ||
 		a.Breakdown.FeedbackNote != b.Breakdown.FeedbackNote {
 		return false
+	}
+	if a.InitialTier != b.InitialTier ||
+		a.FinalTier != b.FinalTier ||
+		a.FinalModel != b.FinalModel ||
+		a.FinalAdapterID != b.FinalAdapterID ||
+		a.EscalationCount != b.EscalationCount ||
+		a.EscalationReason != b.EscalationReason ||
+		a.EscalationBlocked != b.EscalationBlocked {
+		return false
+	}
+	if len(a.RoutingHistory) != len(b.RoutingHistory) {
+		return false
+	}
+	for i := range a.RoutingHistory {
+		if a.RoutingHistory[i] != b.RoutingHistory[i] {
+			return false
+		}
 	}
 	return true
 }

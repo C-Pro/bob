@@ -82,6 +82,7 @@ type fileConfig struct {
 		RetryOnTimeout        *bool          `yaml:"retry_on_timeout"`
 		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
 		ReasoningEffort       *string        `yaml:"reasoning_effort"`
+		AdapterID             *string        `yaml:"adapter_id"`
 		Timeout               *time.Duration `yaml:"timeout"`
 		EmbeddingModel        *string        `yaml:"embedding_model"`
 		EmbeddingPrecision    *string        `yaml:"embedding_precision"`
@@ -100,6 +101,20 @@ type fileConfig struct {
 		Model     *string `yaml:"model"`
 		Precision *string `yaml:"precision"`
 	} `yaml:"embedding"`
+	Teacher struct {
+		BaseURL               *string        `yaml:"base_url"`
+		APIKey                *string        `yaml:"api_key"`
+		Model                 *string        `yaml:"model"`
+		ReasoningEffort       *string        `yaml:"reasoning_effort"`
+		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
+		RequestTimeout        *time.Duration `yaml:"request_timeout"`
+		FirstByteTimeout      *time.Duration `yaml:"first_byte_timeout"`
+	} `yaml:"teacher"`
+	Router struct {
+		Mode            *string `yaml:"mode"`
+		AllowPrivate    *bool   `yaml:"allow_private"`
+		EscalateOnStall *bool   `yaml:"escalate_on_stall"`
+	} `yaml:"router"`
 	Web struct {
 		ExaAPIKey               *string        `yaml:"exa_api_key"`
 		ExaBaseURL              *string        `yaml:"exa_base_url"`
@@ -307,6 +322,51 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.LLM.ReasoningEffort != nil {
 		cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(*fc.LLM.ReasoningEffort))
+	}
+	if fc.LLM.AdapterID != nil {
+		cfg.LLMAdapterID = strings.TrimSpace(*fc.LLM.AdapterID)
+	}
+
+	if fc.Teacher.BaseURL != nil {
+		cfg.TeacherBaseURL = strings.TrimSpace(*fc.Teacher.BaseURL)
+		if cfg.TeacherBaseURL != "" && !strings.HasSuffix(cfg.TeacherBaseURL, "/") {
+			cfg.TeacherBaseURL += "/"
+		}
+	}
+	if fc.Teacher.APIKey != nil {
+		cfg.TeacherAPIKey = strings.TrimSpace(*fc.Teacher.APIKey)
+	}
+	if fc.Teacher.Model != nil {
+		cfg.TeacherModel = strings.TrimSpace(*fc.Teacher.Model)
+	}
+	if fc.Teacher.ReasoningEffort != nil {
+		cfg.TeacherReasoningEffort = strings.ToLower(strings.TrimSpace(*fc.Teacher.ReasoningEffort))
+	}
+	if fc.Teacher.ReasoningBudgetTokens != nil {
+		cfg.TeacherReasoningBudgetTokens = *fc.Teacher.ReasoningBudgetTokens
+		cfg.TeacherReasoningBudgetExplicit = true
+	}
+	if fc.Teacher.RequestTimeout != nil {
+		cfg.TeacherRequestTimeout = *fc.Teacher.RequestTimeout
+		if *fc.Teacher.RequestTimeout <= 0 {
+			cfg.teacherRequestTimeoutExplicitInv = true
+		}
+	}
+	if fc.Teacher.FirstByteTimeout != nil {
+		cfg.TeacherFirstByteTimeout = *fc.Teacher.FirstByteTimeout
+		if *fc.Teacher.FirstByteTimeout <= 0 {
+			cfg.teacherFirstByteTimeoutExplicitInv = true
+		}
+	}
+
+	if fc.Router.Mode != nil {
+		cfg.RouterMode = strings.ToLower(strings.TrimSpace(*fc.Router.Mode))
+	}
+	if fc.Router.AllowPrivate != nil {
+		cfg.RouterAllowPrivate = *fc.Router.AllowPrivate
+	}
+	if fc.Router.EscalateOnStall != nil {
+		cfg.RouterEscalateOnStall = *fc.Router.EscalateOnStall
 	}
 
 	if fc.LLM.EmbeddingModel != nil {
@@ -634,8 +694,8 @@ func LoadFromFile(path string) (*Config, error) {
 
 // ValidateCLI checks that configuration is valid for CLI execution mode.
 func (c *Config) ValidateCLI() error {
-	if strings.TrimSpace(c.OpenAIAPIKey) == "" && strings.TrimSpace(c.GeminiAPIKey) == "" {
-		return errors.New("api_key is required in config")
+	if !c.PrimaryLLMConfigured() {
+		return errors.New("api_key is required in config unless primary base_url is loopback")
 	}
 	if strings.TrimSpace(c.OpenAIModel) == "" && strings.TrimSpace(c.GeminiModel) == "" {
 		return errors.New("model is required in config")
@@ -727,6 +787,9 @@ func (c *Config) ValidateCLI() error {
 	if err := c.ValidateSleep(); err != nil {
 		return err
 	}
+	if err := c.ValidateRouter(); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -736,9 +799,10 @@ const ConfigTemplateContent = `# Bob Agent Configuration
 # Permissions: 0600 (chmod 600 ~/.config/bob/config.yaml)
 
 llm:
-  api_key: "" # Required: OpenAI or Google Gemini API key
+  api_key: "" # Required for non-loopback remote origins; may be empty for keyless loopback endpoints (127.0.0.1, localhost, ::1)
   # base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
   model: "gemini-3.8-flash"
+  # adapter_id: "" # Optional operator-asserted LoRA/adapter label recorded in diagnostics and trajectory telemetry
   # request_timeout: "10m" # LLM API end-to-end request timeout (default: 10m)
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
   # retry_on_timeout: true # Allow one retry after a response header timeout
@@ -746,6 +810,20 @@ llm:
   # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
   # embedding_model: "" # Legacy fallback; prefer top-level embedding.model below
   # embedding_precision: "bf16" # Legacy fallback; prefer top-level embedding.precision below
+
+# teacher:
+#   base_url: "" # Optional Tier 2 teacher OpenAI-compatible base URL (cross-origin never inherits llm.api_key)
+#   api_key: "" # Bearer key for teacher.base_url (may inherit same-origin llm.api_key; required for distinct non-loopback origins; optional on loopback)
+#   model: "" # Teacher model ID (required when teacher is enabled)
+#   reasoning_effort: "" # Independent from llm.reasoning_effort (inherits nothing from actor defaults)
+#   reasoning_budget_tokens: 0 # Optional per-call thinking budget (explicit 0 suppresses automatic Qwen4 budgeting; unset keeps model default)
+#   request_timeout: "10m" # Optional teacher end-to-end request timeout
+#   first_byte_timeout: "1m" # Optional teacher initial response header timeout
+
+# router:
+#   mode: "off" # "off" (default, Tier 1 only), "explicit" (honor explicit tier overrides), or "auto" (allow bounded single escalation)
+#   allow_private: false # Must stay false to prevent sending private/unknown DM, memory, or workspace outputs to Tier 2
+#   escalate_on_stall: false # When mode is "auto", also allow confirmed loop-guard stalls to trigger one Tier 2 escalation
 
 # embedding:
 #   base_url: "" # Optional dedicated OpenAI-compatible API base URL, excluding /embeddings (e.g. "https://generativelanguage.googleapis.com/v1beta/openai/"; remote cross-origin requires api_key)
@@ -820,7 +898,7 @@ sandbox:
 #   proposer_model: ""
 #   proposer_base_url: ""
 #   proposer_api_key: ""
-#   proposer_allow_unauthenticated: false
+#   proposer_allow_unauthenticated: false # Independent from keyless loopback llm.base_url; controls unauthenticated sleep proposer calls only
 #   proposer_allow_cross_origin_private: false
 #   max_trajectories_per_chat: 20
 #   max_proposer_calls_per_pass: 5

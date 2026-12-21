@@ -79,29 +79,35 @@ const (
 
 // FSMRun represents a persistent workflow execution instance.
 type FSMRun struct {
-	ID               string                 `json:"id"`
-	ChatID           string                 `json:"chat_id"`
-	UserID           string                 `json:"user_id"`
-	IsDM             bool                   `json:"is_dm"`
-	FrontendID       string                 `json:"frontend_id,omitempty"`
-	ScopeID          string                 `json:"scope_id,omitempty"`
-	Model            string                 `json:"model,omitempty"`
-	ExecutionKind    agentapi.ExecutionKind `json:"execution_kind,omitempty"`
-	FSMType          FSMType                `json:"fsm_type"`
-	Status           RunStatus              `json:"status"`
-	CurrentState     RunState               `json:"current_state"`
-	Iteration        int                    `json:"iteration"`
-	MaxIterations    int                    `json:"max_iterations"`
-	WaitCycles          int    `json:"wait_cycles"`
-	ContextJSON         string `json:"context_json"`
-	PromotedContextJSON string `json:"promoted_context_json,omitempty"`
-	ResultJSON          string `json:"result_json"`
-	ErrorText        string                 `json:"error_text"`
-	ResumeAt         *int64                 `json:"resume_at"` // Unix timestamp in seconds; nil if not waiting
-	Version          int                    `json:"version"`
-	SourceMessageSeq *int64                 `json:"source_message_seq,omitempty"`
-	CreatedAt        int64                  `json:"created_at"`
-	UpdatedAt        int64                  `json:"updated_at"`
+	ID                      string                 `json:"id"`
+	ChatID                  string                 `json:"chat_id"`
+	UserID                  string                 `json:"user_id"`
+	IsDM                    bool                   `json:"is_dm"`
+	FrontendID              string                 `json:"frontend_id,omitempty"`
+	ScopeID                 string                 `json:"scope_id,omitempty"`
+	Model                   string                 `json:"model,omitempty"`
+	ExecutionKind           agentapi.ExecutionKind `json:"execution_kind,omitempty"`
+	FSMType                 FSMType                `json:"fsm_type"`
+	Status                  RunStatus              `json:"status"`
+	CurrentState            RunState               `json:"current_state"`
+	Iteration               int                    `json:"iteration"`
+	MaxIterations           int                    `json:"max_iterations"`
+	WaitCycles              int                    `json:"wait_cycles"`
+	ContextJSON             string                 `json:"context_json"`
+	PromotedContextJSON     string                 `json:"promoted_context_json,omitempty"`
+	ResultJSON              string                 `json:"result_json"`
+	ErrorText               string                 `json:"error_text"`
+	ResumeAt                *int64                 `json:"resume_at"` // Unix timestamp in seconds; nil if not waiting
+	Version                 int                    `json:"version"`
+	SourceMessageSeq        *int64                 `json:"source_message_seq,omitempty"`
+	RequestedTier           string                 `json:"requested_tier,omitempty"`
+	ActiveTier              string                 `json:"active_tier,omitempty"`
+	EscalationCount         int                    `json:"escalation_count,omitempty"`
+	EscalationReason        string                 `json:"escalation_reason,omitempty"`
+	PrivacySensitivity      string                 `json:"privacy_sensitivity,omitempty"`
+	AuthorizedTeacherOrigin string                 `json:"authorized_teacher_origin,omitempty"`
+	CreatedAt               int64                  `json:"created_at"`
+	UpdatedAt               int64                  `json:"updated_at"`
 
 	// Unexported fields tracking database synchronization to avoid unnecessary rewrites of context_json.
 	lastSavedContextJSON string

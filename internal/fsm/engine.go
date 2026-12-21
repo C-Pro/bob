@@ -14,6 +14,7 @@ import (
 
 	"bob/internal/agentapi"
 	"bob/internal/knowledge"
+	"bob/internal/llm"
 	"bob/internal/models"
 	"bob/internal/tools"
 
@@ -63,21 +64,25 @@ type Runner interface {
 
 // ToolLoopRequest encapsulates all parameters needed to execute a tool loop.
 type ToolLoopRequest struct {
-	RunID            string
-	ChatID           string
-	UserID           string
-	IsDM             bool
-	FrontendID       string
-	ScopeID          string
-	ExecutionKind    agentapi.ExecutionKind
-	Model            string
-	Messages         []openai.ChatCompletionMessage
-	Tools            []openai.Tool    // Legacy tool definitions
-	Toolset          agentapi.Toolset // Execution-scoped toolset
-	MaxIterations    int
-	SourceMessageSeq *int64
-	OnTransition     func(state RunState, run *FSMRun)
-	ProgressObserver ProgressObserver
+	RunID                     string
+	ChatID                    string
+	UserID                    string
+	IsDM                      bool
+	FrontendID                string
+	ScopeID                   string
+	ExecutionKind             agentapi.ExecutionKind
+	Model                     string
+	Messages                  []openai.ChatCompletionMessage
+	Tools                     []openai.Tool    // Legacy tool definitions
+	Toolset                   agentapi.Toolset // Execution-scoped toolset
+	MaxIterations             int
+	SourceMessageSeq          *int64
+	RequestedTier             string
+	CLIExplicitTier2          bool
+	FrontendProvenanceMissing bool
+	HasProtectedContext       bool
+	OnTransition              func(state RunState, run *FSMRun)
+	ProgressObserver          ProgressObserver
 }
 
 // ToolLoopResult contains the outcome of a completed tool loop run.
@@ -1253,7 +1258,9 @@ func (e *Engine) RunToolLoop(ctx context.Context, req ToolLoopRequest) (result *
 		return nil, fmt.Errorf("initial context size (%d bytes) exceeds maximum allowable limit (%d bytes)", len(contextJSON), MaxContextJSONBytes)
 	}
 
-	frontendID := req.FrontendID
+	rawFrontendID := strings.TrimSpace(req.FrontendID)
+	frontendMissing := req.FrontendProvenanceMissing || rawFrontendID == ""
+	frontendID := rawFrontendID
 	if frontendID == "" {
 		frontendID = LegacyFrontendID
 	}
@@ -1270,22 +1277,49 @@ func (e *Engine) RunToolLoop(ctx context.Context, req ToolLoopRequest) (result *
 		}
 	}
 
+	requestedTier := strings.ToLower(strings.TrimSpace(req.RequestedTier))
+	if frontendMissing {
+		// Missing frontend provenance fails closed: pin primary and mark privacy unknown.
+		requestedTier = llm.TierPrimary
+	} else if requestedTier == "" {
+		// Normalize new runs to "auto" so legacy recovered runs with "" stay cleanly identifiable.
+		requestedTier = llm.TierAuto
+	}
+	activeTier := llm.TierPrimary
+	authorizedOrigin := ""
+	if requestedTier == llm.TierTeacher {
+		activeTier = llm.TierTeacher
+		if req.CLIExplicitTier2 && strings.EqualFold(frontendID, "cli") {
+			if router, ok := e.llmClient.(*llm.Router); ok && router != nil {
+				authorizedOrigin = router.TeacherOrigin()
+			}
+		}
+	}
+	privacySensitivity := initialPrivacySensitivity(req, rawFrontendID)
+	if frontendMissing {
+		privacySensitivity = llm.SensitivityUnknown
+	}
+
 	run := &FSMRun{
-		ID:               req.RunID,
-		ChatID:           req.ChatID,
-		UserID:           req.UserID,
-		IsDM:             req.IsDM,
-		FrontendID:       frontendID,
-		ScopeID:          scopeID,
-		Model:            model,
-		ExecutionKind:    execKind,
-		FSMType:          FSMTypeToolLoop,
-		Status:           RunStatusRunning,
-		CurrentState:     StateInit,
-		Iteration:        0,
-		MaxIterations:    req.MaxIterations,
-		ContextJSON:      contextJSON,
-		SourceMessageSeq: req.SourceMessageSeq,
+		ID:                      req.RunID,
+		ChatID:                  req.ChatID,
+		UserID:                  req.UserID,
+		IsDM:                    req.IsDM,
+		FrontendID:              frontendID,
+		ScopeID:                 scopeID,
+		Model:                   model,
+		ExecutionKind:           execKind,
+		FSMType:                 FSMTypeToolLoop,
+		Status:                  RunStatusRunning,
+		CurrentState:            StateInit,
+		Iteration:               0,
+		MaxIterations:           req.MaxIterations,
+		ContextJSON:             contextJSON,
+		SourceMessageSeq:        req.SourceMessageSeq,
+		RequestedTier:           requestedTier,
+		ActiveTier:              activeTier,
+		PrivacySensitivity:      privacySensitivity,
+		AuthorizedTeacherOrigin: authorizedOrigin,
 	}
 
 	if err := store.CreateRun(ctx, run); err != nil {

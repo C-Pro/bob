@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"bob/internal/agentapi"
 	"bob/internal/config"
 	"bob/internal/llm"
+	"bob/internal/sleep"
 
 	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
@@ -390,4 +392,151 @@ func TestResolveEmbedder_DedicatedEndpointAndCredentials(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, emb)
 	})
+}
+
+func TestNew_KeylessLoopbackPrimaryAndSleepIndependence(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	cfg := testConfig(t)
+	cfg.OpenAIAPIKey = ""
+	cfg.GeminiAPIKey = ""
+	cfg.OpenAIBaseURL = server.URL
+	cfg.GeminiBaseURL = server.URL
+	cfg.OpenAIModel = "qwen4-35B-A3B"
+	cfg.SleepEnabled = false
+	cfg.SleepProposerBaseURL = server.URL
+	cfg.SleepProposerAPIKey = ""
+	cfg.SleepProposerAllowUnauthenticated = false
+
+	rt, err := New(cfg, Options{EnableSandbox: new(bool), HTTPClient: server.Client()})
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+	require.NotNil(t, rt.LLMClient)
+	require.NotNil(t, rt.FSMEngine)
+	require.NotNil(t, rt.AgentEngine)
+
+	reply, err := rt.LLMClient.GenerateChatResponse(context.Background(), []openai.ChatCompletionMessage{
+		{Role: openai.ChatMessageRoleUser, Content: "ping"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", reply)
+	assert.Empty(t, gotAuth, "keyless loopback primary must not send Authorization header")
+
+	// Sleep proposer must still reject keyless same-origin when sleep.proposer_allow_unauthenticated is false.
+	cfg.SleepEnabled = true
+	_, err = New(cfg, Options{EnableSandbox: new(bool), HTTPClient: server.Client()})
+	require.ErrorContains(t, err, "sleep proposer")
+}
+
+func TestResolveEmbedder_KeylessLoopbackPrimaryReusesClient(t *testing.T) {
+	var gotAuth string
+	embServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(openai.EmbeddingResponse{
+			Object: "list",
+			Data:   []openai.Embedding{{Index: 0, Embedding: []float32{0.5, 0.25}}},
+		})
+	}))
+	defer embServer.Close()
+
+	cfg := testConfig(t)
+	cfg.OpenAIAPIKey = ""
+	cfg.GeminiAPIKey = ""
+	cfg.OpenAIBaseURL = embServer.URL
+	cfg.GeminiBaseURL = embServer.URL
+	cfg.EmbeddingBaseURL = ""
+	cfg.EmbeddingAPIKey = ""
+	cfg.EmbeddingModel = "local-embed"
+
+	emb, err := ResolveEmbedder(cfg, embServer.Client(), nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, emb)
+
+	vec, err := emb.Embed(context.Background(), "hello")
+	require.NoError(t, err)
+	assert.Equal(t, []float32{0.5, 0.25}, vec)
+	assert.Empty(t, gotAuth)
+}
+
+func TestNew_WiresLLMRouterAndIsolatesTeacherFromEmbedderAndSleep(t *testing.T) {
+	var primaryHits, teacherHits, embedHits int
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			embedHits++
+			_ = json.NewEncoder(w).Encode(openai.EmbeddingResponse{
+				Object: "list",
+				Data:   []openai.Embedding{{Index: 0, Embedding: []float32{0.1, 0.2}}},
+			})
+			return
+		}
+		primaryHits++
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-primary"}}]}`))
+	}))
+	defer primarySrv.Close()
+
+	teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		teacherHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-teacher"}}]}`))
+	}))
+	defer teacherSrv.Close()
+
+	cfg := testConfig(t)
+	cfg.OpenAIAPIKey = ""
+	cfg.GeminiAPIKey = ""
+	cfg.OpenAIBaseURL = primarySrv.URL
+	cfg.GeminiBaseURL = primarySrv.URL
+	cfg.OpenAIModel = "qwen4-local"
+	cfg.EmbeddingModel = "local-embed"
+	cfg.TeacherBaseURL = teacherSrv.URL
+	cfg.TeacherModel = "qwen4-teacher"
+	cfg.RouterMode = config.RouterModeExplicit
+	cfg.SleepEnabled = false
+	cfg.SleepProposerBaseURL = primarySrv.URL
+	cfg.SleepProposerAllowUnauthenticated = false
+
+	rt, err := New(cfg, Options{EnableSandbox: new(bool)})
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	require.NotNil(t, rt.LLMClient)
+	require.NotNil(t, rt.LLMRouter)
+	assert.Equal(t, config.RouterModeExplicit, rt.LLMRouter.Mode())
+	assert.True(t, rt.LLMRouter.TeacherConfigured())
+	assert.Equal(t, "qwen4-teacher", rt.LLMRouter.TeacherModel())
+
+	// Unrouted router call uses primary only.
+	reply, err := rt.LLMRouter.GenerateChatResponse(context.Background(), []openai.ChatCompletionMessage{
+		{Role: openai.ChatMessageRoleUser, Content: "ping"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "from-primary", reply)
+
+	// Embedding requests stay on primary/embedding origin, never hitting teacher.
+	emb, err := ResolveEmbedder(cfg, primarySrv.Client(), rt.LLMClient, nil)
+	require.NoError(t, err)
+	require.NotNil(t, emb)
+	_, err = emb.Embed(context.Background(), "hello")
+	require.NoError(t, err)
+
+	// Sleep proposer remains independent and does not inherit teacher credentials or origin.
+	sleepCfg := *cfg
+	sleepCfg.SleepProposerBaseURL = teacherSrv.URL
+	sleepCfg.SleepProposerModel = "sleep-model"
+	sleepCfg.SleepProposerAPIKey = ""
+	sleepCfg.SleepProposerAllowUnauthenticated = true
+	prop, propErr := sleep.NewLLMProposer(&sleepCfg, teacherSrv.Client())
+	require.NoError(t, propErr)
+	require.NotNil(t, prop)
+	assert.Equal(t, 1, primaryHits)
+	assert.Equal(t, 1, embedHits)
+	assert.Equal(t, 0, teacherHits)
 }

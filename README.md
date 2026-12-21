@@ -47,11 +47,16 @@ BOT_HANDLE=@botname
 | `BESEDKA_URL` / `BASE_URL` | `http://127.0.0.1:8080` | URL of the Besedka chat server |
 | `BESEDKA_API_KEY` | *(required)* | Bot account API key or session token |
 | `BOT_HANDLE` | `@bot` | Bot username mention handle |
-| `OPENAI_API_KEY` / `GEMINI_API_KEY` | *(required)* | LLM provider API key |
+| `OPENAI_API_KEY` / `GEMINI_API_KEY` | *(required for remote; optional on loopback)* | LLM provider API key (may be empty when `OPENAI_BASE_URL` targets `127.0.0.1`, `localhost`, or `::1`) |
 | `OPENAI_MODEL` / `GEMINI_MODEL` | *(required)* | Model identifier |
 | `OPENAI_BASE_URL` / `GEMINI_BASE_URL` | Google Gemini OpenAI endpoint | Base URL for OpenAI-compatible API |
+| `LLM_ADAPTER_ID` | *(unset)* | Optional operator-asserted LoRA/adapter label recorded in diagnostics and trajectory telemetry |
 | `LLM_REASONING_BUDGET_TOKENS` | `0` (`1024` default on `Qwen4*`) | Per-call thinking token cap on `/chat/completions` (`0` disables Qwen4 default) |
 | `LLM_REASONING_EFFORT` | *(unset)* | Optional thinking effort injected on `/chat/completions` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) |
+| `TEACHER_BASE_URL` / `TEACHER_API_KEY` / `TEACHER_MODEL` | *(unset)* | Optional Tier 2 teacher endpoint (cross-origin never inherits `OPENAI_API_KEY`; independent reasoning budget & timeouts) |
+| `ROUTER_MODE` | `off` | Tiered router mode (`off`, `explicit`, or `auto` for bounded single escalation) |
+| `ROUTER_ALLOW_PRIVATE` | `false` | Permit Tier 2 routing on private/unknown data (`false` by default; fail-closed mid-turn privacy promotion) |
+| `ROUTER_ESCALATE_ON_STALL` | `false` | When `ROUTER_MODE=auto`, allow confirmed loop-guard stalls to trigger one Tier 2 escalation |
 | `MSG_RING_BUFFER_SIZE` | `100` | In-memory message ring buffer capacity per chat |
 | `TOWNHALL_MAX_PARAGRAPHS` | `2` | Maximum paragraph length for Townhall responses |
 | `DM_MAX_PARAGRAPHS` | `10` | Maximum paragraph length for Direct Message responses |
@@ -274,6 +279,9 @@ git diff | ./bin/bob -p "Write a commit message for this diff"
 | `--allow-domain HOST` | none | Allowed domain for HTTP/HTTPS egress (repeatable). Requires `--net restricted`. |
 | `--image IMAGE` | `python:3.12-slim` | Container image for Docker driver (must be in `allowed_images`). |
 | `--model MODEL` | from config | LLM model identifier override. |
+| `--tier TIER` | from config | Routing tier override (`auto`, `tier1`, or `tier2`). **WARNING:** `tier2` explicitly authorizes sending prompts, tool outputs, and workspace data to the configured teacher endpoint. |
+| `--check-models` | — | Probe configured `tier0`, `tier1`, and `tier2` endpoints and print sanitized diagnostics (no credentials). |
+| `--smoke` | `false` | With `--check-models`, run a minimal synthetic completion and `echo_ping` tool-call check (zero user data). |
 | `--max-iterations N` | from config (100) | Maximum tool loop iterations. |
 | `--timeout DURATION` | `1h` | Overall execution timeout (e.g. `1h`, `30m`, `5m`). |
 | `--init-config` | — | Writes a commented template config file (mode `0600`) and exits. |
@@ -332,9 +340,9 @@ Bob includes a deterministic evaluation harness ([`eval/`](eval/README.md)) that
 
 See [qwen4_128k_rb1024_heldout_100_report.md](eval/results/qwen4_128k_rb1024_heldout_100_report.md) for the full `Qwen4-35B-A3B` report and reasoning-budget sweep (`512` / `1024` / `2048`), [bob_s1_jev114_heldout_100_report.md](eval/results/bob_s1_jev114_heldout_100_report.md) for the OpenRouter `qwen/qwen3.6-35b-a3b` + `bob-s1-0.8b` milestone (**66.3%**, 65/98), and [baseline_100_report.md](eval/results/baseline_100_report.md) for initial baseline reproduction instructions.
 
-To run the quick 4-task smoke test:
+To run the quick 4-task smoke test (see [Local Actor Serving & Phase 5 Baseline (`eval/LOCAL_SERVING.md`)](eval/LOCAL_SERVING.md) for `lemond`, `llama-server`, and `vLLM` recipes plus `--local-gatekeeper` usage):
 ```sh
-python3 eval/harness/runner.py eval/tasks/smoke_4.json --timeout 300
+python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper --timeout 300
 ```
 
 ### Evaluation & Training Trajectory Datasets
