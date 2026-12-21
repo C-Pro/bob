@@ -61,17 +61,17 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: Golden masking fixtures and replay-ratio/disjointness unit tests green
 
 ## Step 5 (`continual-peso-trainer`): Exact Per-Matrix PESO, Diagnostics & Two-Cycle Trainer
-- [ ] Implement `eval/peso/peso.py`:
-  - [ ] Exact published per-matrix grouping (`A` and `B` flattened separately per adapted projection)
-  - [ ] FP32 stable `log_softmax` KL divergence against frozen reference adapter `v_{t-1}`
-  - [ ] Unit tests: KL direction, zero-loss/zero-grad identity at `v_t == v_{t-1}`, gradient flow, grad-accum invariance, and resume equivalence
-- [ ] Implement `eval/peso/train_experiment.py` (following `eval/jev/train_experiment.py` conventions):
-  - [ ] Modes: masked SFT baseline, masked SFT + replay, masked SFT + replay + PESO, and optional budgeted single-backbone self-distillation ablation (labeling approximations explicitly)
-  - [ ] `--smoke`, seeded scheduling, bounded steps, device/dtype selection, gitignored `runs/` & `checkpoints/`, atomic snapshots, deterministic checkpoint/resume, and resource caps
-  - [ ] Per-checkpoint diagnostics: task loss, proximal loss, gradient norm ratio, effective rank of scaled `BA` (rank-space decomposition), update norms, fixed-prefix drift, tool-call validity, repetition rate
-  - [ ] Enforce constant active adapter state across cycles and invariant rank/factorization/scaling/grouping/allowlist
-- [ ] Add synthetic two-cycle (`Skill A -> Skill B`) CPU smoke test proving frozen-reference swap, resume determinism, and bounded disk state
-- [ ] Exit condition: All PESO math tests, resume equivalence, and two-cycle synthetic smoke test pass
+- [x] Implement `eval/peso/peso.py`:
+  - [x] Exact published per-matrix grouping (`A` and `B` flattened separately per adapted projection)
+  - [x] FP32 stable `log_softmax` KL divergence against frozen reference adapter `v_{t-1}`
+  - [x] Unit tests: KL direction, zero-loss/zero-grad identity at `v_t == v_{t-1}`, gradient flow, grad-accum invariance, and resume equivalence
+- [x] Implement `eval/peso/train_experiment.py` (following `eval/jev/train_experiment.py` conventions):
+  - [x] Modes: masked SFT baseline, masked SFT + replay, masked SFT + replay + PESO, and optional budgeted single-backbone self-distillation ablation (labeling approximations explicitly)
+  - [x] `--smoke`, seeded scheduling, bounded steps, device/dtype selection, gitignored `runs/` & `checkpoints/`, atomic snapshots, deterministic checkpoint/resume, and resource caps
+  - [x] Per-checkpoint diagnostics: task loss, proximal loss, gradient norm ratio, effective rank of scaled `BA` (rank-space decomposition), update norms, fixed-prefix drift, tool-call validity, repetition rate
+  - [x] Enforce constant active adapter state across cycles and invariant rank/factorization/scaling/grouping/allowlist
+- [x] Add synthetic two-cycle (`Skill A -> Skill B`) CPU smoke test proving frozen-reference swap, resume determinism, and bounded disk state
+- [x] Exit condition: All PESO math tests, resume equivalence, and two-cycle synthetic smoke test pass
 
 ## Step 6 (`artifact-export-and-offline-gatekeeper`): Immutable Manifest, GGUF Export & Offline Acceptance Gate
 - [ ] Define `eval/peso/schemas/adapter_manifest.v1.json` with all 8 required field groups (`identity` including `parents[]`, `base`, `adapter`, `artifacts` covering both PEFT and GGUF, `training`, `provenance`, `compatibility`, `evaluation`), sealed post-evaluation with external `.sha256` digest
