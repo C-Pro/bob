@@ -244,6 +244,7 @@ func TestEngine_VolatileFallbackContinuityAndMissingProvenance(t *testing.T) {
 func TestMetadataHasProtectedContext(t *testing.T) {
 	assert.False(t, metadataHasProtectedContext(nil))
 	assert.False(t, metadataHasProtectedContext(map[string]string{}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"has_attachments": "true"}))
 	assert.False(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"ring_buffer":{"min_seq":1,"max_seq":2,"entry_count":2},"budgets":{"system_prompt_bytes":100},"usage":{"total_bytes":10}}`}))
 	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{not-json`}))
 	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `null`}))

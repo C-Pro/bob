@@ -889,7 +889,11 @@ func runCheckModelsMode(configVal string, configVisited bool, smoke bool, timeou
 		probeTimeout = timeout
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout*4)
+	overallTimeout := probeTimeout * 4
+	if smoke {
+		overallTimeout = probeTimeout * 10
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), overallTimeout)
 	defer cancel()
 
 	var results []llm.ProbeResult

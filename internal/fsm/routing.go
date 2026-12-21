@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -46,6 +47,9 @@ func initialPrivacySensitivity(req ToolLoopRequest, frontendID string) string {
 	}
 	for _, msg := range req.Messages {
 		if len(msg.MultiContent) > 0 {
+			return llm.SensitivityPrivate
+		}
+		if strings.Contains(strings.ToLower(msg.Content), "[attachment:") {
 			return llm.SensitivityPrivate
 		}
 	}
@@ -197,7 +201,10 @@ func (r *ToolLoopRunner) dispatchSingle(
 		dec.FromTier = fromTier
 	}
 	if recErr := recordModelRoute(ctx, store, run, phase, attempt, seq, dec); recErr != nil {
-		return dispatchResult{resp: resp, decision: dec, dispatchSeq: seq, attempt: attempt}, errors.Join(err, recErr)
+		if dec.SelectedTier == llm.TierTeacher || strings.EqualFold(routeReq.TargetTier, llm.TierTeacher) {
+			return dispatchResult{resp: resp, decision: dec, dispatchSeq: seq, attempt: attempt}, errors.Join(err, recErr)
+		}
+		slog.Warn("failed to persist tier1 model_route event", "run_id", run.ID, "phase", phase, "error", recErr)
 	}
 
 	// Mid-turn privacy demotion: if an auto-escalated run is now denied Tier 2,
@@ -224,7 +231,7 @@ func (r *ToolLoopRunner) dispatchSingle(
 		resp, dec, err = router.CreateRoutedChatCompletion(ctx, req, fallbackReq)
 		dec.FromTier = llm.TierPrimary
 		if recErr := recordModelRoute(ctx, store, run, phase, attempt, fallbackSeq, dec); recErr != nil {
-			return dispatchResult{resp: resp, decision: dec, dispatchSeq: fallbackSeq, attempt: attempt}, errors.Join(err, recErr)
+			slog.Warn("failed to persist tier1 fallback model_route event", "run_id", run.ID, "phase", phase, "error", recErr)
 		}
 		return dispatchResult{resp: resp, decision: dec, dispatchSeq: fallbackSeq, attempt: attempt}, err
 	}

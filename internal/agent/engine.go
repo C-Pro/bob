@@ -231,7 +231,8 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 		}
 	}
 	activeSkills, activeMemories, manifestJSON := extractTurnKnowledgeProvenance(ctx, turn.Run.Metadata, bindings.Tools)
-	hasProtectedContext := len(activeSkills) > 0 || len(activeMemories) > 0 || metadataHasProtectedContext(turn.Run.Metadata)
+	missingBesedkaManifest := strings.EqualFold(feID, "besedka") && !turn.Run.Session.IsDM && strings.TrimSpace(turn.Run.Metadata["context_manifest"]) == ""
+	hasProtectedContext := len(activeSkills) > 0 || len(activeMemories) > 0 || metadataHasProtectedContext(turn.Run.Metadata) || missingBesedkaManifest
 
 	trajStore := e.resolveTrajectoryStore(ctx, turn.Run.Session.SessionID, turn.Run.Session.IsDM)
 	privacy, exportApproved := trajectory.DerivePrivacyLevel(turn.Run.Session.IsDM, userInput, turn.SystemPrompt, activeSkills)
@@ -736,6 +737,9 @@ func extractTurnKnowledgeProvenance(
 func metadataHasProtectedContext(metadata map[string]string) bool {
 	if metadata == nil {
 		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(metadata["has_attachments"]), "true") {
+		return true
 	}
 	rawManifest := strings.TrimSpace(metadata["context_manifest"])
 	if rawManifest == "" {

@@ -847,6 +847,15 @@ func (g *Gateway) ProcessAttachments(ctx context.Context, attachments []models.A
 	return g.processAttachments(ctx, attachments)
 }
 
+func messagesHaveAttachments(entries []chatcontext.Entry) bool {
+	for _, e := range entries {
+		if len(e.Images) > 0 || strings.Contains(strings.ToLower(e.Content), "[attachment:") {
+			return true
+		}
+	}
+	return false
+}
+
 // IsMentionedOrDM checks if a message should be handled by the bot based on mention or verified DM status.
 func IsMentionedOrDM(handle string, isDM bool, content string) (bool, string) {
 	plainText := StripHTML(content)
@@ -1800,6 +1809,9 @@ func (g *Gateway) generateAndSendAgentReply(ctx context.Context, msg models.Mess
 		}
 		if len(assembled.ManifestJSON) > 0 {
 			metadata["context_manifest"] = string(assembled.ManifestJSON)
+		}
+		if len(msg.Attachments) > 0 || messagesHaveAttachments(assemblyInput.RecentEntries) {
+			metadata["has_attachments"] = "true"
 		}
 
 		turn := agentapi.Turn{

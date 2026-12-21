@@ -648,6 +648,11 @@ func TestPhase5_ProtectedContextBlocksEscalationAndTeacherReplyValidated(t *test
 		FrontendID: "unknown",
 		IsDM:       false,
 	}, "unknown"))
+	assert.Equal(t, llm.SensitivityPrivate, initialPrivacySensitivity(ToolLoopRequest{
+		FrontendID: "besedka",
+		IsDM:       false,
+		Messages:   []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "Look:\n\n[Attachment: notes.txt (id: f1, type: text/plain)]:\n```\nsecret\n```"}},
+	}, "besedka"))
 
 	// 2. Teacher empty reply after escalation gets one repair attempt; still-empty fails loudly.
 	var teacherCalls int32
@@ -739,4 +744,44 @@ func TestPhase5_ProtectedContextBlocksEscalationAndTeacherReplyValidated(t *test
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty or malformed response after retry")
 	assert.Equal(t, int32(2), atomic.LoadInt32(&teacherCalls))
+}
+
+func TestPhase5_Tier1TelemetryWriteFailureDoesNotDiscardReply(t *testing.T) {
+	ctx := context.Background()
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"tier1-ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer primarySrv.Close()
+
+	cfg := config.Defaults()
+	cfg.OpenAIBaseURL = primarySrv.URL + "/v1"
+	cfg.OpenAIModel = "qwen4-local"
+	cfg.RouterMode = config.RouterModeOff
+	primary := llm.NewClient(cfg, primarySrv.Client())
+	router, err := llm.NewRouter(cfg, primary, nil)
+	require.NoError(t, err)
+
+	db, store := openTestFSMDB(t)
+	runner := NewToolLoopRunner(router, nil, "qwen4-local")
+
+	run := &FSMRun{
+		ID: "run_tier1_telemetry_fail", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		Iteration: 0, MaxIterations: 5, RequestedTier: llm.TierPrimary, ActiveTier: llm.TierPrimary,
+		PrivacySensitivity: llm.SensitivityPublic,
+	}
+	require.NoError(t, store.CreateRun(ctx, run))
+
+	// Make agent_trajectory_events reject writes after NextDispatchSeq succeeds.
+	_, err = db.Exec(`CREATE TRIGGER deny_route_insert BEFORE INSERT ON agent_trajectory_events WHEN NEW.event_type = 'model_route' BEGIN SELECT RAISE(ABORT, 'simulated telemetry write failure'); END;`)
+	require.NoError(t, err)
+
+	res, err := runner.dispatchSingle(ctx, run, store, openai.ChatCompletionRequest{
+		Model:    "qwen4-local",
+		Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+	}, "loop", 1, llm.TierPrimary, llm.TierPrimary, "default")
+	require.NoError(t, err)
+	require.NotNil(t, res.resp)
+	assert.Equal(t, "tier1-ok", res.resp.Choices[0].Message.Content)
 }
