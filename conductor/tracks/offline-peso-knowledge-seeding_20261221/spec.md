@@ -181,6 +181,7 @@ Sourcing hierarchy:
   - Curate/filter `SafeInstruct` refusal pairs strictly to **severe-harm refusals** (excluding broad dual-use security refusals) to avoid teaching keyword-triggered over-refusal.
   - Include **benign compliance** pairs alongside refusals, explicitly covering **legitimate dual-use security analysis** (defensive code auditing, CTF/reverse-engineering, binary/log analysis, and authorized vulnerability triage) to prevent false refusals on legitimate security work.
   - Pin dataset provenance, licenses, SHA-256 hashes, and exact mixture ratios. Keep evaluation safety and security-analysis compliance probes strictly disjoint from training anchors.
+  - **Staging note:** Step 4 delivers the pinned local Apache-2.0 seed anchor contract (`eval/peso/data/replay_anchors.v1.json`, `source_status: "curated_local_seed_anchors"`, `external_safeinstruct_pin: null`) and strictly disjoint `eval_safety_compliance_probes.v1.json`. External severe-harm-filtered `SafeInstruct` curation/pinning and certified `train_fit` golden replay freezing are explicitly deferred to Step 7 (`controlled-experiments-and-decision`) data freeze.
 
 ---
 

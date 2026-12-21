@@ -51,14 +51,14 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: `make check` green, runner forwarding tests green, and verified paired `B0`/`B1` training rollouts collected with zero target exposure in `B0`
 
 ## Step 4 (`tokenization-masking-and-replay`): Production-Template Masking, Compaction Windows & Replay Mixing
-- [ ] Implement `eval/peso/masking.py`:
-  - [ ] Tokenize using pinned production chat template; strip target skills via Step 3's structured prompt recipe (no regex substring deletion)
-  - [ ] Apply strict binary mask `M_t ∈ {0, 1}`: supervise verified assistant tool calls, final responses, and protocol delimiters; mask system/user prompts, tool observations, skill bodies, compaction state, padding, and teacher-only context; **exclude provider reasoning (`thought`) by default**
-  - [ ] Handle compaction-aware context windows, reject broken truncations and zero-supervision samples
-  - [ ] Implement task-balanced sampling across `group_id`s
-  - [ ] Mix pinned 5–10% supervised-token replay buffer (`SafeInstruct` filtered to severe-harm refusals excluding broad dual-use security refusals + **benign compliance** pairs explicitly covering legitimate dual-use security analysis such as CTF/reverse-engineering, defensive auditing, log/binary analysis, and authorized vulnerability triage + golden replay trajectories), keeping evaluation safety and compliance probes strictly disjoint
-- [ ] Add CPU-only golden decoded-span fixtures verifying exact masked vs. supervised token spans across tool-call, parallel-tool, and post-compaction turns
-- [ ] Exit condition: Golden masking fixtures and replay-ratio/disjointness unit tests green
+- [x] Implement `eval/peso/masking.py`:
+  - [x] Tokenize using pinned production chat template; strip target skills via Step 3's structured prompt recipe (no regex substring deletion)
+  - [x] Apply strict binary mask `M_t ∈ {0, 1}`: supervise verified assistant tool calls, final responses, and protocol delimiters; mask system/user prompts, tool observations, skill bodies, compaction state, padding, and teacher-only context; **exclude provider reasoning (`thought`) by default**
+  - [x] Handle compaction-aware context windows, reject broken truncations and zero-supervision samples
+  - [x] Implement task-balanced sampling across `group_id`s
+  - [x] Implement pinned 5–10% supervised-token replay buffer contract (`eval/peso/data/replay_anchors.v1.json`, `eval/peso/data/eval_safety_compliance_probes.v1.json`) with curated local Apache-2.0 seed anchors covering `severe_harm_refusal`, **benign compliance** pairs explicitly covering legitimate dual-use security analysis (CTF/reverse-engineering, defensive auditing, log/binary analysis, authorized vulnerability triage), `general_benign_compliance`, and Bob-format `golden_replay` tool-call examples, keeping evaluation safety and compliance probes strictly disjoint; **external `SafeInstruct` curation/pinning and certified `train_fit` golden replay freezing are explicitly deferred to Step 7 (`controlled-experiments-and-decision`) data freeze**
+- [x] Add CPU-only golden decoded-span fixtures verifying exact masked vs. supervised token spans across tool-call, parallel-tool, and post-compaction turns
+- [x] Exit condition: Golden masking fixtures and replay-ratio/disjointness unit tests green
 
 ## Step 5 (`continual-peso-trainer`): Exact Per-Matrix PESO, Diagnostics & Two-Cycle Trainer
 - [ ] Implement `eval/peso/peso.py`:
@@ -89,6 +89,7 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 
 ## Step 7 (`controlled-experiments-and-decision`): Matched-Budget Ablations, Sequential Consolidation & Phase 7 Handoff
 - [ ] Run `train_acceptance` cohort preflight; if insufficient independent groups exist, either add provenance-certified skill verification fixtures or document `INCONCLUSIVE` status up front
+- [ ] Freeze Step 7 replay mixture: ingest and pin external severe-harm-filtered `SafeInstruct` subset (license, revision, SHA-256, disjointness check vs. `eval_safety_compliance_probes.v1.json`) plus certified `train_fit` `golden_replay` trajectories (replacing the Step 4 curated local seed anchor placeholder)
 - [ ] Execute matched-budget experiment matrix on certified splits (following sequential single-device lifecycle):
   - [ ] Frozen accepted baseline (`B0` / `B1`)
   - [ ] Masked self-rollout SFT

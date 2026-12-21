@@ -44,4 +44,6 @@ eval/peso/checkpoints/
 eval/peso/**/*.pt
 eval/peso/**/*.safetensors
 eval/peso/**/*.gguf
+!eval/peso/data/
+!eval/peso/data/*.v1.json
 
