@@ -1,0 +1,100 @@
+# Implementation Plan: Offline Shared-Path PESO & Knowledge Seeding Pipeline
+
+Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** per [spec.md](./spec.md) and [`ROADMAP.md`](../../../ROADMAP.md#L373-L475).
+
+> **Low-resource invariant:** Every step runs on a single local host (AMD Ryzen 7 PRO 8840U / Radeon 780M, 54 GiB unified RAM) or a single rented GPU (24–80 GB VRAM) under the sequential lifecycle `collect -> unload inference -> train -> unload training -> export GGUF -> serve candidate -> evaluate`. No distributed fallback; capability gain is an empirical promotion gate (`PASS` / `FAIL` / `INCONCLUSIVE`), never a guaranteed outcome.
+
+---
+
+## Step 1 (`feasibility-and-compatibility`): Package Scaffold, Model Profiles, GGUF Parity & Phase 5 Live Carry-Over
+- [ ] Scaffold `eval/peso/` mirroring `services/bob_s1/pyproject.toml`:
+  - [ ] `pyproject.toml` with mutually exclusive `cpu`, `cuda`, `rocm` extras, explicit PyTorch indexes, and optional backend-specific quantization deps
+  - [ ] Committed `uv.lock`, `README.md`, `profiles/`, `tests/`
+  - [ ] Confirm GPU-free imports/tests run via `uv run --project eval/peso python -m unittest`
+  - [ ] Ensure `eval/peso/runs/` and `eval/peso/checkpoints/` are gitignored
+- [ ] Implement `eval/peso/model_profiles.py`
+  - [ ] Explicit fully qualified module allowlists for compact dense (`<=9B–12B`, guaranteed path) and `Qwen4-35B-A3B` (`qwen4_moe`, conditional path) resolved against pinned HF `config.json`, `named_modules()`, and tensor shapes (no global `gate_proj` or `all-linear` suffix matching; fail closed on unknown architectures)
+  - [ ] Exclude routed experts, router gates, `shared_expert_gate`, embeddings, PLE, MTP, vision tower, norms, and LM head by default
+  - [ ] Compute exact trainable parameters (`Σ r(d_in + d_out)`) and separate optimizer, reference adapter, activation, and checkpoint footprint estimates starting at `r = 8` or `16`
+- [ ] Implement 6-step nonzero PEFT→GGUF→`llama-server --lora` compatibility probe
+  - [ ] Pin HF revision, tokenizer/template hashes, `transformers`/`peft` versions, quantization recipe, GGUF SHA-256, `convert_lora_to_gguf.py` commit, and serving binary build
+  - [ ] Generate deterministic nonzero probe adapter per candidate module family, convert, and assert every `A`/`B` tensor pair, name mapping, shape, rank, and scaling (reject silent omissions)
+  - [ ] Load on target `llama-server --lora` backend and verify adapter-off/on output and fixed-prefix logprob deltas against PEFT reference within documented tolerances
+- [ ] Close Phase 5 carry-over verification from [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#L152-L156): start local actor backend, record live `./bin/bob --check-models --smoke` and `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` latency, memory, and `model_route` evidence
+- [ ] Run single-device forward/backward/optimizer feasibility smoke test on compact dense (guaranteed) and conditionally on `Qwen4-35B-A3B`; record selected viable target profile
+- [ ] Exit condition: `model_profiles.py` unit tests green, nonzero GGUF delta parity verified, live Phase 5 `smoke_4.json` evidence captured, and target backend feasibility recorded
+
+## Step 2 (`certified-dataset-ingestion`): Dual-Schema Readers, Provenance Certification & Privacy Quarantine
+- [ ] Implement `eval/peso/build_dataset.py` with two explicit ingestion contracts:
+  - [ ] Primary reader: harness rollout JSONs (`eval/DATASET.md`), reconciling generation, iteration, step ID, attempt, `dispatch_seq`, `tool_call_id`, and compaction boundaries with zero duplication of parallel actions, failed retries, or repeated thoughts
+  - [ ] Secondary reader: exported Bob `Trajectory` snapshots (`internal/trajectory/exporter.go`, `<prefix>/YYYY/MM/DD/<id>/r<revision>.json`), deduplicated by ID + max authoritative revision, rejecting ambiguous reconstructions and **quarantining arbitrary live Bob exports** from shared training until a consent/lineage contract exists
+- [ ] Integrate `eval/harness/train_provenance.py` (`load_certificate()`, `certify_task()`):
+  - [ ] Enforce transitive `group_id`s, quarantine IDs (`ic_ctf_005`, `ic_ctf_068`), and 4-way partition roles (`train_fit` / `train_dev` / `train_calibration` / `train_acceptance`)
+  - [ ] Propagate parent `group_id` for regenerated/skill variants; enforce zero reads from `eval/tasks/heldout/*` or `eval/results/heldout/*`
+  - [ ] Reject historical rollouts lacking `model_route` telemetry from local-only training cohorts
+- [ ] Emit deterministic dataset manifests (SHA-256 digests, partition counts, rejection reasons) and CPU-only unit tests
+- [ ] Exit condition: Deterministic ingestion & rejection tests green with zero held-out reads and strict quarantine of unconsented live exports
+
+## Step 3 (`approved-skill-injection-and-collection`): Narrow Go `--eval-skill-version` Hook & Paired Local Rollout Collector
+- [ ] Implement minimal opt-in Go contract (default CLI/daemon behavior unchanged):
+  - [ ] Add `--eval-skill-version skill_<id>@<revision>` flag to `cmd/bob/main.go` (mutually exclusive with management-only flags)
+  - [ ] Resolve strictly via `internal/knowledge` store: require `KindSkill`, `ItemStatusActive`, `ActiveVersionID == SkillVersion.ID`, `VersionStatusApproved`, `cli`/local scope ownership, and matching expected content hash (fail closed on mismatch)
+  - [ ] Render full approved `InstructionsMarkdown` via optional structured field in `internal/prompt/cli.go`, keeping user instruction and tool definitions intact
+  - [ ] Record injected version ID, content hash, exposure mode (`eval_skill_injected` | `catalog_loaded` | `absent`), and canonical skill-free prompt recipe in trajectory metadata (`TurnStartPayload` / `ContextManifest`)
+  - [ ] Add Go unit/integration tests covering CLI flag, fail-closed rejection, prompt rendering, and trajectory metadata; run `make check`
+- [ ] Forward `--eval-skill-version` in `eval/harness/runner.py` with tests ensuring target skill is unavailable via retrieval in the skill-absent arm
+- [ ] Implement `eval/peso/collect_rollouts.py`:
+  - [ ] Snapshot approved skill provenance and content hashes **before** calling `eval/harness/freeze_sleep_seed.py` (never admit Phase 2 `proposed`/`superseded`/`disabled`/`forgotten`/`rejected` drafts or personal memories)
+  - [ ] Collect paired fresh local Tier 1 rollouts (`B0` skill-absent, `B1` skill-present) on certified `train_fit` tasks with pinned adapter, decoding config, tool schema, and sandbox
+  - [ ] Filter by domain-specific verification (`r_eval > 0` alone insufficient); isolate optional historical Gemini rescue traces as a separately tagged, capped ablation subset
+  - [ ] Persist RL-ready provenance fields (policy/adapter digests, `group_id`, sampling config, token IDs, behavior logprobs when available, reward breakdown, env version)
+- [ ] Exit condition: `make check` green, runner forwarding tests green, and verified paired `B0`/`B1` training rollouts collected with zero target exposure in `B0`
+
+## Step 4 (`tokenization-masking-and-replay`): Production-Template Masking, Compaction Windows & Replay Mixing
+- [ ] Implement `eval/peso/masking.py`:
+  - [ ] Tokenize using pinned production chat template; strip target skills via Step 3's structured prompt recipe (no regex substring deletion)
+  - [ ] Apply strict binary mask `M_t ∈ {0, 1}`: supervise verified assistant tool calls, final responses, and protocol delimiters; mask system/user prompts, tool observations, skill bodies, compaction state, padding, and teacher-only context; **exclude provider reasoning (`thought`) by default**
+  - [ ] Handle compaction-aware context windows, reject broken truncations and zero-supervision samples
+  - [ ] Implement task-balanced sampling across `group_id`s
+  - [ ] Mix pinned 5–10% supervised-token replay buffer (`SafeInstruct` filtered to severe-harm refusals excluding broad dual-use security refusals + **benign compliance** pairs explicitly covering legitimate dual-use security analysis such as CTF/reverse-engineering, defensive auditing, log/binary analysis, and authorized vulnerability triage + golden replay trajectories), keeping evaluation safety and compliance probes strictly disjoint
+- [ ] Add CPU-only golden decoded-span fixtures verifying exact masked vs. supervised token spans across tool-call, parallel-tool, and post-compaction turns
+- [ ] Exit condition: Golden masking fixtures and replay-ratio/disjointness unit tests green
+
+## Step 5 (`continual-peso-trainer`): Exact Per-Matrix PESO, Diagnostics & Two-Cycle Trainer
+- [ ] Implement `eval/peso/peso.py`:
+  - [ ] Exact published per-matrix grouping (`A` and `B` flattened separately per adapted projection)
+  - [ ] FP32 stable `log_softmax` KL divergence against frozen reference adapter `v_{t-1}`
+  - [ ] Unit tests: KL direction, zero-loss/zero-grad identity at `v_t == v_{t-1}`, gradient flow, grad-accum invariance, and resume equivalence
+- [ ] Implement `eval/peso/train_experiment.py` (following `eval/jev/train_experiment.py` conventions):
+  - [ ] Modes: masked SFT baseline, masked SFT + replay, masked SFT + replay + PESO, and optional budgeted single-backbone self-distillation ablation (labeling approximations explicitly)
+  - [ ] `--smoke`, seeded scheduling, bounded steps, device/dtype selection, gitignored `runs/` & `checkpoints/`, atomic snapshots, deterministic checkpoint/resume, and resource caps
+  - [ ] Per-checkpoint diagnostics: task loss, proximal loss, gradient norm ratio, effective rank of scaled `BA` (rank-space decomposition), update norms, fixed-prefix drift, tool-call validity, repetition rate
+  - [ ] Enforce constant active adapter state across cycles and invariant rank/factorization/scaling/grouping/allowlist
+- [ ] Add synthetic two-cycle (`Skill A -> Skill B`) CPU smoke test proving frozen-reference swap, resume determinism, and bounded disk state
+- [ ] Exit condition: All PESO math tests, resume equivalence, and two-cycle synthetic smoke test pass
+
+## Step 6 (`artifact-export-and-offline-gatekeeper`): Immutable Manifest, GGUF Export & Offline Acceptance Gate
+- [ ] Define `eval/peso/schemas/adapter_manifest.v1.json` with all 8 required field groups (`identity` including `parents[]`, `base`, `adapter`, `artifacts` covering both PEFT and GGUF, `training`, `provenance`, `compatibility`, `evaluation`), sealed post-evaluation with external `.sha256` digest
+- [ ] Implement `eval/peso/export_adapter.py`:
+  - [ ] Export immutable PEFT weights + converted GGUF artifact **prior to** offline acceptance
+  - [ ] Run converter tensor-pair verification and record parity report digest + resource report
+  - [ ] Keep deployment status, active-slot assignment, and rollback pointers out of the immutable manifest (reserved for Phase 7 registry)
+- [ ] Implement `eval/peso/gatekeeper.py`:
+  - [ ] Wrap `eval/harness/runner.py --local-gatekeeper` with server identity and GGUF parity checks
+  - [ ] Execute paired `2×2` skill-transfer matrix (`B0`, `B1`, `C0`, `C1`) on identical task groups, grader versions, sandbox fixtures, and independently reset state
+  - [ ] Implement `train_acceptance` sample-size preflight (`>= 20` independent graded task groups per skill, `>= 95%` coverage); emit `INCONCLUSIVE` rather than borrowing `heldout_100` or loosening thresholds
+  - [ ] Enforce predeclared initial thresholds (skill usefulness, unassisted acquisition, guided compatibility, prompt efficiency, general retention vs. base & predecessor, safety + overall benign compliance + disjoint **legitimate security-analysis / dual-use defensive & CTF false-refusal probe stratum**, tool behavior, runtime integrity, resource headroom, and two-cycle `Skill A -> Skill B` retention)
+- [ ] Write CPU-only tests validating manifest schema, non-circular digest sealing, preflight `INCONCLUSIVE` behavior, disjoint legitimate security-analysis false-refusal stratum reporting, and all gate pass/fail/inconclusive branches
+- [ ] Exit condition: Manifest schema, export verification, and gatekeeper unit tests green
+
+## Step 7 (`controlled-experiments-and-decision`): Matched-Budget Ablations, Sequential Consolidation & Phase 7 Handoff
+- [ ] Run `train_acceptance` cohort preflight; if insufficient independent groups exist, either add provenance-certified skill verification fixtures or document `INCONCLUSIVE` status up front
+- [ ] Execute matched-budget experiment matrix on certified splits (following sequential single-device lifecycle):
+  - [ ] Frozen accepted baseline (`B0` / `B1`)
+  - [ ] Masked self-rollout SFT
+  - [ ] Masked self-rollout SFT + replay/safety anchors
+  - [ ] Masked self-rollout SFT + replay/safety anchors + PESO (with `train_dev` LR / `λ` selection)
+  - [ ] Optional: budgeted single-backbone self-distillation and/or effective-rank regularizer ablation
+- [ ] Execute two-cycle sequential skill consolidation (`Skill A -> Skill B`) and evaluate full retention/safety/transfer gates against both frozen base and Cycle A predecessor
+- [ ] Publish final report (paired wins/losses, confidence intervals, ungraded coverage, effective rank & drift curves, peak memory, throughput, adapter size) and explicit `ACCEPT` / `REJECT` / `INCONCLUSIVE` decision (leaving prior accepted adapter untouched on reject/inconclusive)
+- [ ] Update `ROADMAP.md` and document clean handoff contract to **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle)**

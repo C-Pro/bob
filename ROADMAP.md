@@ -19,7 +19,7 @@ updates—before consolidating recurring patterns into model weights.
 | [DONE] Phase 2      Non-Parametric "Sleep": GEPA Skill & Memory Consolidation     |
 | [DONE] Phase 3      Evaluation Dataset & Deterministic CLI Gatekeeper Harness     |
 | [DONE] Phase 4      Lightweight Local Control-Plane / Decision Model (Fast/Slow)  |
-| [NEXT] Phase 5      Local Open-Weights Actor Backend & Tiered Model Router        |
+| [DONE] Phase 5      Local Open-Weights Actor Backend & Tiered Model Router        |
 | [NEXT] Phase 6      Offline Shared-Path PESO & Knowledge Seeding Pipeline         |
 | [NEXT] Phase 7      SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle        |
 | [NEXT] Phase 8      Sleep-Inspired Sandbox "Dreaming" & Synthetic Rehearsal       |
@@ -319,7 +319,9 @@ Bob's Fast/Slow learning pipeline:
 
 ---
 
-## Phase 5: Local Open-Weights Actor Backend & Tiered Model Router
+## Phase 5: Local Open-Weights Actor Backend & Tiered Model Router [COMPLETED]
+
+> **Implementation Spec:** Completed in Conductor track [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md) (keyless loopback primary actor, `llm.adapter_id` provenance, `bob --check-models --smoke`, privacy-aware `internal/llm.Router`, FSM Schema v5 durable routing + monotonic privacy sensitivity, immutable `model_route` trajectory telemetry, CLI `--tier`, `eval/harness/runner.py --local-gatekeeper`, and `eval/LOCAL_SERVING.md`). Note: live local-server `smoke_4.json` latency/memory capture noted as outstanding in [`eval/LOCAL_SERVING.md`](eval/LOCAL_SERVING.md#L152-L156) is carried directly into Phase 6 Step 1 (`feasibility-and-compatibility`) alongside live `--lora` parity probing.
 
 Once the evaluation harness (Phase 3) and local control-plane model (Phase 4) are
 in place, deploy the primary local open-weights actor model for interactive chat,
@@ -372,77 +374,164 @@ three-tier routing and record the selected tier in `internal/trajectory`:
 
 ## Phase 6: Offline Shared-Path PESO & Knowledge Seeding Pipeline
 
+> **Active Implementation Track:** Planned in Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) (`eval/peso/`, low-resource single-device pipeline).
+
 Scale the slow neocortical consolidation pipeline proven on the Phase 4 decision
-model to the primary local actor: internalizing recurring tool-calling habits and
-mature skills that cannot be served as efficiently by in-context prompts alone.
+model to the primary local actor as a reproducible, resource-bounded single-device
+experiment: internalizing recurring tool-calling habits and mature approved skills
+that cannot be served as efficiently by in-context prompts alone. Treat capability
+improvement as an empirical promotion criterion, never a guaranteed engineering
+outcome.
 
-### 6.1 Shared-Path LoRA on `Qwen4-35B-A3B` Sparse MoE
+### 6.1 Architecture-Aware Shared-Path LoRA & GGUF Compatibility Gate
 
-Attaching LoRA adapters to routed MoE FFN experts causes router instability,
-expert collapse, and sparse gradient noise. Instead, target `Qwen4-35B-A3B`
-(superseding the earlier `Qwen3.6-35B-A3B` target) and restrict BF16 LoRA adapters
-($r = 32\text{--}64$) strictly to the **100% always-active dense layers**[^peso]:
+Attaching LoRA adapters to routed MoE FFN experts introduces sparse gradient noise
+and seed instability (e.g., cold-expert adaptation in `MoE-Sieve`[^moesieve]).
+For the primary target `Qwen4-35B-A3B` (`qwen4_moe`, superseding the earlier
+`Qwen3.6-35B-A3B` target), account for its actual **hybrid** architecture:
+**40 layers = 30 Gated DeltaNet (`linear_attention`) + 10 Qwen Sparse Attention
+(`full_attention`)**, 256 routed experts (8 active per token) + 1 always-on
+`shared_expert` (distinct from `shared_expert_gate`) + PLE N-gram table + 1-layer
+MTP module + vision tower. Freezing router weights prevents direct router weight
+updates, though changes to upstream hidden states can still alter expert selection.
 
-- Self-attention projections: `q_proj`, `k_proj`, `v_proj`, `o_proj`.
-- Always-on shared expert projections: `shared_expert.gate_proj`,
-  `shared_expert.up_proj`, `shared_expert.down_proj`.
-- All routed FFN experts (`experts.*`) and router gates remain 100% frozen as a
-  static knowledge bank.
+- **Explicit fully qualified module allowlists:** Never use global suffix matching
+  (such as `gate_proj` or `all-linear`). Resolve target modules against pinned
+  Hugging Face `config.json`, actual `named_modules()`, and tensor shapes.
+  - **Compact dense (`<=9B–12B`, guaranteed local engineering path):** Verified
+    attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`), with optional
+    dense FFN expansion.
+  - **Qwen4 hybrid MoE (`qwen4_moe`, conditional on measured feasibility):** Initial
+    candidates are full-attention projections (`q_proj`, `k_proj`, `v_proj`,
+    `o_proj`), optionally expanding to verified `shared_expert.{gate_proj,up_proj,down_proj}`
+    (explicitly distinct from `shared_expert_gate`) and then compatible
+    `linear_attn.{in_proj_qkv,in_proj_z,out_proj}` only when converter + runtime
+    parity passes.
+  - **Default exclusions:** Routed experts (`experts.*`), router gates,
+    `shared_expert_gate`, embeddings, PLE N-gram table, MTP head, vision tower,
+    normalization layers, and LM head. Unknown architectures fail closed.
+- **Rank & exact footprint accounting:** Start at rank `r = 8` or `16` (expand only
+  after measuring capacity and memory). Compute exact trainable parameters via
+  $\sum r(d_{\text{in}} + d_{\text{out}})$ and report optimizer, frozen reference
+  adapter, activation, and checkpoint footprints separately.
+- **Preflight hardware & GGUF compatibility gate:** Before any full training run,
+  generate a deterministic nonzero probe adapter per candidate module family,
+  convert via pinned `convert_lora_to_gguf.py`, verify every expected `A`/`B`
+  tensor pair/shape/scaling, and load on the target `llama-server --lora` backend
+  to check adapter-off/on output and fixed-prefix logprob deltas against PEFT
+  references. Pair this with a measured single-device forward/backward/optimizer
+  smoke test (no multi-GPU or distributed fallback). Compact dense is the guaranteed
+  engineering path; `Qwen4-35B-A3B` QLoRA proceeds only if measured single-device
+  feasibility passes.
 
-This keeps gradient covariance and PESO's[^peso] proximal regularization
-mathematically identical to a small dense model while cutting optimizer memory by
-~85% and producing compact (~50–80 MB) adapter checkpoints. Training runs can
-execute either locally or in short rented single-GPU sessions, exporting
-GGUF/PEFT adapters back to the inference host.
+### 6.2 Certified Dataset Ingestion, Strict Token Masking & Replay Anchors
 
-### 6.2 Dataset Builder, Strict Token Masking & SafeInstruct Anchors
+Build a Python pipeline (`eval/peso/`) with **two explicit ingestion contracts**
+instead of assuming a single `.jsonl.zst` format:
 
-Build a Python training pipeline that ingests exported trajectories from
-`internal/trajectory/exporter.go` (S3/MinIO or local export):
+1. **Certified harness rollouts ([`eval/DATASET.md`](eval/DATASET.md), primary
+   training source):** Full nested `{run, trajectory, steps, events, compactions}`
+   records with grading outcomes. Reconcile generation, iteration, step ID, attempt,
+   `dispatch_seq`, `tool_call_id`, and compaction boundaries without duplicating
+   parallel actions, failed retries, or repeated thoughts.
+2. **Exported Bob `Trajectory` snapshots (`internal/trajectory/exporter.go`):**
+   Single JSON files at `<prefix>/YYYY/MM/DD/<id>/r<revision>.json`, deduplicated
+   by ID and highest authoritative revision. Because exported snapshots lack full
+   event streams and original `tool_call_id`s, reject ambiguous reconstructions
+   and **quarantine arbitrary live Bob exports from shared adapter training** until
+   an explicit training-consent and complete-exchange lineage contract exists
+   (`export_approved` authorizes export only, not shared-weight incorporation).
 
-- **Strict Binary Token Masking ($M_t \in \{0, 1\}$):** Mask out ($M_t = 0$) user
-  prompts $x$, system prompts $\Phi$, and raw tool stdout/stderr observations
-  $o_t$. Train ($M_t = 1$) strictly on agent reasoning/CoT traces $z$, tool call
-  invocations $a$, and final assistant responses $y$.
-- **SafeInstruct & Replay Anchor Mixing:** Interleave a fixed 5–10% buffer of
-  safety-aligned refusal QA pairs (`SafeInstruct`) and historical "golden"
-  trajectories into every training batch to prevent benign fine-tuning from
-  rotating weights out of the low-rank safety refusal subspace.
+Enforce provenance and knowledge governance strictly:
 
-### 6.3 Two-Gear PESO Optimization & Knowledge Seeding
+- **Partitioning & zero-overlap provenance:** Reuse
+  [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)
+  (`load_certificate`, `certify_task`, transitive identity groups, quarantine IDs,
+  and four-way `train_fit` / `train_dev` / `train_calibration` / `train_acceptance`
+  splits; zero reads from `eval/tasks/heldout/*` or `eval/results/heldout/*`).
+  Historical rollouts lacking `model_route` telemetry cannot qualify as verified
+  local-only rollouts.
+- **Approved-skill bridge (`internal/knowledge/models.go`):** Require
+  `KindSkill`, `ItemStatusActive`, `ActiveVersionID == SkillVersion.ID`,
+  `VersionStatusApproved`, valid `ContentHash`, authorized scope, and explicit
+  shared-training eligibility. Capture skill provenance before running
+  `freeze_sleep_seed.py`; never auto-ingest Phase 2 `proposed`, `superseded`,
+  `disabled`, `forgotten`, or `rejected` drafts or personal memories.
+- **Strict Binary Token Masking ($M_t \in \{0, 1\}$):** Tokenize with the pinned
+  production chat template. Supervise ($M_t = 1$) strictly verified assistant tool
+  calls, final assistant responses, and required protocol delimiters. Mask
+  ($M_t = 0$) system/user prompts, tool observations, skill bodies, compaction
+  state, padding, and teacher-only context. **Exclude provider reasoning (`thought`)
+  by default** (opt-in ablation only).
+- **Safety, Benign-Compliance & Golden Replay Anchors:** Interleave an initial
+  5–10% supervised-token buffer combining `SafeInstruct` refusal pairs (filtered
+  strictly to severe-harm refusals, excluding broad dual-use security refusals),
+  **benign compliance** pairs explicitly including **legitimate dual-use security
+  analysis** (e.g., CTF/reverse-engineering, defensive code auditing, log/binary
+  analysis, authorized vulnerability triage) to prevent keyword-triggered
+  over-refusal, and historical golden replay trajectories. Keep evaluation safety
+  and security-analysis compliance probes strictly disjoint from training anchors
+  and pin dataset hashes, licenses, and ratios.
+
+### 6.3 Single-Device PESO Consolidation & Verified Skill-Guided Self-Rollout Seeding
 
 Maintain $O(1)$ active adapter storage (`lora_fast_active` $v_t$ anchored to the
-prior frozen state `lora_fast_prev` $v_{t-1}$)[^peso], plus an optional small bank
-of $K$ modular skill/domain LoRA slots (`slot_1..K`)[^sleep][^s2l] when
-distribution drift $\delta(t-1, t) = 2(\text{AUC} - 0.5)$ spikes:
+frozen prior accepted adapter `lora_fast_prev` $v_{t-1}$) using the published
+**PESO**[^peso] per-matrix grouping (each flattened `A` matrix and each flattened
+`B` matrix of every adapted projection forms one group $g$):
 
-$$\mathcal{L}_{\text{PESO}}(v_t) = \mathcal{L}_{\text{task}}(v_t) + \lambda \sum_{g=1}^{G} D_{\text{KL}}\!\left(\text{softmax}(v_t^{(g)}) \,\|\, \text{softmax}(v_{t-1}^{(g)})\right)$$
+$$\mathcal{L}(v_t) = \mathcal{L}_{\text{masked CE}}(v_t) + \lambda \sum_{g=1}^{G} D_{\text{KL}}\!\left(\text{softmax}(v_t^{(g)}) \,\|\, \text{softmax}(v_{t-1}^{(g)})\right)$$
 
-- **Continual Learning Rate Scaling:** Scale the learning rate down to
-  $0.05\times\text{--}0.1\times$ of the base LoRA learning rate ($\sim 5\times
-  10^{-6}$ to $1\times 10^{-5}$) with $\lambda \in [2.0, 5.0]$ to prevent
-  overfitting on small incremental trajectory batches[^peso].
-- **Gear 1 — Masked Off-Policy Distillation & Knowledge Seeding (`FST-distill`[^fst] /
-  `S2L`[^s2l], ~90% of updates):** Train on high-reward trajectories ($R_{\text{eval}} >
-  0$), including traces solved by the External Teacher tier or guided by approved
-  skills in `internal/knowledge`. When a skill is mature and heavily used, strip
-  the verbose skill instructions from the student's input context during training
-  so the student LoRA internalizes the tool-calling behavior without needing the
-  long skill body at runtime[^s2l][^sleep].
-- **Gear 2 — Targeted On-Policy CISPO RL (~10% of updates):** Reserved only for
-  persistent failure modes where off-policy distillation plateaus. Generate small
-  group rollouts ($G = 4$) conditioned on GEPA[^gepa] prompt variants $\Phi$ inside
-  fast `bwrap` sandboxes via `internal/cli/runner.go` and optimize with clipped
-  importance sampling (CISPO)[^cispo][^fst] + PESO[^peso] regularization.
+Compute proximal terms in FP32 with stable `log_softmax`, keep rank, factorization,
+scaling, grouping, and target allowlist invariant across cycles, and treat learning
+rate ($\sim 5\times 10^{-6}$ to $1\times 10^{-5}$) and $\lambda \in [2.0, 5.0]$ as
+sweep candidates on `train_dev`. Log effective rank of scaled $BA$ updates[^effrank],
+update norms, fixed-prefix drift, tool-call validity, repetition, and retention
+(diagnostics first; reserve effective-rank penalty for optional ablation).
+
+- **Primary Consolidation Method — Verified Skill-Guided Self-Rollout SFT
+  (`S2L`-inspired[^s2l] / `FST-distill`[^fst]):** Collect paired local Tier 1
+  actor rollouts on certified `train_fit` tasks with and without approved skill
+  instructions (via structured prompt assembly, never string-hacking serialized
+  prompts), require domain-specific correctness verification ($R_{\text{eval}} > 0$
+  alone is insufficient), and train with the target skill stripped so the adapter
+  internalizes the behavior. Historical off-policy cloud traces
+  (`gemini-3.5-flash-lite`) are used for failure analysis or separately tagged,
+  capped rescue ablations only.
+- **Optional Budgeted Self-Distillation Ablation (`SDFT`[^sdft] / `iSDFT`[^isdft]):**
+  Optional single-backbone sequential no-grad teacher/base pass + gradient-bearing
+  student pass with bounded supervised positions. Account explicitly for
+  drift/formatting-amplification/collapse risks documented in *Denser ≠
+  Better*[^denser], and label any top-$k$ or fixed-KL variant as an approximation.
+- **Single-Device Sequential Lifecycle:** Execute strictly sequentially to fit
+  single-host memory:
+  `collect -> unload inference -> train -> unload training -> export GGUF -> serve candidate -> evaluate`.
+- **Deferred On-Policy CISPO RL[^cispo]:** Defer CISPO RL (and remove the earlier
+  mandatory 90/10 update split) to **Roadmap Phase 8 (Sandbox Dreaming & Synthetic
+  Rehearsal)** or a dedicated RL follow-up track. Persist policy/adapter digests,
+  task group, sampling config, token IDs, and behavior logprobs (when available)
+  now without mislabeling offline weighted SFT as CISPO.
+- **Offline GGUF Export & Gatekeeper Validation:** Convert PEFT adapters to GGUF
+  **before** offline gatekeeper acceptance so the actual served artifact is tested
+  via `eval/peso/gatekeeper.py` and Phase 5's `--local-gatekeeper`. Require a
+  paired `2×2` skill-transfer matrix (`B0`/`B1`/`C0`/`C1`), at least **two
+  sequential consolidation cycles** (Skill A → Skill B), and an immutable
+  `adapter_manifest.v1.json` handoff (PEFT + GGUF + hashes + reports) to Phase 7.
 
 ### Acceptance Criteria
 
-- The dataset builder deterministically converts exported `.jsonl.zst`
-  trajectories into token-masked training batches with `SafeInstruct` anchors.
-- Shared-path LoRA training leaves routed MoE experts untouched and improves
-  target task pass rates on the Phase 3 suite without exceeding single-GPU memory.
-- Knowledge Seeding (`S2L`[^s2l]) allows a distilled skill to pass its verification
-  tasks without loading the verbose skill Markdown into the prompt.
+- Certified dataset ingestion enforces `train_provenance.py` partitions, quarantines
+  unconsented live Bob `r<rev>.json` exports, enforces the approved-skill
+  contract, and produces deterministic token-masked batches with filtered
+  `SafeInstruct`, benign dual-use security-analysis compliance, and golden replay
+  anchors.
+- Model-profile allowlists, nonzero PEFT→GGUF→`llama-server --lora` parity checks,
+  and single-device forward/backward/optimizer smoke tests pass on the selected
+  target without distributed fallback.
+- Two-cycle sequential consolidation and `2×2` skill-transfer evaluation run against
+  the actual converted GGUF artifact with predeclared thresholds, emitting an
+  immutable `adapter_manifest.v1.json` and explicit `PASS` / `FAIL` / `INCONCLUSIVE`
+  report (rejected or inconclusive runs leave the prior accepted adapter untouched).
 
 ---
 
@@ -471,11 +560,14 @@ CLI Gatekeeper before promotion:
 
 ### 7.2 Dynamic LoRA Hot-Reloading
 
-- Keep the foundation model immutable and store versioned adapter checkpoints with
-  their training-data manifest, hyperparameters, and gatekeeper report.
+- Consume Phase 6's immutable `adapter_manifest.v1.json` (which already includes
+  both PEFT weights for recovery/merging and converted GGUF artifacts verified by
+  the offline gatekeeper), keeping foundation models immutable and maintaining
+  deployment status, active-slot assignments, and rollback pointers in a separate
+  mutable lifecycle registry.
 - Never overwrite the last known-good adapter (`lora_fast_prev`).
-- On gatekeeper `PASS`, convert the PEFT checkpoint to GGUF (for `llama-server`) or
-  mount via `/v1/load_lora_adapter` and atomically switch the active adapter in
+- On gatekeeper `PASS`, mount the verified GGUF adapter via `/v1/load_lora_adapter`
+  (or preconfigured serving path) and atomically switch the active adapter in
   `internal/llm` without restarting the running agent service.
 
 ### Acceptance Criteria
@@ -492,7 +584,9 @@ CLI Gatekeeper before promotion:
 Once non-parametric sleep (Phase 2), deterministic evaluation (Phase 3), local
 decision & actor serving (Phases 4–5), and PESO consolidation (Phases 6–7) are
 reliable, add offline synthetic rehearsal inspired by Stage 2 ("Dreaming" / REM
-sleep) of *Language Models Need Sleep*[^sleep].
+sleep) of *Language Models Need Sleep*[^sleep]. On-policy **CISPO**[^cispo] RL
+(deferred from Phase 6) also lands here or in a dedicated RL follow-up track once
+Phase 6–7 offline consolidation and lifecycle gates are proven.
 
 Rather than building external game engines or separate neural world-model critics,
 ground dreaming directly in Bob's real tool and workspace environments (`bwrap`
@@ -560,13 +654,19 @@ To prevent iterative self-improvement collapse from noisy synthetic data:
 - Continuous online RL weight updates during live user chat turns.
 - Standalone game/gridworld environments or separate neural world-model critics
   that do not transfer directly to Bob's tool and coding workflows.
+- Meta-learned hypernetwork adapter generators (`Doc-to-LoRA`[^d2l] /
+  `Text-to-LoRA`[^t2l]) requiring large-scale multi-task meta-training.
+- Architectural continual-learning redesigns requiring pretraining (`Nested
+  Learning`[^nested]).
+- Multi-GPU / distributed training, distributed inference, or simultaneous
+  serving+training on a single host.
 
 ## Immediate Next Steps
 
-Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, and **Phase 5 (local open-weights actor backend & tiered model router with keyless loopback primary, `llm.Router`, Schema v5 durable routing, `model_route` trajectory telemetry, `--check-models`/`--smoke`/`--tier`, and `eval/LOCAL_SERVING.md`)**.
+Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, and **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**.
 
-1. **Live Phase 5 Verification (`eval/LOCAL_SERVING.md`):** Start a local `lemond` / `llama-server` / `vLLM` instance serving `Qwen4-35B-A3B`, capture live `./bin/bob --check-models --smoke` results, and run `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` to archive live latency, memory, and `model_route` telemetry.
-2. **Phase 6 (offline shared-path PESO & knowledge seeding pipeline):** Scale continual LoRA adaptation and curated skill seeding on the isolated `eval/tasks/train/` pool using Phase 5's `tier1` gatekeeper and immutable `model_route` provenance to verify zero Teacher contamination before promoting candidate adapters.
+1. **Phase 6 — Offline Shared-Path PESO & Knowledge Seeding ([`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md)):** Start with Step 1 (`feasibility-and-compatibility`) — scaffold `eval/peso/`, carry over Phase 5's live `smoke_4.json` latency/memory baseline capture from [`eval/LOCAL_SERVING.md`](eval/LOCAL_SERVING.md#L152-L156), run nonzero PEFT→GGUF→`llama-server --lora` delta parity probes, and verify single-device forward/backward/optimizer feasibility before dataset collection and two-cycle PESO consolidation.
+2. **Phase 7 — SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle:** Consume Phase 6's immutable `adapter_manifest.v1.json` (PEFT + GGUF + evaluation reports) to automate `SafeMERGE` recovery, modular multi-slot unmasking, mutable lifecycle/rollback registry management, and zero-downtime `/v1/load_lora_adapter` hot-reload.
 
 ---
 
@@ -582,3 +682,11 @@ Completed foundations now in tree: **Phase 1 (task-state compaction in `internal
 [^safemerge]: Djuhera, A., Kadhe, S., Ahmed, F., Zawad, S., & Boche, H. (2025). *SafeMERGE: Preserving Safety Alignment in Fine-Tuned Large Language Models via Selective Layer-Wise Model Merging*. [arXiv:2503.17239](https://arxiv.org/abs/2503.17239).
 [^memoryagentbench]: Hu, Y., et al. (2025). *Evaluating Memory in LLM Agents via Incremental Multi-Turn Interactions* (MemoryAgentBench). [arXiv:2507.05257](https://arxiv.org/abs/2507.05257).
 [^membench]: Tan, H., et al. (2025). *MemBench: Towards More Comprehensive Evaluation on the Memory of LLM-based Agents*. [arXiv:2506.21605](https://arxiv.org/abs/2506.21605).
+[^moesieve]: *MoE-Sieve: Routing-Guided Parameter-Efficient Fine-Tuning for Sparse Mixture-of-Experts* (2026). [arXiv:2603.24044](https://arxiv.org/abs/2603.24044).
+[^sdft]: Shenfeld, I., Damani, M., Hübotter, J., & Agrawal, P. (2026). *Self-Distillation Enables Continual Learning* (SDFT). [arXiv:2601.19897](https://arxiv.org/abs/2601.19897).
+[^isdft]: Khamis, A. K., Ji, et al. (2026). *iSDFT: Information-Proximal Self-Distillation for Continual Learning in LLMs*. [arXiv:2609.24646](https://arxiv.org/abs/2609.24646).
+[^denser]: Wang, M., et al. (2026). *Denser ≠ Better: Limits of On-Policy Self-Distillation for Continual Post-Training*. [arXiv:2607.01763](https://arxiv.org/abs/2607.01763).
+[^effrank]: Sawada, & Goyal (2026). *Maximizing Capacity Utilization of LoRA Adapters for Mitigating the Learning-Forgetting Trade-off*. [arXiv:2611.17191](https://arxiv.org/abs/2611.17191).
+[^d2l]: Sakana AI (2026). *Doc-to-LoRA: Learning to Instantly Internalize Contexts*. [arXiv:2602.15902](https://arxiv.org/abs/2602.15902).
+[^t2l]: Sakana AI (2025). *Text-to-LoRA: Instant Transformer Adaption*. [arXiv:2506.06105](https://arxiv.org/abs/2506.06105).
+[^nested]: Behrouz, A., et al. (2025). *Nested Learning: The Illusion of Deep Learning Architectures*. [arXiv:2512.24695](https://arxiv.org/abs/2512.24695).
