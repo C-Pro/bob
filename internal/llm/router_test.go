@@ -2,10 +2,13 @@ package llm
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 
@@ -489,4 +492,24 @@ func TestRouter_VolatileToolLoopMidTurnPrivacyDemotion(t *testing.T) {
 	assert.Equal(t, "demoted-local-reply", replyNilHook)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
+}
+
+func TestClassifyProviderError_TypedErrorsAndTLS(t *testing.T) {
+	ctx := context.Background()
+
+	cls, retry := classifyProviderError(ctx, &url.Error{Op: "Post", URL: "https://example.com", Err: ErrCrossOriginRedirect})
+	assert.Equal(t, "redirect_refused", cls)
+	assert.False(t, retry)
+
+	cls, retry = classifyProviderError(ctx, &url.Error{Op: "Post", URL: "https://example.com", Err: x509.UnknownAuthorityError{}})
+	assert.Equal(t, "tls_error", cls)
+	assert.False(t, retry)
+
+	cls, retry = classifyProviderError(ctx, &url.Error{Op: "Post", URL: "https://example.com", Err: errors.New("unsupported protocol scheme")})
+	assert.Equal(t, "provider_error", cls)
+	assert.False(t, retry)
+
+	cls, retry = classifyProviderError(ctx, &url.Error{Op: "Post", URL: "https://example.com", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}})
+	assert.Equal(t, "transport_error", cls)
+	assert.True(t, retry)
 }

@@ -94,135 +94,135 @@ var DefaultWebSearchProviders = []string{
 
 // Config holds runtime configuration settings for the agent.
 type Config struct {
-	BotHandle                         string
-	BesedkaURL                        string
-	BesedkaAPIKey                     string
-	OpenAIAPIKey                      string `json:"-"`
-	OpenAIModel                       string
-	OpenAIBaseURL                     string
-	GeminiAPIKey                      string `json:"-"` // Deprecated: backward-compatible fallback for OpenAIAPIKey
-	GeminiModel                       string // Deprecated: backward-compatible fallback for OpenAIModel
-	GeminiBaseURL                     string // Deprecated: backward-compatible fallback for OpenAIBaseURL
-	LLMRequestTimeout                 time.Duration
-	LLMFirstByteTimeout               time.Duration
-	LLMRetryOnTimeout                 bool
-	LLMReasoningBudgetTokens          int
-	LLMReasoningBudgetExplicit        bool
-	LLMReasoningEffort                string
-	LLMAdapterID                      string
-	TeacherBaseURL                    string
-	TeacherAPIKey                     string `json:"-"`
-	TeacherModel                      string
-	TeacherReasoningEffort            string
-	TeacherReasoningBudgetTokens      int
-	TeacherReasoningBudgetExplicit    bool
-	TeacherRequestTimeout             time.Duration
-	TeacherFirstByteTimeout           time.Duration
-	teacherRequestTimeoutExplicitInv  bool
+	BotHandle                          string
+	BesedkaURL                         string
+	BesedkaAPIKey                      string
+	OpenAIAPIKey                       string `json:"-"`
+	OpenAIModel                        string
+	OpenAIBaseURL                      string
+	GeminiAPIKey                       string `json:"-"` // Deprecated: backward-compatible fallback for OpenAIAPIKey
+	GeminiModel                        string // Deprecated: backward-compatible fallback for OpenAIModel
+	GeminiBaseURL                      string // Deprecated: backward-compatible fallback for OpenAIBaseURL
+	LLMRequestTimeout                  time.Duration
+	LLMFirstByteTimeout                time.Duration
+	LLMRetryOnTimeout                  bool
+	LLMReasoningBudgetTokens           int
+	LLMReasoningBudgetExplicit         bool
+	LLMReasoningEffort                 string
+	LLMAdapterID                       string
+	TeacherBaseURL                     string
+	TeacherAPIKey                      string `json:"-"`
+	TeacherModel                       string
+	TeacherReasoningEffort             string
+	TeacherReasoningBudgetTokens       int
+	TeacherReasoningBudgetExplicit     bool
+	TeacherRequestTimeout              time.Duration
+	TeacherFirstByteTimeout            time.Duration
+	teacherRequestTimeoutExplicitInv   bool
 	teacherFirstByteTimeoutExplicitInv bool
-	RouterMode                        string
-	RouterAllowPrivate                bool
-	RouterEscalateOnStall             bool
-	TownhallMaxParagraphs             int
-	DMMaxParagraphs                   int
-	MsgRingBufferSize                 int
-	TownhallToolMaxIterations         int
-	DMToolMaxIterations               int
-	FSMRetentionDays                  int
-	ExaAPIKey                         string
-	ExaBaseURL                        string
-	TavilyAPIKey                      string
-	TavilyBaseURL                     string
-	ParallelAPIKey                    string
-	ParallelBaseURL                   string
-	SearXNGURL                        string
-	WebSearchProviders                []string
-	TavilyQuotaCooldown               time.Duration
-	TavilyRateLimitCooldown           time.Duration
-	webSearchProvidersExplicit        bool
-	tavilyQuotaExplicitInvalid        bool
-	tavilyRateExplicitInvalid         bool
-	DataDir                           string
-	EmbeddingBaseURL                  string
-	EmbeddingAPIKey                   string `json:"-"`
-	EmbeddingModel                    string
-	EmbeddingPrecision                string
-	Secret                            string         `json:"-"`
-	BackupEncryptionKey               string         `json:"-"`
-	BackupEncryptionKeyFile           string
-	BackupDecryptionKeys              string         `json:"-"`
-	BackupDecryptionKeysFile          string
-	BackupAllowLegacyV1               bool
-	BackupAllowLegacyCI               bool
-	BackupRequireExisting             bool
-	BackupKeyring                     *BackupKeyring `json:"-"`
-	S3Endpoint                        string
-	S3Region                          string
-	S3Bucket                          string
-	S3AccessKey                       string
-	S3SecretKey                       string
-	S3PathStyle                       bool
-	S3BackupInterval                  time.Duration
-	S3BackupKeep                      int
-	S3BackupPrefix                    string
-	SandboxEnabled                    bool
-	SandboxDrivers                    []string
-	SandboxDockerSocket               string
-	SandboxAllowedImages              []string
-	SandboxAllowedNetworkModes        []string
-	SandboxMaxLifetime                time.Duration
-	SandboxDefaultExecTimeout         time.Duration
-	SandboxMaxExecTimeout             time.Duration
-	SandboxCPULimit                   float64
-	SandboxMemoryLimitMB              int
-	SandboxTasksMax                   int
-	SandboxHostDataDir                string
-	SandboxProxyFwdPath               string
-	SandboxAllowRuntimeBuild          *bool
-	SchedulerMinRunTimeout            time.Duration
-	SchedulerMaxRunTimeout            time.Duration
-	SchedulerMinMaxTurns              int
-	SchedulerMaxMaxTurns              int
-	MaxAttachmentSizeBytes            int64
-	KnowledgeMaxLoadedMemories        int
-	KnowledgeMaxLoadedMemoryBytes     int
-	KnowledgeMaxLoadedSkills          int
-	KnowledgeMaxLoadedSkillBytes      int
-	KnowledgeDefaultDiscoveryLimit    int
-	KnowledgeMaxDiscoveryLimit        int
-	KnowledgeReconcileInterval        time.Duration
-	CLIMaxIterations                  int
-	SandboxDefaultDriver              string
-	SandboxDockerImage                string
-	SandboxExtraPaths                 []string
-	SandboxAutoToolchains             bool
-	TrajectoryEnabled                 bool
-	TrajectoryS3Bucket                string
-	TrajectoryS3Prefix                string
-	TrajectoryFlushDelay              time.Duration
-	TrajectoryAllowPrivate            bool
-	FSMCompactionEnabled              bool
-	FSMCompactionMinIterations        int
-	FSMCompactionIntervalIterations   int
-	FSMCompactionTailIterations       int
-	FSMCompactionSoftThresholdBytes   int
-	FSMCompactionHardThresholdBytes   int
-	FSMCompactionProbeTimeout         time.Duration
-	FSMCompactionPressureOnly         bool
-	SystemOneBaseURL                  string
-	SystemOneAPIKey                   string `json:"-"`
-	SystemOneProtocol                 string
-	SystemOneModel                    string
-	SystemOneTimeout                  time.Duration
-	SystemOneMaxSeqLen                int
-	SystemOneEmbeddingDims            int
-	SystemOneEmbeddingsEnabled        bool
-	SystemOneCompactionEnabled        bool
-	SystemOneCompactionDeferThreshold float64
-	SystemOneLoopGuardMode            string
-	SystemOneLoopGuardStallThreshold  float64
-	SystemOneEpisodesEnabled          bool
-	SystemOneFallbackOnError          bool
+	RouterMode                         string
+	RouterAllowPrivate                 bool
+	RouterEscalateOnStall              bool
+	TownhallMaxParagraphs              int
+	DMMaxParagraphs                    int
+	MsgRingBufferSize                  int
+	TownhallToolMaxIterations          int
+	DMToolMaxIterations                int
+	FSMRetentionDays                   int
+	ExaAPIKey                          string
+	ExaBaseURL                         string
+	TavilyAPIKey                       string
+	TavilyBaseURL                      string
+	ParallelAPIKey                     string
+	ParallelBaseURL                    string
+	SearXNGURL                         string
+	WebSearchProviders                 []string
+	TavilyQuotaCooldown                time.Duration
+	TavilyRateLimitCooldown            time.Duration
+	webSearchProvidersExplicit         bool
+	tavilyQuotaExplicitInvalid         bool
+	tavilyRateExplicitInvalid          bool
+	DataDir                            string
+	EmbeddingBaseURL                   string
+	EmbeddingAPIKey                    string `json:"-"`
+	EmbeddingModel                     string
+	EmbeddingPrecision                 string
+	Secret                             string `json:"-"`
+	BackupEncryptionKey                string `json:"-"`
+	BackupEncryptionKeyFile            string
+	BackupDecryptionKeys               string `json:"-"`
+	BackupDecryptionKeysFile           string
+	BackupAllowLegacyV1                bool
+	BackupAllowLegacyCI                bool
+	BackupRequireExisting              bool
+	BackupKeyring                      *BackupKeyring `json:"-"`
+	S3Endpoint                         string
+	S3Region                           string
+	S3Bucket                           string
+	S3AccessKey                        string
+	S3SecretKey                        string
+	S3PathStyle                        bool
+	S3BackupInterval                   time.Duration
+	S3BackupKeep                       int
+	S3BackupPrefix                     string
+	SandboxEnabled                     bool
+	SandboxDrivers                     []string
+	SandboxDockerSocket                string
+	SandboxAllowedImages               []string
+	SandboxAllowedNetworkModes         []string
+	SandboxMaxLifetime                 time.Duration
+	SandboxDefaultExecTimeout          time.Duration
+	SandboxMaxExecTimeout              time.Duration
+	SandboxCPULimit                    float64
+	SandboxMemoryLimitMB               int
+	SandboxTasksMax                    int
+	SandboxHostDataDir                 string
+	SandboxProxyFwdPath                string
+	SandboxAllowRuntimeBuild           *bool
+	SchedulerMinRunTimeout             time.Duration
+	SchedulerMaxRunTimeout             time.Duration
+	SchedulerMinMaxTurns               int
+	SchedulerMaxMaxTurns               int
+	MaxAttachmentSizeBytes             int64
+	KnowledgeMaxLoadedMemories         int
+	KnowledgeMaxLoadedMemoryBytes      int
+	KnowledgeMaxLoadedSkills           int
+	KnowledgeMaxLoadedSkillBytes       int
+	KnowledgeDefaultDiscoveryLimit     int
+	KnowledgeMaxDiscoveryLimit         int
+	KnowledgeReconcileInterval         time.Duration
+	CLIMaxIterations                   int
+	SandboxDefaultDriver               string
+	SandboxDockerImage                 string
+	SandboxExtraPaths                  []string
+	SandboxAutoToolchains              bool
+	TrajectoryEnabled                  bool
+	TrajectoryS3Bucket                 string
+	TrajectoryS3Prefix                 string
+	TrajectoryFlushDelay               time.Duration
+	TrajectoryAllowPrivate             bool
+	FSMCompactionEnabled               bool
+	FSMCompactionMinIterations         int
+	FSMCompactionIntervalIterations    int
+	FSMCompactionTailIterations        int
+	FSMCompactionSoftThresholdBytes    int
+	FSMCompactionHardThresholdBytes    int
+	FSMCompactionProbeTimeout          time.Duration
+	FSMCompactionPressureOnly          bool
+	SystemOneBaseURL                   string
+	SystemOneAPIKey                    string `json:"-"`
+	SystemOneProtocol                  string
+	SystemOneModel                     string
+	SystemOneTimeout                   time.Duration
+	SystemOneMaxSeqLen                 int
+	SystemOneEmbeddingDims             int
+	SystemOneEmbeddingsEnabled         bool
+	SystemOneCompactionEnabled         bool
+	SystemOneCompactionDeferThreshold  float64
+	SystemOneLoopGuardMode             string
+	SystemOneLoopGuardStallThreshold   float64
+	SystemOneEpisodesEnabled           bool
+	SystemOneFallbackOnError           bool
 
 	systemOneTimeoutExplicitInvalid   bool
 	systemOneDimsExplicitInvalid      bool

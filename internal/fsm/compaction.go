@@ -1418,13 +1418,15 @@ func (r *ToolLoopRunner) maybeCompact(ctx context.Context, run *FSMRun, store *S
 				defer cancel()
 			}
 			if seq, seqErr := store.NextDispatchSeq(seqCtx, run.ID); seqErr == nil {
-				recordModelRoute(seqCtx, store, run, "compaction", attempt, seq, dec)
+				if recErr := recordModelRoute(seqCtx, store, run, "compaction", attempt, seq, dec); recErr != nil {
+					slog.Warn("failed to record compaction model_route event", "run_id", run.ID, "error", recErr)
+				}
 			}
 		},
-		ActiveBytes:      activeBytes,
-		ActiveSkills:     activeSkills,
-		ActiveMemories:   activeMemories,
-		PromotedItems:    SummarizePromotedContext(promoted),
+		ActiveBytes:    activeBytes,
+		ActiveSkills:   activeSkills,
+		ActiveMemories: activeMemories,
+		PromotedItems:  SummarizePromotedContext(promoted),
 	}
 
 	if mode == compactionTriggerForceBackstop {

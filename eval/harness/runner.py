@@ -1196,7 +1196,10 @@ def resolve_llm_config(
     if not resolved_key:
         eval_origin = os.environ.get("BOB_EVAL_BASE_URL", "").strip()
         eval_key = os.environ.get("BOB_EVAL_API_KEY", "").strip()
-        if eval_key and eval_origin and same_origin(base_url, eval_origin):
+        if eval_key and (
+            (eval_origin and same_origin(base_url, eval_origin))
+            or (not eval_origin and not is_loopback_url(base_url))
+        ):
             resolved_key = eval_key
     if not resolved_key:
         gemini_origin = os.environ.get("GEMINI_BASE_URL", "").strip() or DEFAULT_GEMINI_BASE_URL
@@ -1228,7 +1231,10 @@ def resolve_llm_config(
         env_eval_origin = env_vars.get("BOB_EVAL_BASE_URL", "").strip()
         env_gemini_origin = env_vars.get("GEMINI_BASE_URL", "").strip() or DEFAULT_GEMINI_BASE_URL
         env_openai_origin = env_vars.get("OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL
-        if env_vars.get("BOB_EVAL_API_KEY") and env_eval_origin and same_origin(base_url, env_eval_origin):
+        if env_vars.get("BOB_EVAL_API_KEY") and (
+            (env_eval_origin and same_origin(base_url, env_eval_origin))
+            or (not env_eval_origin and not is_loopback_url(base_url))
+        ):
             resolved_key = env_vars["BOB_EVAL_API_KEY"]
         elif env_vars.get("GEMINI_API_KEY") and same_origin(base_url, env_gemini_origin):
             resolved_key = env_vars["GEMINI_API_KEY"]

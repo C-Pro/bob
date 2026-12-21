@@ -97,11 +97,11 @@ func sanitizeProbeTransportError(err error, secrets ...string) string {
 		if errors.Is(urlErr.Err, context.Canceled) {
 			return "request canceled"
 		}
+		if errors.Is(urlErr.Err, ErrCrossOriginRedirect) {
+			return "refusing cross-origin redirect for diagnostic probe"
+		}
 		if urlErr.Err != nil {
 			msg := urlErr.Err.Error()
-			if strings.Contains(msg, "cross-origin redirect") {
-				return "refusing cross-origin redirect for diagnostic probe"
-			}
 			if strings.Contains(msg, "response body exceeded") {
 				return redactProbeText(msg, secrets...)
 			}
@@ -114,7 +114,7 @@ func sanitizeProbeTransportError(err error, secrets ...string) string {
 	if errors.Is(err, context.Canceled) {
 		return "request canceled"
 	}
-	if strings.Contains(err.Error(), "cross-origin redirect") {
+	if errors.Is(err, ErrCrossOriginRedirect) {
 		return "refusing cross-origin redirect for diagnostic probe"
 	}
 	return redactProbeText("transport request failed", secrets...)
@@ -255,7 +255,7 @@ func buildProbeHTTPClient(base *http.Client, timeout time.Duration, limitBodies 
 		if len(via) > 0 {
 			same, err := config.SameOrigin(via[0].URL.String(), req.URL.String())
 			if err != nil || !same {
-				return errors.New("refusing cross-origin redirect for diagnostic probe")
+				return ErrCrossOriginRedirect
 			}
 		}
 		if baseCheckRedirect != nil {
@@ -430,7 +430,7 @@ func sanitizeSmokeError(stage string, err error, secrets ...string) error {
 	if strings.Contains(err.Error(), "response body exceeded") {
 		return fmt.Errorf("%s failed: response body exceeded limit", stage)
 	}
-	if strings.Contains(err.Error(), "cross-origin redirect") {
+	if errors.Is(err, ErrCrossOriginRedirect) {
 		return fmt.Errorf("%s failed: refusing cross-origin redirect", stage)
 	}
 	return fmt.Errorf("%s failed: %s", stage, sanitizeProbeTransportError(err, secrets...))

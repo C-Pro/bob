@@ -112,7 +112,9 @@ python3 eval/harness/runner.py eval/tasks/smoke_4.json \
   --timeout 300
 ```
 
-`--local-gatekeeper` automatically pins `--tier tier1`, refuses any explicit `--tier` other than `tier1` (including `auto` and `tier2`), supports both keyless loopback and authenticated loopback/LAN Tier 1 hosts (via `--api-key` or matching-origin credentials), records `routing_metrics` in each rollout JSON and `summary.json`, and exits non-zero if any task produces `missing_route_telemetry`, `ambiguous_route_telemetry`, or `tier2_contamination`.
+`--local-gatekeeper` automatically pins `--tier tier1`, refuses any explicit `--tier` other than `tier1` (including `auto` and `tier2`), supports both keyless loopback and authenticated loopback/LAN Tier 1 hosts (via `--api-key`, `BOB_EVAL_API_KEY` when `BOB_EVAL_BASE_URL` matches or is unset for non-loopback hosts, or matching-origin credentials), records `routing_metrics` in each rollout JSON and `summary.json`, and exits non-zero if any task produces `missing_route_telemetry`, `ambiguous_route_telemetry`, or `tier2_contamination`.
+
+> **Credential Origin Binding:** `runner.py` binds `OPENAI_API_KEY` / `GEMINI_API_KEY` to their respective `*_BASE_URL` origins (or default provider origins) and ignores `BOB_EVAL_API_KEY` when `BOB_EVAL_BASE_URL` points to a different origin. Pass `--api-key` or `BOB_EVAL_API_KEY` (with matching or unset `BOB_EVAL_BASE_URL`) for custom remote or LAN endpoints.
 
 ---
 

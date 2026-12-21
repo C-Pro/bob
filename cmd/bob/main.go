@@ -210,7 +210,7 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			_, _ = fmt.Fprintln(stderr, "Error: --timeout must be greater than 0")
 			return 2
 		}
-		return runCheckModelsMode(configVal, visited["config"], smokeMode, timeoutVal, stdout, stderr)
+		return runCheckModelsMode(configVal, visited["config"], smokeMode, timeoutVal, visited["timeout"], stdout, stderr)
 	}
 
 	// 1. Handle --purge-caches
@@ -860,7 +860,7 @@ func runLocalManagementMode(
 	return 0
 }
 
-func runCheckModelsMode(configVal string, configVisited bool, smoke bool, timeout time.Duration, stdout, stderr io.Writer) int {
+func runCheckModelsMode(configVal string, configVisited bool, smoke bool, timeout time.Duration, timeoutVisited bool, stdout, stderr io.Writer) int {
 	cfgPath := configVal
 	if !configVisited || cfgPath == "" {
 		defaultCfg, _, _ := config.DefaultPaths()
@@ -882,7 +882,10 @@ func runCheckModelsMode(configVal string, configVisited bool, smoke bool, timeou
 	}
 
 	probeTimeout := 10 * time.Second
-	if timeout > 0 && timeout < probeTimeout {
+	if smoke {
+		probeTimeout = 60 * time.Second
+	}
+	if timeoutVisited && timeout > 0 {
 		probeTimeout = timeout
 	}
 

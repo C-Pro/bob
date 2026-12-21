@@ -246,7 +246,6 @@ func TestStore_ReconcileAndExportRoutingTelemetry(t *testing.T) {
 		"final answer from primary",
 		0,
 		afterFB.RoutingHistory,
-		[]ModelRoutePayload{{DispatchSeq: 4, Phase: "synthesis", Attempt: 1, FromTier: "tier1", TargetTier: "tier1", SelectedTier: "tier1", Model: "qwen4-local", AdapterID: "lora-v1", Reason: "privacy_fallback_primary", Outcome: "succeeded"}},
 		nil,
 	)
 	assert.Equal(t, "qwen4-local", projectedNoResp.Model)
@@ -262,8 +261,8 @@ func TestStore_ReconcileAndExportRoutingTelemetry(t *testing.T) {
 		{Phase: "synthesis", Payload: LLMResponsePayload{DispatchSeq: 5, Content: "synth", Tier: "tier2", Model: "qwen4-teacher"}},
 		{Phase: "repair", Payload: LLMResponsePayload{DispatchSeq: 4, Content: "repair", Tier: "tier1", Model: "qwen4-local", AdapterID: "lora-v1"}},
 	}
-	ApplyRoutingProjection(projectedNoResp, afterFB.RoutingHistory, nil, responses)
-	ApplyRoutingProjection(projectedNoResp, afterFB.RoutingHistory, nil, responses)
+	ApplyRoutingProjection(projectedNoResp, afterFB.RoutingHistory, responses)
+	ApplyRoutingProjection(projectedNoResp, afterFB.RoutingHistory, responses)
 	assert.Equal(t, 1, projectedNoResp.EscalationCount)
 	assert.Equal(t, "tier2", projectedNoResp.FinalTier)
 	assert.Equal(t, "qwen4-teacher", projectedNoResp.FinalModel)
@@ -274,7 +273,7 @@ func TestStore_ReconcileAndExportRoutingTelemetry(t *testing.T) {
 	ApplyRoutingProjection(&blockedFirst, []ModelRoutePayload{
 		{DispatchSeq: 1, Phase: "loop", Attempt: 1, TargetTier: "tier2", Reason: "privacy_denied", Outcome: "denied"},
 		{DispatchSeq: 2, Phase: "loop", Attempt: 1, TargetTier: "tier1", SelectedTier: "tier1", Model: "qwen4-local", Outcome: "succeeded"},
-	}, nil, nil)
+	}, nil)
 	assert.Equal(t, "tier1", blockedFirst.InitialTier)
 	assert.True(t, blockedFirst.EscalationBlocked)
 
@@ -293,4 +292,36 @@ func TestStore_ReconcileAndExportRoutingTelemetry(t *testing.T) {
 	assert.Equal(t, afterFB.RoutingHistory, exported.RoutingHistory)
 	assert.Equal(t, "qwen4-local", exported.Model)
 	assert.Equal(t, "escalate_provider_error", exported.EscalationReason)
+
+	// Pre-dispatch pending intent + final outcome must count as 1 escalation, not 2;
+	// a standalone pending intent (crash before outcome) still counts as 1.
+	var withIntent Trajectory
+	ApplyRoutingProjection(&withIntent, []ModelRoutePayload{
+		{DispatchSeq: 1, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "pending"},
+		{DispatchSeq: 2, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "succeeded"},
+	}, nil)
+	assert.Equal(t, 1, withIntent.EscalationCount)
+
+	var crashIntent Trajectory
+	ApplyRoutingProjection(&crashIntent, []ModelRoutePayload{
+		{DispatchSeq: 1, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "pending"},
+	}, nil)
+	assert.Equal(t, 1, crashIntent.EscalationCount)
+
+	// Orphaned pending escalation followed by a sticky tier2->tier2 retry must still count as 1.
+	var orphanedThenRetry Trajectory
+	ApplyRoutingProjection(&orphanedThenRetry, []ModelRoutePayload{
+		{DispatchSeq: 1, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "pending"},
+		{DispatchSeq: 2, Phase: "loop", Attempt: 1, FromTier: "tier2", TargetTier: "tier2", SelectedTier: "tier2", Reason: "sticky_escalated", Outcome: "succeeded"},
+	}, nil)
+	assert.Equal(t, 1, orphanedThenRetry.EscalationCount)
+
+	// One outcome must only supersede its nearest preceding matching pending intent (not two).
+	var twoPendingOneOutcome Trajectory
+	ApplyRoutingProjection(&twoPendingOneOutcome, []ModelRoutePayload{
+		{DispatchSeq: 1, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "pending"},
+		{DispatchSeq: 2, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "pending"},
+		{DispatchSeq: 3, Phase: "loop", Attempt: 1, FromTier: "tier1", TargetTier: "tier2", SelectedTier: "tier2", Reason: "escalate_provider_error", Outcome: "succeeded"},
+	}, nil)
+	assert.Equal(t, 2, twoPendingOneOutcome.EscalationCount)
 }

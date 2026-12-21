@@ -228,6 +228,7 @@ func (e *StepExecutor) updateStep(ctx context.Context, store StepStore, step *FS
 
 func (e *StepExecutor) updateStepWithPrivacy(ctx context.Context, store StepStore, step *FSMStep, ev *trajectory.Event, promotePrivate bool) error {
 	if store != nil {
+		var persisted bool
 		if promotePrivate {
 			if ps, ok := store.(interface {
 				UpdateStepWithEventAndPrivacy(context.Context, *FSMStep, *trajectory.Event, bool) error
@@ -235,20 +236,21 @@ func (e *StepExecutor) updateStepWithPrivacy(ctx context.Context, store StepStor
 				if err := ps.UpdateStepWithEventAndPrivacy(ctx, step, ev, true); err != nil {
 					return &StoreError{StepID: step.ID, Err: err}
 				}
-				goto notify
+				persisted = true
 			}
 		}
-		if es, ok := store.(StepEventStore); ok && ev != nil {
-			if err := es.UpdateStepWithEvent(ctx, step, ev); err != nil {
-				return &StoreError{StepID: step.ID, Err: err}
-			}
-		} else {
-			if err := store.UpdateStep(ctx, step); err != nil {
-				return &StoreError{StepID: step.ID, Err: err}
+		if !persisted {
+			if es, ok := store.(StepEventStore); ok && ev != nil {
+				if err := es.UpdateStepWithEvent(ctx, step, ev); err != nil {
+					return &StoreError{StepID: step.ID, Err: err}
+				}
+			} else {
+				if err := store.UpdateStep(ctx, step); err != nil {
+					return &StoreError{StepID: step.ID, Err: err}
+				}
 			}
 		}
 	}
-notify:
 	if obs := GetProgressObserver(ctx); obs != nil && step != nil {
 		stepCopy := *step
 		obs.OnStepUpdate(ctx, &stepCopy)

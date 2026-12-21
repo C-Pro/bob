@@ -240,3 +240,19 @@ func TestEngine_VolatileFallbackContinuityAndMissingProvenance(t *testing.T) {
 	assert.Equal(t, "tier1", traj.RoutingHistory[1].SelectedTier)
 	_ = db
 }
+
+func TestMetadataHasProtectedContext(t *testing.T) {
+	assert.False(t, metadataHasProtectedContext(nil))
+	assert.False(t, metadataHasProtectedContext(map[string]string{}))
+	assert.False(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"ring_buffer":{"min_seq":1,"max_seq":2,"entry_count":2},"budgets":{"system_prompt_bytes":100},"usage":{"total_bytes":10}}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{not-json`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `null`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"usage":null}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"ring_buffer":{}}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"unexpected":true}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"memory_versions":["m1"]}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"skill_versions":["s1"]}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"episode_ids":["e1"]}`}))
+	assert.True(t, metadataHasProtectedContext(map[string]string{"context_manifest": `{"chunk_ids":["c1"]}`}))
+}

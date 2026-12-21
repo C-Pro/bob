@@ -64,24 +64,25 @@ type Runner interface {
 
 // ToolLoopRequest encapsulates all parameters needed to execute a tool loop.
 type ToolLoopRequest struct {
-	RunID            string
-	ChatID           string
-	UserID           string
-	IsDM             bool
-	FrontendID       string
-	ScopeID          string
-	ExecutionKind    agentapi.ExecutionKind
-	Model            string
-	Messages         []openai.ChatCompletionMessage
-	Tools            []openai.Tool    // Legacy tool definitions
-	Toolset          agentapi.Toolset // Execution-scoped toolset
-	MaxIterations    int
-	SourceMessageSeq *int64
-	RequestedTier           string
-	CLIExplicitTier2        bool
+	RunID                     string
+	ChatID                    string
+	UserID                    string
+	IsDM                      bool
+	FrontendID                string
+	ScopeID                   string
+	ExecutionKind             agentapi.ExecutionKind
+	Model                     string
+	Messages                  []openai.ChatCompletionMessage
+	Tools                     []openai.Tool    // Legacy tool definitions
+	Toolset                   agentapi.Toolset // Execution-scoped toolset
+	MaxIterations             int
+	SourceMessageSeq          *int64
+	RequestedTier             string
+	CLIExplicitTier2          bool
 	FrontendProvenanceMissing bool
-	OnTransition            func(state RunState, run *FSMRun)
-	ProgressObserver ProgressObserver
+	HasProtectedContext       bool
+	OnTransition              func(state RunState, run *FSMRun)
+	ProgressObserver          ProgressObserver
 }
 
 // ToolLoopResult contains the outcome of a completed tool loop run.

@@ -1143,7 +1143,6 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 			var compSkillsByGen = make(map[int][]string)
 			var compMemoriesByGen = make(map[int][]string)
 			var allRoutes []ModelRoutePayload
-			var routesByGen = make(map[int][]ModelRoutePayload)
 			var llmResponsesByGen = make(map[int][]ActorResponseMeta)
 			var latestOutput string
 			var latestOutputSeq int
@@ -1216,7 +1215,6 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 					var rp ModelRoutePayload
 					if err := json.Unmarshal(payloadBytes, &rp); err == nil {
 						allRoutes = append(allRoutes, rp)
-						routesByGen[gen] = append(routesByGen[gen], rp)
 					}
 				case "turn_terminal":
 					var tp TurnTerminalPayload
@@ -1305,7 +1303,7 @@ func (s *SQLiteStore) ReconcileTerminalRuns(ctx context.Context) error {
 				Breakdown:      breakdown,
 				Revision:       1,
 			}
-			ApplyRoutingProjection(reconciled, allRoutes, routesByGen[terminalGen], llmResponsesByGen[terminalGen])
+			ApplyRoutingProjection(reconciled, allRoutes, llmResponsesByGen[terminalGen])
 
 			if err := s.insertStagedTx(ctx, tx, reconciled, s.getStagingDelay()); err != nil {
 				return fmt.Errorf("failed to reconcile staged trajectory %s: %w", trajID, err)

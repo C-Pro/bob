@@ -72,14 +72,17 @@ func (e *TimeoutError) Unwrap() error {
 // ErrNoChoices indicates the provider returned a 200 response with zero completion choices.
 var ErrNoChoices = errors.New("no completion choices returned by API")
 
+// ErrCrossOriginRedirect is returned when an HTTP client refuses to follow a cross-origin redirect.
+var ErrCrossOriginRedirect = errors.New("refusing cross-origin redirect for LLM request")
+
 // Client wraps the official go-openai client and configuration for LLM requests.
 type Client struct {
-	cfg              *config.Config
-	apiClient        *openai.Client
-	baseURL          string
-	apiKey           string
-	maxRetries       int
-	baseDelay        time.Duration
+	cfg                *config.Config
+	apiClient          *openai.Client
+	baseURL            string
+	apiKey             string
+	maxRetries         int
+	baseDelay          time.Duration
 	requestTimeout     time.Duration
 	firstByteTimeout   time.Duration
 	transport          *geminiTransport
@@ -119,8 +122,8 @@ type geminiTransport struct {
 	reasoningBudgetExplicit bool
 	reasoningEffort         string
 	defaultModel            string
-	geminiCompat         bool
-	geminiCompatOverride *bool
+	geminiCompat            bool
+	geminiCompatOverride    *bool
 }
 
 func isGeminiEndpoint(rawBaseURL string) bool {
@@ -498,7 +501,7 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 		if len(via) > 0 {
 			same, err := config.SameOrigin(via[0].URL.String(), req.URL.String())
 			if err != nil || !same {
-				return errors.New("refusing cross-origin redirect for LLM request")
+				return ErrCrossOriginRedirect
 			}
 		}
 		if baseCheckRedirect != nil {
@@ -682,10 +685,18 @@ func (c *Client) formatAPIError(ctx context.Context, err error) error {
 	}
 	errStr := c.sanitizeErrorText(err.Error())
 	if strings.HasPrefix(errStr, "LLM API") {
-		return errors.New(errStr)
+		return &sanitizedWrappedError{msg: errStr, err: err}
 	}
-	return fmt.Errorf("LLM API error: %s", errStr)
+	return &sanitizedWrappedError{msg: "LLM API error: " + errStr, err: err}
 }
+
+type sanitizedWrappedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedWrappedError) Error() string { return e.msg }
+func (e *sanitizedWrappedError) Unwrap() error { return e.err }
 
 func (c *Client) terminalTimeout(err error, attempt int) *TimeoutError {
 	var timeoutErr *TimeoutError

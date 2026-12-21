@@ -231,6 +231,7 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 		}
 	}
 	activeSkills, activeMemories, manifestJSON := extractTurnKnowledgeProvenance(ctx, turn.Run.Metadata, bindings.Tools)
+	hasProtectedContext := len(activeSkills) > 0 || len(activeMemories) > 0 || metadataHasProtectedContext(turn.Run.Metadata)
 
 	trajStore := e.resolveTrajectoryStore(ctx, turn.Run.Session.SessionID, turn.Run.Session.IsDM)
 	privacy, exportApproved := trajectory.DerivePrivacyLevel(turn.Run.Session.IsDM, userInput, turn.SystemPrompt, activeSkills)
@@ -331,21 +332,22 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 		}
 
 		fsmReq := fsm.ToolLoopRequest{
-			RunID:            turn.Run.RunID,
-			ChatID:           turn.Run.Session.SessionID,
-			UserID:           turn.Run.Actor.ID,
-			IsDM:             turn.Run.Session.IsDM,
-			FrontendID:       feID,
-			ScopeID:          turn.Run.Session.ScopeID,
-			ExecutionKind:    turn.Run.Kind,
-			Model:            model,
-			Messages:         llmMsgs,
-			Toolset:          bindings.Tools,
-			MaxIterations:    maxIterations,
-			SourceMessageSeq: sourceMsgSeq,
+			RunID:                     turn.Run.RunID,
+			ChatID:                    turn.Run.Session.SessionID,
+			UserID:                    turn.Run.Actor.ID,
+			IsDM:                      turn.Run.Session.IsDM,
+			FrontendID:                feID,
+			ScopeID:                   turn.Run.Session.ScopeID,
+			ExecutionKind:             turn.Run.Kind,
+			Model:                     model,
+			Messages:                  llmMsgs,
+			Toolset:                   bindings.Tools,
+			MaxIterations:             maxIterations,
+			SourceMessageSeq:          sourceMsgSeq,
 			RequestedTier:             turn.Run.RequestedTier,
 			CLIExplicitTier2:          turn.Run.CLIExplicitTier2,
 			FrontendProvenanceMissing: rawFeID == "",
+			HasProtectedContext:       hasProtectedContext,
 			ProgressObserver:          fsmProgObs,
 		}
 
@@ -517,7 +519,7 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 					Reason:             "volatile_fallback_primary_only",
 				}
 			}
-			sens := llm.SensitivityPublic
+			sens := llm.SensitivityUnknown
 			if turn.Run.Session.IsDM || rawFeID == "" || !strings.EqualFold(rawFeID, "besedka") {
 				sens = llm.SensitivityPrivate
 			}
@@ -729,6 +731,39 @@ func extractTurnKnowledgeProvenance(
 	skills = trajectory.MergeVersionIDs(metaSkills, manifestSkills, ctxSkills, boundSkills)
 	memories = trajectory.MergeVersionIDs(metaMemories, manifestMemories, ctxMemories, boundMemories)
 	return skills, memories, manifestJSON
+}
+
+func metadataHasProtectedContext(metadata map[string]string) bool {
+	if metadata == nil {
+		return false
+	}
+	rawManifest := strings.TrimSpace(metadata["context_manifest"])
+	if rawManifest == "" {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawManifest), &obj); err != nil || len(obj) == 0 {
+		return true
+	}
+	var parsed chatcontext.AssemblyManifest
+	if err := json.Unmarshal([]byte(rawManifest), &parsed); err != nil {
+		return true
+	}
+	if parsed.HasProtectedContext() {
+		return true
+	}
+	// Require all three non-null structural object fields emitted by Assembler.Assemble; otherwise fail closed.
+	for _, key := range []string{"ring_buffer", "budgets", "usage"} {
+		raw, ok := obj[key]
+		if !ok {
+			return true
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+			return true
+		}
+	}
+	return false
 }
 
 type recordingExecutor struct {

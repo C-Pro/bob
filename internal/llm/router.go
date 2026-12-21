@@ -2,11 +2,14 @@ package llm
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -582,12 +585,42 @@ func classifyProviderError(ctx context.Context, err error) (errorClass string, e
 			return "http_4xx", false
 		}
 	}
-	if strings.Contains(err.Error(), "cross-origin redirect") {
+	if errors.Is(err, ErrCrossOriginRedirect) {
 		return "redirect_refused", false
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	var unknownAuthErr x509.UnknownAuthorityError
+	var certInvalidErr x509.CertificateInvalidError
+	var hostnameErr x509.HostnameError
+	var sysRootsErr x509.SystemRootsError
+	var tlsRecordErr tls.RecordHeaderError
+	if errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &tlsRecordErr) {
+		return "tls_error", false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return "timeout", true
+		}
+		if errors.Is(urlErr.Err, io.EOF) || errors.Is(urlErr.Err, io.ErrUnexpectedEOF) {
+			return "transport_error", true
+		}
+		var opErr *net.OpError
+		if errors.As(urlErr.Err, &opErr) {
+			return "transport_error", true
+		}
+		return "provider_error", false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return "transport_error", true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout", true
 	}
 	return "provider_error", false
 }

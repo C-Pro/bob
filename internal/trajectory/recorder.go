@@ -181,7 +181,7 @@ type ActorResponseMeta struct {
 // It resets all derived routing fields first so repeated invocations are idempotent.
 // allRoutes contains events from ALL generations (for contamination auditing); terminalResponses is scoped
 // to the terminal generation for strict response-only final_* attribution.
-func ApplyRoutingProjection(traj *Trajectory, allRoutes []ModelRoutePayload, _ []ModelRoutePayload, terminalResponses []ActorResponseMeta) {
+func ApplyRoutingProjection(traj *Trajectory, allRoutes []ModelRoutePayload, terminalResponses []ActorResponseMeta) {
 	if traj == nil {
 		return
 	}
@@ -209,15 +209,41 @@ func ApplyRoutingProjection(traj *Trajectory, allRoutes []ModelRoutePayload, _ [
 			}
 		}
 
-		for _, r := range sorted {
+		// Pair each non-pending tier1->tier2 outcome one-to-one with the nearest preceding
+		// unconsumed matching pending intent (same Phase, Attempt, FromTier, SelectedTier).
+		supersededPending := make([]bool, len(sorted))
+		for j, cand := range sorted {
+			if cand.Outcome == "pending" || cand.FromTier != "tier1" || cand.SelectedTier != "tier2" {
+				continue
+			}
+			for i := j - 1; i >= 0; i-- {
+				prev := sorted[i]
+				if !supersededPending[i] &&
+					prev.Outcome == "pending" &&
+					prev.Phase == cand.Phase &&
+					prev.Attempt == cand.Attempt &&
+					prev.FromTier == cand.FromTier &&
+					prev.SelectedTier == cand.SelectedTier &&
+					prev.DispatchSeq < cand.DispatchSeq {
+					supersededPending[i] = true
+					break
+				}
+			}
+		}
+
+		for i, r := range sorted {
 			if r.TargetTier == "tier2" && (r.Outcome == "denied" || r.Outcome == "unavailable") {
 				traj.EscalationBlocked = true
 			}
-			if r.FromTier == "tier1" && r.SelectedTier == "tier2" {
-				traj.EscalationCount++
-				if traj.EscalationReason == "" {
-					traj.EscalationReason = r.Reason
-				}
+			if r.FromTier != "tier1" || r.SelectedTier != "tier2" {
+				continue
+			}
+			if r.Outcome == "pending" && supersededPending[i] {
+				continue
+			}
+			traj.EscalationCount++
+			if traj.EscalationReason == "" {
+				traj.EscalationReason = r.Reason
 			}
 		}
 	}
@@ -420,11 +446,10 @@ func BuildTrajectoryProjectionWithRouting(
 	finalOutput string,
 	delay time.Duration,
 	allRoutes []ModelRoutePayload,
-	terminalGenRoutes []ModelRoutePayload,
 	terminalResponses []ActorResponseMeta,
 ) *Trajectory {
 	traj := BuildTrajectoryProjection(start, terminal, steps, finalOutput, delay)
-	ApplyRoutingProjection(traj, allRoutes, terminalGenRoutes, terminalResponses)
+	ApplyRoutingProjection(traj, allRoutes, terminalResponses)
 	return traj
 }
 

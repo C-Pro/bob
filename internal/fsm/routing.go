@@ -41,15 +41,11 @@ func isLegacyUnroutedRun(run *FSMRun) bool {
 
 func initialPrivacySensitivity(req ToolLoopRequest, frontendID string) string {
 	normFE := strings.ToLower(strings.TrimSpace(frontendID))
-	if req.IsDM || normFE == "" || normFE == "cli" || normFE != "besedka" {
+	if req.IsDM || normFE != "besedka" || req.HasProtectedContext {
 		return llm.SensitivityPrivate
 	}
 	for _, msg := range req.Messages {
 		if len(msg.MultiContent) > 0 {
-			return llm.SensitivityPrivate
-		}
-		lower := strings.ToLower(msg.Content)
-		if strings.Contains(lower, "<loaded_memory") || strings.Contains(lower, "<loaded_skill") || strings.Contains(lower, "[attachment:") {
 			return llm.SensitivityPrivate
 		}
 	}
@@ -98,9 +94,9 @@ func (r *ToolLoopRunner) buildRouteRequest(run *FSMRun, phase, targetTier, reaso
 	}
 }
 
-func recordModelRoute(ctx context.Context, store *Store, run *FSMRun, phase string, attempt int, seq int, dec llm.RouteDecision) {
+func recordModelRoute(ctx context.Context, store *Store, run *FSMRun, phase string, attempt int, seq int, dec llm.RouteDecision) error {
 	if store == nil || run == nil || seq <= 0 {
-		return
+		return nil
 	}
 	fromTier := dec.FromTier
 	if fromTier == "" {
@@ -124,15 +120,19 @@ func recordModelRoute(ctx context.Context, store *Store, run *FSMRun, phase stri
 		ErrorClass:   dec.ErrorClass,
 		LatencyMS:    dec.LatencyMS,
 	})
-	if err == nil {
-		recCtx := ctx
-		var cancel context.CancelFunc
-		if ctx.Err() != nil {
-			recCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-		}
-		_ = store.RecordEvent(recCtx, ev)
+	if err != nil {
+		return fmt.Errorf("failed to build model_route event: %w", err)
 	}
+	recCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		recCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	}
+	if recErr := store.RecordEvent(recCtx, ev); recErr != nil {
+		return fmt.Errorf("failed to persist model_route event: %w", recErr)
+	}
+	return nil
 }
 
 type dispatchResult struct {
@@ -169,11 +169,36 @@ func (r *ToolLoopRunner) dispatchSingle(
 	}
 
 	routeReq := r.buildRouteRequest(run, phase, targetTier, reason)
+
+	// Fail-closed auditability for Tier 2: require an audit store and persist an immutable
+	// pending intent record BEFORE issuing any remote teacher transmission so a crash or DB
+	// error never hides egress.
+	if evalDec, evalErr := router.EvaluateRoute(routeReq); evalErr == nil && evalDec.SelectedTier == llm.TierTeacher {
+		if fromTier != "" {
+			evalDec.FromTier = fromTier
+		}
+		evalDec.Outcome = "pending"
+		evalDec.Reason = reason
+		if store == nil {
+			return dispatchResult{decision: evalDec, dispatchSeq: seq, attempt: attempt}, errors.New("refusing tier2 dispatch without audit store")
+		}
+		if recErr := recordModelRoute(ctx, store, run, phase, attempt, seq, evalDec); recErr != nil {
+			return dispatchResult{decision: evalDec, dispatchSeq: seq, attempt: attempt}, fmt.Errorf("refusing tier2 dispatch without audit record: %w", recErr)
+		}
+		nextSeq, seqErr := store.NextDispatchSeq(ctx, run.ID)
+		if seqErr != nil {
+			return dispatchResult{decision: evalDec, dispatchSeq: seq, attempt: attempt}, fmt.Errorf("failed to allocate outcome route dispatch_seq: %w", seqErr)
+		}
+		seq = nextSeq
+	}
+
 	resp, dec, err := router.CreateRoutedChatCompletion(ctx, req, routeReq)
 	if fromTier != "" {
 		dec.FromTier = fromTier
 	}
-	recordModelRoute(ctx, store, run, phase, attempt, seq, dec)
+	if recErr := recordModelRoute(ctx, store, run, phase, attempt, seq, dec); recErr != nil {
+		return dispatchResult{resp: resp, decision: dec, dispatchSeq: seq, attempt: attempt}, errors.Join(err, recErr)
+	}
 
 	// Mid-turn privacy demotion: if an auto-escalated run is now denied Tier 2,
 	// persist demotion to primary and resume locally on Tier 1.
@@ -198,7 +223,9 @@ func (r *ToolLoopRunner) dispatchSingle(
 		fallbackReq := r.buildRouteRequest(run, phase, llm.TierPrimary, "privacy_fallback_primary")
 		resp, dec, err = router.CreateRoutedChatCompletion(ctx, req, fallbackReq)
 		dec.FromTier = llm.TierPrimary
-		recordModelRoute(ctx, store, run, phase, attempt, fallbackSeq, dec)
+		if recErr := recordModelRoute(ctx, store, run, phase, attempt, fallbackSeq, dec); recErr != nil {
+			return dispatchResult{resp: resp, decision: dec, dispatchSeq: fallbackSeq, attempt: attempt}, errors.Join(err, recErr)
+		}
 		return dispatchResult{resp: resp, decision: dec, dispatchSeq: fallbackSeq, attempt: attempt}, err
 	}
 
@@ -231,8 +258,12 @@ func (r *ToolLoopRunner) tryEscalateToTeacher(ctx context.Context, run *FSMRun, 
 	dec, err := router.EvaluateRoute(routeReq)
 	if err != nil {
 		if store != nil {
-			if nextSeq, seqErr := store.NextDispatchSeq(ctx, run.ID); seqErr == nil {
-				recordModelRoute(ctx, store, run, phase, attempt, nextSeq, dec)
+			nextSeq, seqErr := store.NextDispatchSeq(ctx, run.ID)
+			if seqErr != nil {
+				return false, fmt.Errorf("failed to allocate denied route dispatch_seq: %w", seqErr)
+			}
+			if recErr := recordModelRoute(ctx, store, run, phase, attempt, nextSeq, dec); recErr != nil {
+				return false, recErr
 			}
 		}
 		return false, nil
@@ -290,7 +321,7 @@ func (r *ToolLoopRunner) requestRoutedAssistantTurn(
 			}
 			if escalated {
 				attempt++
-				return r.dispatchSingle(ctx, run, store, baseReq, phase, attempt, llm.TierPrimary, llm.TierTeacher, escalationReasonProviderError)
+				return r.dispatchTeacherWithRepair(ctx, run, store, baseReq, phase, attempt, escalationReasonProviderError)
 			}
 			return res, err
 		}
@@ -345,7 +376,7 @@ func (r *ToolLoopRunner) requestRoutedAssistantTurn(
 			}
 			if escalated {
 				attempt++
-				return r.dispatchSingle(ctx, run, store, baseReq, phase, attempt, llm.TierPrimary, llm.TierTeacher, escalationReasonProviderError)
+				return r.dispatchTeacherWithRepair(ctx, run, store, baseReq, phase, attempt, escalationReasonProviderError)
 			}
 			return res, err
 		}
@@ -377,10 +408,82 @@ func (r *ToolLoopRunner) requestRoutedAssistantTurn(
 		}
 		if escalated {
 			attempt++
-			return r.dispatchSingle(ctx, run, store, baseReq, phase, attempt, llm.TierPrimary, llm.TierTeacher, escalationReasonMalformedOutput)
+			return r.dispatchTeacherWithRepair(ctx, run, store, baseReq, phase, attempt, escalationReasonMalformedOutput)
 		}
 	}
 
+	if errors.Is(err, llm.ErrNoChoices) {
+		return res, fmt.Errorf("llm returned empty choices after retry: %w", llm.ErrNoChoices)
+	}
+	return res, errors.New("llm returned another empty or malformed response after retry")
+}
+
+func (r *ToolLoopRunner) dispatchTeacherWithRepair(
+	ctx context.Context,
+	run *FSMRun,
+	store *Store,
+	baseReq openai.ChatCompletionRequest,
+	phase string,
+	attempt int,
+	reason string,
+) (dispatchResult, error) {
+	res, err := r.dispatchSingle(ctx, run, store, baseReq, phase, attempt, llm.TierPrimary, llm.TierTeacher, reason)
+	if err != nil {
+		if ctx.Err() != nil || !errors.Is(err, llm.ErrNoChoices) {
+			return res, err
+		}
+	}
+	if err == nil && res.resp == nil {
+		return res, errors.New("llm returned no response")
+	}
+
+	retryHint := ""
+	if errors.Is(err, llm.ErrNoChoices) {
+		retryHint = "The previous response was empty. Provide a concise visible answer or valid structured tool call."
+	} else if res.resp != nil && len(res.resp.Choices) > 0 {
+		msg := res.resp.Choices[0].Message
+		if strings.TrimSpace(msg.Refusal) != "" {
+			return res, nil
+		}
+		retryHint = assistantTurnRetryHint(msg, baseReq.Tools)
+	} else {
+		return res, fmt.Errorf("llm returned empty choices: %w", llm.ErrNoChoices)
+	}
+	if retryHint == "" {
+		return res, nil
+	}
+
+	attempt++
+	repairReq := baseReq
+	retryMessages := append([]openai.ChatCompletionMessage(nil), baseReq.Messages...)
+	repairReq.Messages = append(retryMessages, openai.ChatCompletionMessage{
+		Role: openai.ChatMessageRoleUser, Content: retryHint,
+	})
+	repairTier := llm.TierTeacher
+	if res.decision.SelectedTier != "" {
+		repairTier = res.decision.SelectedTier
+	}
+	res, err = r.dispatchSingle(ctx, run, store, repairReq, "repair", attempt, repairTier, repairTier, "repair_retry")
+	if err != nil {
+		if ctx.Err() != nil || !errors.Is(err, llm.ErrNoChoices) {
+			return res, err
+		}
+	}
+	if err == nil && res.resp == nil {
+		return res, errors.New("llm returned no response")
+	}
+
+	stillBad := errors.Is(err, llm.ErrNoChoices)
+	if !stillBad && res.resp != nil && len(res.resp.Choices) > 0 {
+		msg := res.resp.Choices[0].Message
+		if strings.TrimSpace(msg.Refusal) != "" {
+			return res, nil
+		}
+		stillBad = assistantTurnRetryHint(msg, baseReq.Tools) != ""
+	}
+	if !stillBad {
+		return res, nil
+	}
 	if errors.Is(err, llm.ErrNoChoices) {
 		return res, fmt.Errorf("llm returned empty choices after retry: %w", llm.ErrNoChoices)
 	}

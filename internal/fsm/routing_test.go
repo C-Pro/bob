@@ -581,9 +581,9 @@ func TestToolLoopRunner_EscalationTriggersAndNonTriggers(t *testing.T) {
 			},
 		}
 		res, err := runner.requestRoutedAssistantTurn(ctx, runRefTool, store, openai.ChatCompletionRequest{
-			Model: "qwen4-local",
+			Model:    "qwen4-local",
 			Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
-			Tools: ts.schemas,
+			Tools:    ts.schemas,
 		}, "loop")
 		require.NoError(t, err)
 		assert.Equal(t, "Refused for safety.", res.resp.Choices[0].Message.Refusal)
@@ -627,4 +627,116 @@ func TestToolLoopRunner_EscalationTriggersAndNonTriggers(t *testing.T) {
 		assert.Equal(t, llm.TierPrimary, runStallMax.ActiveTier)
 		assert.Equal(t, int32(0), atomic.LoadInt32(&teacherHits))
 	})
+}
+
+func TestPhase5_ProtectedContextBlocksEscalationAndTeacherReplyValidated(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Typed HasProtectedContext marks public Townhall runs private (replacing dead string sniffing).
+	assert.Equal(t, llm.SensitivityPublic, initialPrivacySensitivity(ToolLoopRequest{
+		FrontendID: "besedka",
+		IsDM:       false,
+		Messages:   []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hello"}},
+	}, "besedka"))
+	assert.Equal(t, llm.SensitivityPrivate, initialPrivacySensitivity(ToolLoopRequest{
+		FrontendID:          "besedka",
+		IsDM:                false,
+		HasProtectedContext: true,
+		Messages:            []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hello"}},
+	}, "besedka"))
+	assert.Equal(t, llm.SensitivityPrivate, initialPrivacySensitivity(ToolLoopRequest{
+		FrontendID: "unknown",
+		IsDM:       false,
+	}, "unknown"))
+
+	// 2. Teacher empty reply after escalation gets one repair attempt; still-empty fails loudly.
+	var teacherCalls int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer primarySrv.Close()
+
+	teacherMode := "empty_then_ok"
+	teacherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&teacherCalls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		if teacherMode == "empty_then_ok" && n == 2 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"repaired-teacher"},"finish_reason":"stop"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`))
+	}))
+	defer teacherSrv.Close()
+
+	cfg := config.Defaults()
+	cfg.OpenAIBaseURL = primarySrv.URL + "/v1"
+	cfg.OpenAIModel = "qwen4-local"
+	cfg.TeacherBaseURL = teacherSrv.URL + "/v1"
+	cfg.TeacherModel = "qwen4-teacher"
+	cfg.RouterMode = config.RouterModeAuto
+	cfg.RouterAllowPrivate = false
+	primary := llm.NewClient(cfg, primarySrv.Client())
+	teacher, _, err := llm.NewTeacherClient(cfg, teacherSrv.Client())
+	require.NoError(t, err)
+	router, err := llm.NewRouter(cfg, primary, teacher)
+	require.NoError(t, err)
+
+	db, store := openTestFSMDB(t)
+	runner := NewToolLoopRunner(router, nil, "qwen4-local")
+
+	runRepairOK := &FSMRun{
+		ID: "run_teacher_repair_ok", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		Iteration: 0, MaxIterations: 5, RequestedTier: llm.TierAuto, ActiveTier: llm.TierPrimary,
+		PrivacySensitivity: llm.SensitivityPublic,
+	}
+	require.NoError(t, store.CreateRun(ctx, runRepairOK))
+	res, err := runner.requestRoutedAssistantTurn(ctx, runRepairOK, store, openai.ChatCompletionRequest{
+		Model:    "qwen4-local",
+		Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+	}, "loop")
+	require.NoError(t, err)
+	assert.Equal(t, "repaired-teacher", res.resp.Choices[0].Message.Content)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&teacherCalls))
+
+	// Verify immutable pre-dispatch pending intent event was persisted before the teacher outcome.
+	rows, err := db.QueryContext(ctx, `SELECT payload FROM agent_trajectory_events WHERE run_id = ? AND event_type = ?`, runRepairOK.ID, trajectory.EventTypeModelRoute)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	sawPending := false
+	sawSucceeded := false
+	for rows.Next() {
+		var raw []byte
+		require.NoError(t, rows.Scan(&raw))
+		var rp trajectory.ModelRoutePayload
+		require.NoError(t, json.Unmarshal(raw, &rp))
+		if rp.SelectedTier == llm.TierTeacher && rp.Outcome == "pending" {
+			sawPending = true
+		}
+		if rp.SelectedTier == llm.TierTeacher && rp.Outcome == llm.RouteOutcomeSucceeded {
+			sawSucceeded = true
+		}
+	}
+	require.NoError(t, rows.Err())
+	assert.True(t, sawPending, "expected pre-dispatch pending intent model_route event")
+	assert.True(t, sawSucceeded, "expected post-dispatch succeeded model_route event")
+
+	// Always-empty teacher reply must fail loudly instead of completing with empty content.
+	atomic.StoreInt32(&teacherCalls, 0)
+	teacherMode = "always_empty"
+	runAlwaysEmpty := &FSMRun{
+		ID: "run_teacher_always_empty", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		Iteration: 0, MaxIterations: 5, RequestedTier: llm.TierAuto, ActiveTier: llm.TierPrimary,
+		PrivacySensitivity: llm.SensitivityPublic,
+	}
+	require.NoError(t, store.CreateRun(ctx, runAlwaysEmpty))
+	_, err = runner.requestRoutedAssistantTurn(ctx, runAlwaysEmpty, store, openai.ChatCompletionRequest{
+		Model:    "qwen4-local",
+		Messages: []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+	}, "loop")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty or malformed response after retry")
+	assert.Equal(t, int32(2), atomic.LoadInt32(&teacherCalls))
 }

@@ -122,6 +122,25 @@ llm:
                         env_file=env_path,
                     )
 
+            # Explicit BOB_EVAL_API_KEY with BOB_EVAL_BASE_URL unset works for non-loopback
+            # custom endpoints while keeping loopback endpoints keyless.
+            with mock.patch.dict(os.environ, {"BOB_EVAL_API_KEY": "explicit-eval-key"}, clear=True):
+                _, _, custom_key = runner.resolve_llm_config(
+                    model="m",
+                    base_url="https://custom-lan.example.com/v1",
+                    user_cfg=cfg_path,
+                    env_file=env_path,
+                )
+                self.assertEqual(custom_key, "explicit-eval-key")
+
+                _, _, local_key = runner.resolve_llm_config(
+                    model="m",
+                    base_url="http://127.0.0.1:15432/v1",
+                    user_cfg=cfg_path,
+                    env_file=env_path,
+                )
+                self.assertEqual(local_key, "")
+
             # Same-origin llm.api_key is reused; different-origin base_url is not.
             cfg_path.write_text(
                 """
