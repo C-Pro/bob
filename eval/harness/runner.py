@@ -1249,6 +1249,205 @@ def resolve_llm_config(
     return model, base_url, resolved_key
 
 
+def validate_skill_eval_args(
+    eval_skill_version: Optional[str],
+    eval_skill_hash: Optional[str],
+    forbid_skill_ids: Optional[list[str]],
+    *,
+    has_data_dir: bool,
+) -> tuple[Optional[str], Optional[str], list[str]]:
+    ver = (eval_skill_version or "").strip() or None
+    ehash = (eval_skill_hash or "").strip().lower() or None
+    forbid = sorted({s.strip() for s in (forbid_skill_ids or []) if s and s.strip()})
+    if ehash and not ver:
+        raise ValueError("--eval-skill-hash requires --eval-skill-version")
+    if ver:
+        if "@" not in ver:
+            raise ValueError(f"Invalid --eval-skill-version {ver!r}: expected skill_<id>@<revision>")
+        item_id, rev = ver.split("@", 1)
+        if not item_id.startswith("skill_") or not rev.isdigit() or int(rev) <= 0:
+            raise ValueError(f"Invalid --eval-skill-version {ver!r}: expected skill_<id>@<revision>")
+        if not has_data_dir:
+            raise ValueError("--eval-skill-version requires --seed-data-dir or --shared-data-dir")
+        if item_id in forbid or ver in forbid:
+            raise ValueError(f"--eval-skill-version {ver!r} conflicts with --forbid-skill-id")
+    if ehash and (len(ehash) != 64 or any(c not in "0123456789abcdef" for c in ehash)):
+        raise ValueError(f"Invalid --eval-skill-hash {eval_skill_hash!r}: expected 64-char hex SHA-256")
+    for fid in forbid:
+        if not fid.startswith("skill_"):
+            raise ValueError(f"Invalid --forbid-skill-id {fid!r}: expected skill_<id>")
+    return ver, ehash, forbid
+
+
+def assert_db_forbids_skills(db_path: Path, forbid_skill_ids: list[str]) -> None:
+    if not forbid_skill_ids or not db_path.exists():
+        return
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        leaks = []
+        for fid in forbid_skill_ids:
+            base_id = fid.split("@", 1)[0]
+            if "knowledge_items" in tables:
+                n = cur.execute("SELECT COUNT(*) FROM knowledge_items WHERE id = ?", (base_id,)).fetchone()[0]
+                if n > 0:
+                    leaks.append(f"knowledge_items:{base_id}={n}")
+            if "skill_versions" in tables:
+                n = cur.execute("SELECT COUNT(*) FROM skill_versions WHERE item_id = ? OR id LIKE ?", (base_id, f"{base_id}@%")).fetchone()[0]
+                if n > 0:
+                    leaks.append(f"skill_versions:{base_id}={n}")
+            if "messages" in tables:
+                n = cur.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'memory:global:dm_skills' AND (id = ? OR id LIKE ?)", (base_id, f"{base_id}@%")).fetchone()[0]
+                if n > 0:
+                    leaks.append(f"messages:{base_id}={n}")
+        if leaks:
+            raise RuntimeError(f"Forbidden skill(s) present in {db_path}: {', '.join(leaks)}")
+    finally:
+        conn.close()
+
+
+def extract_skill_exposure(traj: Optional[dict], forbid_skill_ids: Optional[list[str]] = None) -> dict:
+    forbid = sorted({s.strip() for s in (forbid_skill_ids or []) if s and s.strip()})
+    forbid_bases = {s.split("@", 1)[0] for s in forbid}
+    injected_ver = None
+    injected_hash = None
+    exposure_mode = "absent"
+    loaded_versions: set[str] = set()
+    attempted_loads: set[str] = set()
+    leak_details: list[str] = []
+
+    if isinstance(traj, dict):
+        events = traj.get("events") or []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("event_type")
+            pl = ev.get("payload")
+            if isinstance(pl, str):
+                try:
+                    pl = json.loads(pl)
+                except ValueError:
+                    pl = {}
+            if not isinstance(pl, dict):
+                continue
+            if ev_type == "turn_start":
+                cm = pl.get("context_manifest")
+                if isinstance(cm, str):
+                    try:
+                        cm = json.loads(cm)
+                    except ValueError:
+                        cm = {}
+                if isinstance(cm, dict) and isinstance(cm.get("eval_skill"), dict):
+                    es = cm["eval_skill"]
+                    injected_ver = es.get("version_id") or injected_ver
+                    injected_hash = es.get("content_hash") or injected_hash
+                    if es.get("exposure_mode") == "eval_skill_injected":
+                        exposure_mode = "eval_skill_injected"
+                for sv in (pl.get("active_skills") or []):
+                    if isinstance(sv, str) and sv.strip():
+                        loaded_versions.add(sv.strip())
+            elif ev_type == "turn_terminal":
+                for sv in (pl.get("active_skills") or []):
+                    if isinstance(sv, str) and sv.strip():
+                        loaded_versions.add(sv.strip())
+            elif ev_type == "tool_attempt":
+                act = str(pl.get("action") or "")
+                if act in ("load_skill", "discover_skills"):
+                    args = pl.get("action_args") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    obs = str(pl.get("observation") or "")
+                    obs_stripped = obs.strip()
+                    obs_lower = obs_stripped.lower()
+                    exit_code = pl.get("exit_code")
+                    call_failed = (
+                        (isinstance(exit_code, int) and exit_code != 0)
+                        or not obs_stripped
+                        or obs_lower.startswith(("error:", "error ", "failed", "not found", "tool error"))
+                    )
+                    parsed_obs = None
+                    if obs_stripped.startswith("{"):
+                        try:
+                            maybe_obj = json.loads(obs_stripped)
+                            if isinstance(maybe_obj, dict):
+                                parsed_obs = maybe_obj
+                        except ValueError:
+                            parsed_obs = None
+                    if parsed_obs is not None:
+                        status_val = str(parsed_obs.get("status") or "").strip().lower()
+                        if (
+                            parsed_obs.get("error")
+                            or parsed_obs.get("ok") is False
+                            or status_val in ("error", "failed", "not_found")
+                        ):
+                            call_failed = True
+                        elif act == "load_skill":
+                            has_skill_content = any(
+                                bool(parsed_obs.get(k))
+                                for k in ("instructions_markdown", "instructions", "body", "content", "skill")
+                            )
+                            if not has_skill_content:
+                                call_failed = True
+                    sid = ""
+                    if act == "load_skill" and isinstance(args, dict):
+                        sid = str(args.get("id") or args.get("skill_id") or "").strip()
+                        if sid:
+                            attempted_loads.add(sid)
+                            if not call_failed:
+                                loaded_versions.add(sid)
+                    if not call_failed:
+                        for fb in forbid_bases:
+                            if fb in obs:
+                                leak_details.append(f"tool_attempt:{act}:obs:{fb}")
+                            elif fb in json.dumps(args):
+                                leak_details.append(f"tool_attempt:{act}:resolved:{fb}")
+
+    if exposure_mode != "eval_skill_injected" and loaded_versions:
+        exposure_mode = "catalog_loaded"
+
+    for sv in sorted(loaded_versions):
+        base = sv.split("@", 1)[0]
+        if sv in forbid or base in forbid_bases:
+            leak_details.append(f"loaded_or_active:{sv}")
+    if injected_ver:
+        base = injected_ver.split("@", 1)[0]
+        if injected_ver in forbid or base in forbid_bases:
+            leak_details.append(f"injected:{injected_ver}")
+
+    return {
+        "exposure_mode": exposure_mode,
+        "injected_skill_version": injected_ver,
+        "injected_skill_content_hash": injected_hash,
+        "loaded_skill_versions": sorted(loaded_versions),
+        "attempted_skill_loads": sorted(attempted_loads),
+        "forbidden_skill_leaked": bool(leak_details),
+        "forbidden_skill_leak_details": sorted(set(leak_details)),
+    }
+
+
+def _extract_cli_values_multi(argv: list[str], flag: str) -> list[str]:
+    values: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == flag and i + 1 < len(argv):
+            for part in argv[i + 1].split(","):
+                if part.strip():
+                    values.append(part.strip())
+            i += 2
+            continue
+        if tok.startswith(flag + "="):
+            for part in tok.split("=", 1)[1].split(","):
+                if part.strip():
+                    values.append(part.strip())
+        i += 1
+    return values
+
+
 def resolve_teacher_router_config(
     teacher_base_url: Optional[str] = None,
     teacher_api_key: Optional[str] = None,
@@ -1974,9 +2173,18 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     adapter_id: Optional[str] = None,
                     teacher_cfg: Optional[dict] = None,
                     router_cfg: Optional[dict] = None,
-                    local_gatekeeper: bool = False) -> dict:
+                    local_gatekeeper: bool = False,
+                    eval_skill_version: Optional[str] = None,
+                    eval_skill_hash: Optional[str] = None,
+                    forbid_skill_ids: Optional[list[str]] = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
+    eval_skill_version, eval_skill_hash, norm_forbid_skills = validate_skill_eval_args(
+        eval_skill_version,
+        eval_skill_hash,
+        forbid_skill_ids,
+        has_data_dir=(shared_data_dir is not None or seed_data_dir is not None),
+    )
     if batch_dir is None:
         batch_dir = ROLLOUTS_DIR
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -2003,6 +2211,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         seed_data_dir_from_snapshot(Path(seed_data_dir), data_dir)
 
     db_path = data_dir / "dm_cli.db"
+    if norm_forbid_skills:
+        assert_db_forbids_skills(db_path, norm_forbid_skills)
     pre_run_ids, pre_traj_ids = list_db_run_and_traj_ids(db_path)
 
     cfg_file = host_dir / "config.yaml"
@@ -2134,6 +2344,10 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         ]
         if tier:
             cmd.extend(["--tier", str(tier).strip().lower()])
+        if eval_skill_version:
+            cmd.extend(["--eval-skill-version", eval_skill_version])
+            if eval_skill_hash:
+                cmd.extend(["--eval-skill-hash", eval_skill_hash])
         
         proc = subprocess.Popen(
             cmd,
@@ -2202,6 +2416,10 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "resolved": grade_res.get("resolved"),
             "system1_metrics": extract_task_system1_metrics(traj),
             "knowledge_metrics": extract_task_knowledge_metrics(traj),
+            "skill_exposure": extract_skill_exposure(traj, norm_forbid_skills),
+            "eval_skill_version": eval_skill_version,
+            "eval_skill_hash": eval_skill_hash,
+            "forbid_skill_ids": norm_forbid_skills,
             "routing_metrics": extract_task_routing_metrics(
                 traj,
                 requested_tier=tier,
@@ -2398,6 +2616,19 @@ def main():
         sys.exit(2)
 
     local_gatekeeper = "--local-gatekeeper" in sys.argv
+    eval_skill_version_raw = _extract_cli_value(sys.argv, "--eval-skill-version")
+    eval_skill_hash_raw = _extract_cli_value(sys.argv, "--eval-skill-hash")
+    forbid_skill_ids_raw = _extract_cli_values_multi(sys.argv, "--forbid-skill-id")
+    try:
+        eval_skill_version, eval_skill_hash, forbid_skill_ids = validate_skill_eval_args(
+            eval_skill_version_raw,
+            eval_skill_hash_raw,
+            forbid_skill_ids_raw,
+            has_data_dir=(shared_data_dir is not None or seed_data_dir is not None),
+        )
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(2)
     try:
         routing_cfg = resolve_teacher_router_config(
             teacher_base_url=_extract_cli_value_strict(sys.argv, "--teacher-base-url"),
@@ -2589,6 +2820,12 @@ def main():
                 task_kwargs["router_cfg"] = router_cfg
             if local_gatekeeper:
                 task_kwargs["local_gatekeeper"] = True
+            if eval_skill_version:
+                task_kwargs["eval_skill_version"] = eval_skill_version
+            if eval_skill_hash:
+                task_kwargs["eval_skill_hash"] = eval_skill_hash
+            if forbid_skill_ids:
+                task_kwargs["forbid_skill_ids"] = forbid_skill_ids
             r = run_single_task(t, **task_kwargs)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")
@@ -2709,6 +2946,14 @@ def main():
             "requested_tier": requested_tier,
             "adapter_id": adapter_id,
             "local_gatekeeper": local_gatekeeper,
+            "eval_skill_version": eval_skill_version,
+            "eval_skill_hash": eval_skill_hash,
+            "forbid_skill_ids": forbid_skill_ids,
+            "skill_exposure_leaks": [
+                {"task_id": r["task_id"], "details": (r.get("skill_exposure") or {}).get("forbidden_skill_leak_details", [])}
+                for r in results
+                if (r.get("skill_exposure") or {}).get("forbidden_skill_leaked")
+            ],
             "swe_total": swe_total,
             "swe_patches_generated": swe_patch_count,
             "swe_patch_rate": swe_patch_count / swe_total if swe_total else 0,
@@ -2730,6 +2975,13 @@ def main():
             } for r in results]
         }, f, indent=2)
     print(f"    Saved batch summary to {summary_file}")
+    skill_leaks = [
+        r for r in results if (r.get("skill_exposure") or {}).get("forbidden_skill_leaked")
+    ]
+    if skill_leaks:
+        for r in skill_leaks:
+            print(f"[!] Forbidden skill exposure leak on {r['task_id']}: {r['skill_exposure']['forbidden_skill_leak_details']}")
+        sys.exit(1)
     if (local_gatekeeper or requested_tier == "tier1") and route_agg["gatekeeper_violations"]:
         for v in route_agg["gatekeeper_violations"]:
             print(f"[!] Gatekeeper violation on {v['task_id']}: {v['violation']}")

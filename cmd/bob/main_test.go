@@ -1324,3 +1324,61 @@ data_dir: "`+dataDir+`"
 	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
 }
+
+func TestRun_EvalSkillFlagValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		expectedErr string
+	}{
+		{
+			name:        "hash without version",
+			args:        []string{"-p", "hi", "--eval-skill-hash", strings.Repeat("a", 64)},
+			expectedErr: "--eval-skill-hash requires --eval-skill-version",
+		},
+		{
+			name:        "non-skill prefix rejected",
+			args:        []string{"-p", "hi", "--eval-skill-version", "mem_123@1"},
+			expectedErr: "invalid --eval-skill-version",
+		},
+		{
+			name:        "missing revision rejected",
+			args:        []string{"-p", "hi", "--eval-skill-version", "skill_abc"},
+			expectedErr: "invalid --eval-skill-version",
+		},
+		{
+			name:        "invalid hash length rejected",
+			args:        []string{"-p", "hi", "--eval-skill-version", "skill_abc@1", "--eval-skill-hash", "deadbeef"},
+			expectedErr: "invalid --eval-skill-hash",
+		},
+		{
+			name:        "mutually exclusive with sleep",
+			args:        []string{"--sleep", "--eval-skill-version", "skill_abc@1"},
+			expectedErr: "mutually exclusive",
+		},
+		{
+			name:        "mutually exclusive with check-models",
+			args:        []string{"--check-models", "--eval-skill-version", "skill_abc@1"},
+			expectedErr: "mutually exclusive",
+		},
+		{
+			name:        "mutually exclusive with skill management",
+			args:        []string{"--skill", "--eval-skill-version", "skill_abc@1", "list"},
+			expectedErr: "mutually exclusive",
+		},
+		{
+			name:        "mutually exclusive with memory management",
+			args:        []string{"--memory", "--eval-skill-version", "skill_abc@1", "list"},
+			expectedErr: "mutually exclusive",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args, nil, &stdout, &stderr)
+			assert.Equal(t, 2, code)
+			assert.Contains(t, stderr.String(), tc.expectedErr)
+		})
+	}
+}

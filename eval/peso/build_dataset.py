@@ -677,6 +677,7 @@ def reconcile_harness_rollout(
         "route_status": route_reason,
         "routing_summary": routing_summary,
         "grading_status": str(raw.get("grading_status") or ""),
+        "exit_code": raw.get("exit_code"),
         "benchmark_reward": raw.get("benchmark_reward"),
         "resolved": raw.get("resolved"),
         "patch_generated": raw.get("patch_generated"),

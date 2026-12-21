@@ -175,4 +175,47 @@ func TestRenderCLI(t *testing.T) {
 		assert.Contains(t, p, "Available: 2 memories stored (0 skills). Use discover_memories to query when relevant.")
 		assert.NotContains(t, p, "discover_skills")
 	})
+
+	t.Run("eval skill injection and canonical skill-free render", func(t *testing.T) {
+		baseCtx := CLIPromptContext{
+			Now: fixedTime,
+			TZ:  "UTC",
+			OS:  "linux",
+			Tools: []agentapi.ToolDefinition{
+				{
+					Schema: openai.Tool{
+						Function: &openai.FunctionDefinition{
+							Name:        "execute",
+							Description: "Runs a shell command",
+						},
+					},
+				},
+			},
+			Knowledge: &CLIKnowledgeInfo{MemoryCount: 0, SkillCount: 0},
+		}
+		withoutSkill := RenderCLI(baseCtx)
+		assert.NotContains(t, withoutSkill, "Active Skill Instructions")
+		assert.NotContains(t, withoutSkill, "skill_abc")
+
+		withSkillCtx := baseCtx
+		withSkillCtx.Knowledge = &CLIKnowledgeInfo{
+			MemoryCount: 0,
+			SkillCount:  1,
+			Skills: []CLISkillSummary{
+				{ItemID: "skill_abc", Name: "bash_helper", Description: "Helper desc", Triggers: []string{"md5sum"}},
+			},
+		}
+		withSkillCtx.EvalSkill = &CLIEvalSkill{
+			VersionID:            "skill_abc@2",
+			ItemID:               "skill_abc",
+			Revision:             2,
+			Name:                 "bash_helper",
+			InstructionsMarkdown: "Step 1: Inspect files before editing.\nStep 2: Verify exit code.",
+		}
+		withSkill := RenderCLI(withSkillCtx)
+		assert.Contains(t, withSkill, "- execute: Runs a shell command")
+		assert.Contains(t, withSkill, "Active Skill Instructions (bash_helper [skill_abc@2]):")
+		assert.Contains(t, withSkill, "Step 1: Inspect files before editing.\nStep 2: Verify exit code.")
+		assert.Equal(t, withoutSkill, RenderCLIWithoutEvalSkill(withSkillCtx))
+	})
 }

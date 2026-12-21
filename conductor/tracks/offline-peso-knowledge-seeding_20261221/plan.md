@@ -36,19 +36,19 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: Deterministic ingestion & rejection tests green with zero held-out reads and strict quarantine of unconsented live exports
 
 ## Step 3 (`approved-skill-injection-and-collection`): Narrow Go `--eval-skill-version` Hook & Paired Local Rollout Collector
-- [ ] Implement minimal opt-in Go contract (default CLI/daemon behavior unchanged):
-  - [ ] Add `--eval-skill-version skill_<id>@<revision>` flag to `cmd/bob/main.go` (mutually exclusive with management-only flags)
-  - [ ] Resolve strictly via `internal/knowledge` store: require `KindSkill`, `ItemStatusActive`, `ActiveVersionID == SkillVersion.ID`, `VersionStatusApproved`, `cli`/local scope ownership, and matching expected content hash (fail closed on mismatch)
-  - [ ] Render full approved `InstructionsMarkdown` via optional structured field in `internal/prompt/cli.go`, keeping user instruction and tool definitions intact
-  - [ ] Record injected version ID, content hash, exposure mode (`eval_skill_injected` | `catalog_loaded` | `absent`), and canonical skill-free prompt recipe in trajectory metadata (`TurnStartPayload` / `ContextManifest`)
-  - [ ] Add Go unit/integration tests covering CLI flag, fail-closed rejection, prompt rendering, and trajectory metadata; run `make check`
-- [ ] Forward `--eval-skill-version` in `eval/harness/runner.py` with tests ensuring target skill is unavailable via retrieval in the skill-absent arm
-- [ ] Implement `eval/peso/collect_rollouts.py`:
-  - [ ] Snapshot approved skill provenance and content hashes **before** calling `eval/harness/freeze_sleep_seed.py` (never admit Phase 2 `proposed`/`superseded`/`disabled`/`forgotten`/`rejected` drafts or personal memories)
-  - [ ] Collect paired fresh local Tier 1 rollouts (`B0` skill-absent, `B1` skill-present) on certified `train_fit` tasks with pinned adapter, decoding config, tool schema, and sandbox
-  - [ ] Filter by domain-specific verification (`r_eval > 0` alone insufficient); isolate optional historical Gemini rescue traces as a separately tagged, capped ablation subset
-  - [ ] Persist RL-ready provenance fields (policy/adapter digests, `group_id`, sampling config, token IDs, behavior logprobs when available, reward breakdown, env version)
-- [ ] Exit condition: `make check` green, runner forwarding tests green, and verified paired `B0`/`B1` training rollouts collected with zero target exposure in `B0`
+- [x] Implement minimal opt-in Go contract (default CLI/daemon behavior unchanged):
+  - [x] Add `--eval-skill-version skill_<id>@<revision>` flag to `cmd/bob/main.go` (mutually exclusive with management-only flags)
+  - [x] Resolve strictly via `internal/knowledge` store: require `KindSkill`, `ItemStatusActive`, `ActiveVersionID == SkillVersion.ID`, `VersionStatusApproved`, `cli`/local scope ownership, and matching expected content hash (fail closed on mismatch)
+  - [x] Render full approved `InstructionsMarkdown` via optional structured field in `internal/prompt/cli.go`, keeping user instruction and tool definitions intact
+  - [x] Record injected version ID, content hash, exposure mode (`eval_skill_injected` | `catalog_loaded` | `absent`), and canonical skill-free prompt recipe in trajectory metadata (`TurnStartPayload` / `ContextManifest`)
+  - [x] Add Go unit/integration tests covering CLI flag, fail-closed rejection, prompt rendering, and trajectory metadata; run `make check`
+- [x] Forward `--eval-skill-version` in `eval/harness/runner.py` with tests ensuring target skill is unavailable via retrieval in the skill-absent arm
+- [x] Implement `eval/peso/collect_rollouts.py`:
+  - [x] Snapshot approved skill provenance and content hashes **before** calling `eval/harness/freeze_sleep_seed.py` (never admit Phase 2 `proposed`/`superseded`/`disabled`/`forgotten`/`rejected` drafts or personal memories)
+  - [x] Collect paired fresh local Tier 1 rollouts (`B0` skill-absent, `B1` skill-present) on certified `train_fit` tasks with pinned adapter, decoding config, tool schema, and sandbox
+  - [x] Filter by domain-specific verification (`r_eval > 0` alone insufficient); isolate optional historical Gemini rescue traces as a separately tagged, capped ablation subset
+  - [x] Persist RL-ready provenance fields (policy/adapter digests, `group_id`, sampling config, token IDs, behavior logprobs when available, reward breakdown, env version)
+- [x] Exit condition: `make check` green, runner forwarding tests green, and verified paired `B0`/`B1` training rollouts collected with zero target exposure in `B0`
 
 ## Step 4 (`tokenization-masking-and-replay`): Production-Template Masking, Compaction Windows & Replay Mixing
 - [ ] Implement `eval/peso/masking.py`:
