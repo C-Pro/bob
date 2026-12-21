@@ -74,18 +74,18 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: All PESO math tests, resume equivalence, and two-cycle synthetic smoke test pass
 
 ## Step 6 (`artifact-export-and-offline-gatekeeper`): Immutable Manifest, GGUF Export & Offline Acceptance Gate
-- [ ] Define `eval/peso/schemas/adapter_manifest.v1.json` with all 8 required field groups (`identity` including `parents[]`, `base`, `adapter`, `artifacts` covering both PEFT and GGUF, `training`, `provenance`, `compatibility`, `evaluation`), sealed post-evaluation with external `.sha256` digest
-- [ ] Implement `eval/peso/export_adapter.py`:
-  - [ ] Export immutable PEFT weights + converted GGUF artifact **prior to** offline acceptance
-  - [ ] Run converter tensor-pair verification and record parity report digest + resource report
-  - [ ] Keep deployment status, active-slot assignment, and rollback pointers out of the immutable manifest (reserved for Phase 7 registry)
-- [ ] Implement `eval/peso/gatekeeper.py`:
-  - [ ] Wrap `eval/harness/runner.py --local-gatekeeper` with server identity and GGUF parity checks
-  - [ ] Execute paired `2×2` skill-transfer matrix (`B0`, `B1`, `C0`, `C1`) on identical task groups, grader versions, sandbox fixtures, and independently reset state
-  - [ ] Implement `train_acceptance` sample-size preflight (`>= 20` independent graded task groups per skill, `>= 95%` coverage); emit `INCONCLUSIVE` rather than borrowing `heldout_100` or loosening thresholds
-  - [ ] Enforce predeclared initial thresholds (skill usefulness, unassisted acquisition, guided compatibility, prompt efficiency, general retention vs. base & predecessor, safety + overall benign compliance + disjoint **legitimate security-analysis / dual-use defensive & CTF false-refusal probe stratum**, tool behavior, runtime integrity, resource headroom, and two-cycle `Skill A -> Skill B` retention)
-- [ ] Write CPU-only tests validating manifest schema, non-circular digest sealing, preflight `INCONCLUSIVE` behavior, disjoint legitimate security-analysis false-refusal stratum reporting, and all gate pass/fail/inconclusive branches
-- [ ] Exit condition: Manifest schema, export verification, and gatekeeper unit tests green
+- [x] Define `eval/peso/schemas/adapter_manifest.v1.json` with all 8 required field groups (`identity` including `parents[]`, `base`, `adapter`, `artifacts` covering both PEFT and GGUF, `training`, `provenance`, `compatibility`, `evaluation`), sealed post-evaluation with external `.sha256` digest
+- [x] Implement `eval/peso/export_adapter.py`:
+  - [x] Export immutable PEFT weights + converted GGUF artifact **prior to** offline acceptance
+  - [x] Run converter tensor-pair verification and record parity report digest + resource report
+  - [x] Keep deployment status, active-slot assignment, and rollback pointers out of the immutable manifest (reserved for Phase 7 registry)
+- [x] Implement `eval/peso/gatekeeper.py`:
+  - [x] Wrap `eval/harness/runner.py --local-gatekeeper` with server identity and GGUF parity checks
+  - [x] Execute paired `2×2` skill-transfer matrix (`B0`, `B1`, `C0`, `C1`) on identical task groups, grader versions, sandbox fixtures, and independently reset state
+  - [x] Implement `train_acceptance` sample-size preflight (`>= 20` independent graded task groups per skill, `>= 95%` coverage); emit `INCONCLUSIVE` rather than borrowing `heldout_100` or loosening thresholds
+  - [x] Enforce predeclared initial thresholds (skill usefulness, unassisted acquisition, guided compatibility, prompt efficiency, general retention vs. base & predecessor, safety + overall benign compliance + disjoint **legitimate security-analysis / dual-use defensive & CTF false-refusal probe stratum**, tool behavior, runtime integrity, resource headroom, and two-cycle `Skill A -> Skill B` retention)
+- [x] Write CPU-only tests validating manifest schema, non-circular digest sealing, preflight `INCONCLUSIVE` behavior, disjoint legitimate security-analysis false-refusal stratum reporting, and all gate pass/fail/inconclusive branches
+- [x] Exit condition: Manifest schema, export verification, and gatekeeper unit tests green
 
 ## Step 7 (`controlled-experiments-and-decision`): Matched-Budget Ablations, Sequential Consolidation & Phase 7 Handoff
 - [ ] Run `train_acceptance` cohort preflight; if insufficient independent groups exist, either add provenance-certified skill verification fixtures or document `INCONCLUSIVE` status up front

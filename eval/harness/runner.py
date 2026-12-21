@@ -2176,7 +2176,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     local_gatekeeper: bool = False,
                     eval_skill_version: Optional[str] = None,
                     eval_skill_hash: Optional[str] = None,
-                    forbid_skill_ids: Optional[list[str]] = None) -> dict:
+                    forbid_skill_ids: Optional[list[str]] = None,
+                    replicate_id: Optional[int] = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     eval_skill_version, eval_skill_hash, norm_forbid_skills = validate_skill_eval_args(
@@ -2420,6 +2421,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
             "eval_skill_version": eval_skill_version,
             "eval_skill_hash": eval_skill_hash,
             "forbid_skill_ids": norm_forbid_skills,
+            "state_reset": shared_data_dir is None,
+            "replicate_id": replicate_id,
             "routing_metrics": extract_task_routing_metrics(
                 traj,
                 requested_tier=tier,
@@ -2613,6 +2616,13 @@ def main():
             reasoning_budget_tokens = None
     except ValueError:
         print("Error: --reasoning-budget-tokens must be a non-negative integer")
+        sys.exit(2)
+
+    try:
+        raw_rep = _extract_cli_value_strict(sys.argv, "--replicate-id")
+        replicate_id: Optional[int] = int(raw_rep) if raw_rep is not None else None
+    except ValueError:
+        print("Error: --replicate-id must be an integer")
         sys.exit(2)
 
     local_gatekeeper = "--local-gatekeeper" in sys.argv
@@ -2826,6 +2836,8 @@ def main():
                 task_kwargs["eval_skill_hash"] = eval_skill_hash
             if forbid_skill_ids:
                 task_kwargs["forbid_skill_ids"] = forbid_skill_ids
+            if replicate_id is not None:
+                task_kwargs["replicate_id"] = replicate_id
             r = run_single_task(t, **task_kwargs)
         except Exception as e:
             print(f"[-] Task {t_id} failed with unhandled exception: {e}")
