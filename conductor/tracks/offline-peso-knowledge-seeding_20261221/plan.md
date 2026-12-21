@@ -7,22 +7,22 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 ---
 
 ## Step 1 (`feasibility-and-compatibility`): Package Scaffold, Model Profiles, GGUF Parity & Phase 5 Live Carry-Over
-- [ ] Scaffold `eval/peso/` mirroring `services/bob_s1/pyproject.toml`:
-  - [ ] `pyproject.toml` with mutually exclusive `cpu`, `cuda`, `rocm` extras, explicit PyTorch indexes, and optional backend-specific quantization deps
-  - [ ] Committed `uv.lock`, `README.md`, `profiles/`, `tests/`
-  - [ ] Confirm GPU-free imports/tests run via `uv run --project eval/peso python -m unittest`
-  - [ ] Ensure `eval/peso/runs/` and `eval/peso/checkpoints/` are gitignored
-- [ ] Implement `eval/peso/model_profiles.py`
-  - [ ] Explicit fully qualified module allowlists for compact dense (`<=9B–12B`, guaranteed path) and `Qwen4-35B-A3B` (`qwen4_moe`, conditional path) resolved against pinned HF `config.json`, `named_modules()`, and tensor shapes (no global `gate_proj` or `all-linear` suffix matching; fail closed on unknown architectures)
-  - [ ] Exclude routed experts, router gates, `shared_expert_gate`, embeddings, PLE, MTP, vision tower, norms, and LM head by default
-  - [ ] Compute exact trainable parameters (`Σ r(d_in + d_out)`) and separate optimizer, reference adapter, activation, and checkpoint footprint estimates starting at `r = 8` or `16`
-- [ ] Implement 6-step nonzero PEFT→GGUF→`llama-server --lora` compatibility probe
-  - [ ] Pin HF revision, tokenizer/template hashes, `transformers`/`peft` versions, quantization recipe, GGUF SHA-256, `convert_lora_to_gguf.py` commit, and serving binary build
-  - [ ] Generate deterministic nonzero probe adapter per candidate module family, convert, and assert every `A`/`B` tensor pair, name mapping, shape, rank, and scaling (reject silent omissions)
-  - [ ] Load on target `llama-server --lora` backend and verify adapter-off/on output and fixed-prefix logprob deltas against PEFT reference within documented tolerances
-- [ ] Close Phase 5 carry-over verification from [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#L152-L156): start local actor backend, record live `./bin/bob --check-models --smoke` and `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` latency, memory, and `model_route` evidence
-- [ ] Run single-device forward/backward/optimizer feasibility smoke test on compact dense (guaranteed) and conditionally on `Qwen4-35B-A3B`; record selected viable target profile
-- [ ] Exit condition: `model_profiles.py` unit tests green, nonzero GGUF delta parity verified, live Phase 5 `smoke_4.json` evidence captured, and target backend feasibility recorded
+- [x] Scaffold `eval/peso/` mirroring `services/bob_s1/pyproject.toml`:
+  - [x] `pyproject.toml` with mutually exclusive `cpu`, `cuda`, `rocm` extras, explicit PyTorch indexes, and optional backend-specific quantization deps
+  - [x] Committed `uv.lock`, `README.md`, `profiles/`, `tests/`
+  - [x] Confirm GPU-free imports/tests run via `uv run --project eval/peso python -m unittest`
+  - [x] Ensure `eval/peso/runs/` and `eval/peso/checkpoints/` are gitignored
+- [x] Implement `eval/peso/model_profiles.py`
+  - [x] Explicit fully qualified module allowlists for compact dense (`<=9B–12B`, guaranteed path) and `Qwen4-35B-A3B` (`qwen4_moe`, conditional path) resolved against pinned HF `config.json`, `named_modules()`, and tensor shapes (no global `gate_proj` or `all-linear` suffix matching; fail closed on unknown architectures)
+  - [x] Exclude routed experts, router gates, `shared_expert_gate`, embeddings, PLE, MTP, vision tower, norms, and LM head by default
+  - [x] Compute exact trainable parameters (`Σ r(d_in + d_out)`) and separate optimizer, reference adapter, activation, and checkpoint footprint estimates starting at `r = 8` or `16`
+- [x] Implement 6-step nonzero PEFT→GGUF→`llama-server --lora` compatibility probe
+  - [x] Pin HF revision, tokenizer/template hashes, `transformers`/`peft` versions, quantization recipe, GGUF SHA-256, `convert_lora_to_gguf.py` commit, and serving binary build
+  - [x] Generate deterministic nonzero probe adapter per candidate module family, convert, and assert every `A`/`B` tensor pair, name mapping, shape, rank, and scaling (reject silent omissions)
+  - [x] Load on target `llama-server --lora` backend and verify adapter-off/on output and fixed-prefix logprob deltas against PEFT reference within documented tolerances
+- [x] Close Phase 5 carry-over verification from [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#L152-L156): start local actor backend, record live `./bin/bob --check-models --smoke` and `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` latency, memory, and `model_route` evidence
+- [x] Run single-device forward/backward/optimizer feasibility smoke test on compact dense (guaranteed) and conditionally on `Qwen4-35B-A3B`; record selected viable target profile
+- [x] Exit condition: `model_profiles.py` unit tests green, nonzero GGUF delta parity verified, live Phase 5 `smoke_4.json` evidence captured, and target backend feasibility recorded
 
 ## Step 2 (`certified-dataset-ingestion`): Dual-Schema Readers, Provenance Certification & Privacy Quarantine
 - [ ] Implement `eval/peso/build_dataset.py` with two explicit ingestion contracts:

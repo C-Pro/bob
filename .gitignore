@@ -38,4 +38,10 @@ eval/jev/checkpoints/
 eval/jev/**/*.pt
 eval/jev/**/*.safetensors
 eval/jev/**/*.gguf
+eval/peso/.venv/
+eval/peso/runs/
+eval/peso/checkpoints/
+eval/peso/**/*.pt
+eval/peso/**/*.safetensors
+eval/peso/**/*.gguf
 

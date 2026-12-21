@@ -1,0 +1,88 @@
+{
+  "profile_id": "qwen4_35b_a3b_moe",
+  "schema_version": "1.0",
+  "status": "conditional",
+  "description": "Qwen4-35B-A3B hybrid MoE profile (conditional on single-device VRAM/RAM feasibility and converter parity; routed experts, router gates, shared_expert_gate, PLE, MTP, and vision tower strictly frozen).",
+  "model_type": "qwen4_moe",
+  "accepted_model_types": ["qwen4_moe", "qwen4_exp", "qwen4", "qwen4_text", "qwen3_5_moe", "qwen3_5_moe_text"],
+  "architectures": [
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ForConditionalGeneration",
+    "Qwen4ForCausalLM"
+  ],
+  "hf_model_id": "Qwen/Qwen4-35B-A3B",
+  "layer_prefix_candidates": ["model.language_model.layers", "language_model.model.layers", "model.layers"],
+  "layer_count_key": "num_hidden_layers",
+  "text_config_key": "text_config",
+  "default_rank": 8,
+  "default_alpha": 16,
+  "full_attention_layer_types": ["full_attention", "attention", "qsa", "sparse_attention"],
+  "linear_attention_layer_types": ["linear_attention", "gated_deltanet", "deltanet"],
+  "stages": {
+    "initial": {
+      "description": "Full-attention QSA projections only (10 layers on 40-layer Qwen4-35B-A3B).",
+      "layer_filter": "full_attention",
+      "suffixes": [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj"
+      ]
+    },
+    "shared_expert": {
+      "description": "Full-attention QSA plus shared_expert FFN projections (strictly excluding shared_expert_gate, mlp.gate, and mlp.experts.*).",
+      "inherits": "initial",
+      "layer_filter": "all",
+      "suffixes": [
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj"
+      ]
+    },
+    "linear_attn": {
+      "description": "Adds Gated DeltaNet linear_attn projections on linear-attention layers; enable only after converter + runtime parity passes.",
+      "inherits": "shared_expert",
+      "layer_filter": "linear_attention",
+      "requires_parity_gate": true,
+      "suffixes": [
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj"
+      ]
+    }
+  },
+  "required_exclusions": [
+    "experts",
+    "router",
+    "shared_expert_gate",
+    "embed_tokens",
+    "lm_head",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "hyper_connection",
+    "norm",
+    "ngram_embedding",
+    "ple",
+    "mtp",
+    "nextn",
+    "vision_tower",
+    "visual",
+    "multi_modal_projector"
+  ],
+  "gguf_arch": "qwen4exp",
+  "gguf_tensor_map": {
+    "self_attn.q_proj": "blk.{i}.attn_q.weight",
+    "self_attn.k_proj": "blk.{i}.attn_k.weight",
+    "self_attn.v_proj": "blk.{i}.attn_v.weight",
+    "self_attn.o_proj": "blk.{i}.attn_output.weight",
+    "mlp.shared_expert.gate_proj": "blk.{i}.ffn_gate_shexp.weight",
+    "mlp.shared_expert.up_proj": "blk.{i}.ffn_up_shexp.weight",
+    "mlp.shared_expert.down_proj": "blk.{i}.ffn_down_shexp.weight",
+    "linear_attn.in_proj_qkv": "blk.{i}.attn_qkv.weight",
+    "linear_attn.in_proj_z": "blk.{i}.attn_gate.weight",
+    "linear_attn.out_proj": "blk.{i}.ssm_out.weight"
+  }
+}
