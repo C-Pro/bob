@@ -25,15 +25,15 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: `model_profiles.py` unit tests green, nonzero GGUF delta parity verified, live Phase 5 `smoke_4.json` evidence captured, and target backend feasibility recorded
 
 ## Step 2 (`certified-dataset-ingestion`): Dual-Schema Readers, Provenance Certification & Privacy Quarantine
-- [ ] Implement `eval/peso/build_dataset.py` with two explicit ingestion contracts:
-  - [ ] Primary reader: harness rollout JSONs (`eval/DATASET.md`), reconciling generation, iteration, step ID, attempt, `dispatch_seq`, `tool_call_id`, and compaction boundaries with zero duplication of parallel actions, failed retries, or repeated thoughts
-  - [ ] Secondary reader: exported Bob `Trajectory` snapshots (`internal/trajectory/exporter.go`, `<prefix>/YYYY/MM/DD/<id>/r<revision>.json`), deduplicated by ID + max authoritative revision, rejecting ambiguous reconstructions and **quarantining arbitrary live Bob exports** from shared training until a consent/lineage contract exists
-- [ ] Integrate `eval/harness/train_provenance.py` (`load_certificate()`, `certify_task()`):
-  - [ ] Enforce transitive `group_id`s, quarantine IDs (`ic_ctf_005`, `ic_ctf_068`), and 4-way partition roles (`train_fit` / `train_dev` / `train_calibration` / `train_acceptance`)
-  - [ ] Propagate parent `group_id` for regenerated/skill variants; enforce zero reads from `eval/tasks/heldout/*` or `eval/results/heldout/*`
-  - [ ] Reject historical rollouts lacking `model_route` telemetry from local-only training cohorts
-- [ ] Emit deterministic dataset manifests (SHA-256 digests, partition counts, rejection reasons) and CPU-only unit tests
-- [ ] Exit condition: Deterministic ingestion & rejection tests green with zero held-out reads and strict quarantine of unconsented live exports
+- [x] Implement `eval/peso/build_dataset.py` with two explicit ingestion contracts:
+  - [x] Primary reader: harness rollout JSONs (`eval/DATASET.md`), reconciling generation, iteration, step ID, attempt, `dispatch_seq`, `tool_call_id`, and compaction boundaries with zero duplication of parallel actions, failed retries, or repeated thoughts
+  - [x] Secondary reader: exported Bob `Trajectory` snapshots (`internal/trajectory/exporter.go`, `<prefix>/YYYY/MM/DD/<id>/r<revision>.json`), deduplicated by ID + max authoritative revision, rejecting ambiguous reconstructions and **quarantining arbitrary live Bob exports** from shared training until a consent/lineage contract exists
+- [x] Integrate `eval/harness/train_provenance.py` (`load_certificate()`, `certify_task()`):
+  - [x] Enforce transitive `group_id`s, quarantine IDs (`ic_ctf_005`, `ic_ctf_068`), and 4-way partition roles (`train_fit` / `train_dev` / `train_calibration` / `train_acceptance`)
+  - [x] Propagate parent `group_id` for regenerated/skill variants; enforce zero reads from `eval/tasks/heldout/*` or `eval/results/heldout/*`
+  - [x] Reject historical rollouts lacking `model_route` telemetry from local-only training cohorts
+- [x] Emit deterministic dataset manifests (SHA-256 digests, partition counts, rejection reasons) and CPU-only unit tests
+- [x] Exit condition: Deterministic ingestion & rejection tests green with zero held-out reads and strict quarantine of unconsented live exports
 
 ## Step 3 (`approved-skill-injection-and-collection`): Narrow Go `--eval-skill-version` Hook & Paired Local Rollout Collector
 - [ ] Implement minimal opt-in Go contract (default CLI/daemon behavior unchanged):
