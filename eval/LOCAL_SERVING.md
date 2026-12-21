@@ -3,13 +3,13 @@
 Operator runbook for serving a local Tier 1 open-weights actor model (`llm.*`) behind Bob's tiered model router (**Roadmap Phase 5: Local Open-Weights Actor Backend & Tiered Model Router**, [`ROADMAP.md`](../ROADMAP.md#L322-L370)), verifying endpoints with `bob --check-models --smoke`, and running isolated local-only evaluation gatekeeper checks via [`eval/harness/runner.py`](harness/runner.py).
 
 > [!IMPORTANT]
-> **Keyless Loopback & Secret Isolation:** Bob allows an empty `llm.api_key` only when `llm.base_url` targets a loopback host (`127.0.0.1`, `localhost`, or `::1`). Non-loopback remote origins still require credentials. `teacher.*` and `embedding.*` never inherit `llm.api_key` across origins, and `sleep.proposer_allow_unauthenticated` remains an independent setting solely for unauthenticated sleep-proposer calls.
+> **Authentication, Loopback & Secret Isolation:** A self-hosted Tier 1 actor does **not** have to be keyless or on loopback. You can host it on another LAN machine (e.g., `https://gpu-box.lan/v1` or `http://192.168.1.50:15432/v1`) or on loopback with Bearer auth (`llm.api_key`) for defense-in-depth. Loopback (`127.0.0.1`, `localhost`, or `::1`) is only required when leaving `llm.api_key` empty; non-loopback endpoints require `llm.api_key`. `teacher.*` and `embedding.*` never inherit `llm.api_key` across origins, and `sleep.proposer_allow_unauthenticated` remains an independent setting solely for unauthenticated sleep-proposer calls.
 
 ---
 
 ## 1. Serving Recipes
 
-All recipes expose an OpenAI-compatible `/v1/chat/completions` endpoint on loopback (`127.0.0.1`). Set `llm.adapter_id` in Bob's config whenever attaching a LoRA adapter so diagnostics and trajectory telemetry record the operator-asserted adapter label.
+The example commands below expose an OpenAI-compatible `/v1/chat/completions` endpoint bound to loopback (`127.0.0.1`) for single-host convenience. For multi-host LAN deployments, bind a LAN interface (or front the server with a TLS reverse proxy), enable server-side API-key auth (e.g., `--api-key` in `llama-server` or `vLLM`), and set the matching `llm.api_key` in Bob's config. Set `llm.adapter_id` whenever attaching a LoRA adapter so diagnostics and trajectory telemetry record the operator-asserted adapter label.
 
 ### A. `lemond` (Vulkan `llama-server` backend, recommended on AMD Radeon iGPUs)
 
@@ -67,7 +67,8 @@ Create or update `~/.config/bob/config.yaml` (mode `0600`):
 
 ```yaml
 llm:
-  base_url: "http://127.0.0.1:15432/v1" # Keyless loopback allowed (api_key may be omitted)
+  base_url: "http://127.0.0.1:15432/v1" # Or a LAN/TLS URL (e.g., "https://gpu-box.lan/v1")
+  # api_key: "<local-or-lan-token>" # Optional on loopback; required on LAN/non-loopback hosts (recommended for defense-in-depth)
   model: "qwen4-35B-A3B"
   adapter_id: "bob-actor-v1" # Optional operator-asserted LoRA label
   # reasoning_budget_tokens: 1024 # Default for Qwen4* when unset; explicit 0 disables cap
@@ -111,7 +112,7 @@ python3 eval/harness/runner.py eval/tasks/smoke_4.json \
   --timeout 300
 ```
 
-`--local-gatekeeper` automatically pins `--tier tier1`, refuses `--tier tier2`, omits `api_key` on loopback endpoints, records `routing_metrics` in each rollout JSON and `summary.json`, and exits non-zero if any task produces `missing_route_telemetry` or `tier2_contamination`.
+`--local-gatekeeper` automatically pins `--tier tier1`, refuses any explicit `--tier` other than `tier1` (including `auto` and `tier2`), supports both keyless loopback and authenticated loopback/LAN Tier 1 hosts (via `--api-key` or matching-origin credentials), records `routing_metrics` in each rollout JSON and `summary.json`, and exits non-zero if any task produces `missing_route_telemetry`, `ambiguous_route_telemetry`, or `tier2_contamination`.
 
 ---
 
