@@ -46,4 +46,5 @@ eval/peso/**/*.safetensors
 eval/peso/**/*.gguf
 !eval/peso/data/
 !eval/peso/data/*.v1.json
+!eval/peso/data/*.v2.json
 
