@@ -248,3 +248,33 @@ func TestRecorder_BuildTrajectoryProjection(t *testing.T) {
 	assert.Equal(t, 1, traj.Breakdown.SuccessfulToolCalls)
 	assert.Equal(t, 0, traj.Breakdown.FailedToolCalls)
 }
+
+func TestLLMResponsePayload_ApplyUsage(t *testing.T) {
+	// Empty usage leaves all three pointer fields nil and omitted in JSON.
+	var empty LLMResponsePayload
+	empty.ApplyUsage(openai.Usage{})
+	assert.Nil(t, empty.PromptTokens)
+	assert.Nil(t, empty.CompletionTokens)
+	assert.Nil(t, empty.TotalTokens)
+	rawEmpty, err := json.Marshal(empty)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawEmpty), "prompt_tokens")
+	assert.NotContains(t, string(rawEmpty), "completion_tokens")
+	assert.NotContains(t, string(rawEmpty), "total_tokens")
+
+	// Reported usage populates all three fields and falls back TotalTokens to pt+ct when zero.
+	var populated LLMResponsePayload
+	populated.ApplyUsage(openai.Usage{PromptTokens: 120, CompletionTokens: 35, TotalTokens: 0})
+	require.NotNil(t, populated.PromptTokens)
+	require.NotNil(t, populated.CompletionTokens)
+	require.NotNil(t, populated.TotalTokens)
+	assert.Equal(t, 120, *populated.PromptTokens)
+	assert.Equal(t, 35, *populated.CompletionTokens)
+	assert.Equal(t, 155, *populated.TotalTokens)
+
+	// Explicit TotalTokens is preserved verbatim.
+	var explicit LLMResponsePayload
+	explicit.ApplyUsage(openai.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 60})
+	require.NotNil(t, explicit.TotalTokens)
+	assert.Equal(t, 60, *explicit.TotalTokens)
+}

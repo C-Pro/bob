@@ -509,7 +509,7 @@ func recordLLMResponseEvent(ctx context.Context, store *Store, run *FSMRun, phas
 	if attempt <= 0 {
 		attempt = 1
 	}
-	if ev, evErr := trajectory.MakeLLMResponseEventWithMeta(run.ID, run.ID, 1, run.Iteration, phase, stepID, attempt, trajectory.LLMResponsePayload{
+	payload := trajectory.LLMResponsePayload{
 		Content:          msg.Content,
 		ReasoningContent: msg.ReasoningContent,
 		ToolCalls:        toolCalls,
@@ -517,7 +517,11 @@ func recordLLMResponseEvent(ctx context.Context, store *Store, run *FSMRun, phas
 		Tier:             res.decision.SelectedTier,
 		Model:            res.decision.Model,
 		AdapterID:        res.decision.AdapterID,
-	}); evErr == nil {
+	}
+	if res.resp != nil {
+		payload.ApplyUsage(res.resp.Usage)
+	}
+	if ev, evErr := trajectory.MakeLLMResponseEventWithMeta(run.ID, run.ID, 1, run.Iteration, phase, stepID, attempt, payload); evErr == nil {
 		_ = store.RecordEvent(ctx, ev)
 	}
 }

@@ -18,12 +18,6 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Collect balanced `train_pool`-only `loop_guard` teacher windows for web-search / research (`frames`) trajectories and re-evaluate per-domain `train_calibration` → `train_acceptance` transfer (strictly zero held-out reads per [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)).
   2. Tighten `repeated_observation` semantic trigger / per-tool scoping in [`internal/fsm/loop_guard.go`](internal/fsm/loop_guard.go) so non-shell web-research loops do not over-trigger under `enforce` mode before reconsidering `enforce` as default.
 
-### `[B-004]` Per-Turn Token Usage Telemetry (`prompt-token-telemetry`)
-- **Context:** During **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** ([`eval/peso/RESULTS.md`](eval/peso/RESULTS.md)), real `eval/harness/runner.py` rollouts (e.g., `phase5_smoke_4/ic_*.json`) do not emit per-turn `prompt_tokens` / `completion_tokens` in `llm_response` trajectory payloads. Because [`eval/peso/gatekeeper.py`](eval/peso/gatekeeper.py) enforces strict complete `prompt_tokens` coverage across every `llm_response` event and graded `B1`/`C0` pair, real `2×2` skill-transfer evaluations honestly return `INCONCLUSIVE` until token usage is recorded end-to-end.
-- **Concrete Deliverables:**
-  1. Propagate provider/server `usage.prompt_tokens` and `usage.completion_tokens` (and total tokens) from `internal/llm` response structs into `internal/trajectory` `llm_response` event payloads.
-  2. Surface completeness flags and per-turn token counts through `eval/harness/runner.py` so `eval/peso/gatekeeper.py::load_2x2_gate_rows_from_rollout_dirs` computes verified prompt-token savings without returning `INCONCLUSIVE`.
-
 ### `[B-005]` Provenance-Certified `train_acceptance` Cohort Expansion (`acceptance-cohort-expansion`)
 - **Context:** Phase 6 `train_acceptance` preflight ([`eval/peso/RESULTS.md`](eval/peso/RESULTS.md#2-train_acceptance-cohort-preflight-zero-held-out-access)) found only **`39`** unique non-quarantined groups in `eval/tasks/train/train_pool.json` (`intercode-bash: 18`, `swe-bench-lite: 9`, `frames: 7`, `intercode-ctf: 5`), below the `>= 20` independent groups per skill required for a promotable two-cycle (`Skill A -> Skill B`) acceptance gate.
 - **Concrete Deliverables:**
@@ -48,6 +42,12 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
 - **Skill activation on short and research tasks.** Use training tasks to measure whether richer catalog descriptions and workflow triggers improve skill loading. Baseline `train_acceptance` telemetry shows low activation on short tasks (`0/7` on FRAMES in both arms; `1/18` Control and `3/18` Pressure-Only on InterCode-Bash, `0` duplicate loads) and `ic_bash_fs2_033` failed in both arms because Bob edited the file without echoing the transformed text in its final reply. Verify that any revised shell skill describes grading of Bob's final reply. Keep the held-out task and grader contracts fixed during the comparison.
 
 ## Resolved
+
+- **`[B-004]` Per-Turn Token Usage Telemetry (`prompt-token-telemetry`):**
+  - Added optional `*int` `PromptTokens`, `CompletionTokens`, `TotalTokens` (`omitempty`) and `ApplyUsage(openai.Usage)` to `LLMResponsePayload` in [`internal/trajectory/recorder.go`](internal/trajectory/recorder.go) (never fabricating zeros for unreported usage; falling back `total_tokens = prompt_tokens + completion_tokens` when `TotalTokens == 0`).
+  - Wired `ApplyUsage` into [`internal/fsm/routing.go`](internal/fsm/routing.go) (`recordLLMResponseEvent`) and [`internal/agent/engine.go`](internal/agent/engine.go) (volatile fallback recording).
+  - Added strict `extract_task_token_usage(traj)` (rejecting partial event telemetry instead of summing subsets) in [`eval/harness/runner.py`](eval/harness/runner.py) and surfaced `"usage"` on per-task rollout JSONs.
+  - Verified via `make check` (`0` issues), `make build-bob`, Go unit tests ([`recorder_test.go`](internal/trajectory/recorder_test.go), [`routing_test.go`](internal/fsm/routing_test.go)), Python tests ([`test_runner_skill_eval.py`](eval/harness/test_runner_skill_eval.py) including `gatekeeper._extract_prompt_tokens` compatibility), and live 1-prompt Vulkan `llama-server` smoke test (`dm_cli.db` recorded `{"prompt_tokens": 1329, "completion_tokens": 3, "total_tokens": 1332}`).
 
 - **`[B-002]` Thresholded Semantic-Stall Loop Intervention (`semantic-loop-gating`):**
   - Re-fitted the 4096-context `loop_guard` calibration profile strictly on all `1,065` real-teacher `train_calibration` windows (`eval/results/jev_dataset_jev114/loop_guard_train_calibration.jsonl`, avoiding `2048`-token truncation on `781/1,065` rows): `T=1.0`, `5%`-FPR cutoff **`p_stall >= 0.6562000262685546`** (`cal_roc_auc = 0.6679`, `cal_fpr = 0.0496`, `cal_recall = 0.2429`, `cal_precision = 0.7612`; offline `train_acceptance` `640` rows: `acc_roc_auc = 0.6808`, `acc_pr_auc = 0.6124`, `acc_precision = 0.6914`).

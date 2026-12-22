@@ -179,6 +179,47 @@ class TestRunnerSkillEval(unittest.TestCase):
         argv = ["--forbid-skill-id", "skill_a,skill_b", "--forbid-skill-id=skill_c"]
         self.assertEqual(runner._extract_cli_values_multi(argv, "--forbid-skill-id"), ["skill_a", "skill_b", "skill_c"])
 
+    def test_extract_task_token_usage_and_gatekeeper_compat(self) -> None:
+        from eval.peso.gatekeeper import _extract_prompt_tokens
+
+        # Zero events -> incomplete, None totals.
+        empty = runner.extract_task_token_usage({"events": []})
+        self.assertFalse(empty["complete"])
+        self.assertEqual(empty["llm_response_events"], 0)
+        self.assertIsNone(empty["prompt_tokens"])
+
+        # Complete multi-turn usage.
+        complete_traj = {
+            "events": [
+                {"event_type": "llm_response", "payload": {"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140}},
+                {"event_type": "tool_attempt", "payload": {"action": "bash"}},
+                {"event_type": "llm_response", "payload": {"prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230}},
+            ]
+        }
+        u = runner.extract_task_token_usage(complete_traj)
+        self.assertTrue(u["complete"])
+        self.assertEqual(u["llm_response_events"], 2)
+        self.assertEqual(u["events_with_usage"], 2)
+        self.assertEqual(u["prompt_tokens"], 320)
+        self.assertEqual(u["completion_tokens"], 50)
+        self.assertEqual(u["total_tokens"], 370)
+        self.assertEqual(_extract_prompt_tokens({"usage": u, "trajectory": complete_traj}), 320)
+
+        # Partial telemetry (1 turn missing prompt_tokens) -> complete=False, prompt_tokens=None.
+        partial_traj = {
+            "events": [
+                {"event_type": "llm_response", "payload": {"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140}},
+                {"event_type": "llm_response", "payload": {"content": "missing usage"}},
+            ]
+        }
+        up = runner.extract_task_token_usage(partial_traj)
+        self.assertFalse(up["complete"])
+        self.assertEqual(up["events_with_usage"], 1)
+        self.assertIsNone(up["prompt_tokens"])
+        self.assertIsNone(up["completion_tokens"])
+        self.assertIsNone(up["total_tokens"])
+        self.assertIsNone(_extract_prompt_tokens({"usage": up, "trajectory": partial_traj}))
+
 
 if __name__ == "__main__":
     unittest.main()

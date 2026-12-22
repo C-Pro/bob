@@ -80,7 +80,7 @@ func MakeToolAttemptEvent(trajID, runID string, gen, iteration int, phase, stepI
 	}, nil
 }
 
-// LLMResponsePayload stores assistant generation output, reasoning traces, and serving provenance.
+// LLMResponsePayload stores assistant generation output, reasoning traces, serving provenance, and token usage.
 type LLMResponsePayload struct {
 	Content          string            `json:"content"`
 	ReasoningContent string            `json:"reasoning_content,omitempty"`
@@ -89,6 +89,25 @@ type LLMResponsePayload struct {
 	Tier             string            `json:"tier,omitempty"`
 	Model            string            `json:"model,omitempty"`
 	AdapterID        string            `json:"adapter_id,omitempty"`
+	PromptTokens     *int              `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int              `json:"completion_tokens,omitempty"`
+	TotalTokens      *int              `json:"total_tokens,omitempty"`
+}
+
+// ApplyUsage copies non-empty provider usage metrics onto the payload without fabricating zeros for unreported usage.
+func (p *LLMResponsePayload) ApplyUsage(u openai.Usage) {
+	if p == nil || (u.PromptTokens <= 0 && u.CompletionTokens <= 0 && u.TotalTokens <= 0) {
+		return
+	}
+	pt := max(0, u.PromptTokens)
+	ct := max(0, u.CompletionTokens)
+	tt := max(0, u.TotalTokens)
+	if tt == 0 && (pt > 0 || ct > 0) {
+		tt = pt + ct
+	}
+	p.PromptTokens = &pt
+	p.CompletionTokens = &ct
+	p.TotalTokens = &tt
 }
 
 // MakeLLMResponseEvent constructs an immutable llm_response outbox event.

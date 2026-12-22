@@ -785,3 +785,65 @@ func TestPhase5_Tier1TelemetryWriteFailureDoesNotDiscardReply(t *testing.T) {
 	require.NotNil(t, res.resp)
 	assert.Equal(t, "tier1-ok", res.resp.Choices[0].Message.Content)
 }
+
+func TestRecordLLMResponseEvent_PersistsUsageOnlyWhenReported(t *testing.T) {
+	ctx := context.Background()
+	db, store := openTestFSMDB(t)
+	run := &FSMRun{
+		ID: "run_usage_test", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		Iteration: 1, MaxIterations: 5,
+	}
+	require.NoError(t, store.CreateRun(ctx, run))
+
+	// With reported usage.
+	recordLLMResponseEvent(ctx, store, run, "loop",
+		openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant, Content: "hello"},
+		nil,
+		dispatchResult{
+			dispatchSeq: 1,
+			attempt:     1,
+			decision:    llm.RouteDecision{SelectedTier: llm.TierPrimary, Model: "local-m"},
+			resp: &openai.ChatCompletionResponse{
+				Usage: openai.Usage{PromptTokens: 210, CompletionTokens: 17, TotalTokens: 227},
+			},
+		},
+	)
+	// Without reported usage.
+	recordLLMResponseEvent(ctx, store, run, "loop",
+		openai.ChatCompletionMessage{Role: openai.ChatMessageRoleAssistant, Content: "world"},
+		nil,
+		dispatchResult{
+			dispatchSeq: 2,
+			attempt:     1,
+			decision:    llm.RouteDecision{SelectedTier: llm.TierPrimary, Model: "local-m"},
+			resp:        &openai.ChatCompletionResponse{},
+		},
+	)
+
+	rows, err := db.QueryContext(ctx, `SELECT step_id, payload FROM agent_trajectory_events WHERE trajectory_id = ? AND event_type = 'llm_response' ORDER BY step_id`, run.ID)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+
+	got := map[string]string{}
+	for rows.Next() {
+		var stepID, payload string
+		require.NoError(t, rows.Scan(&stepID, &payload))
+		got[stepID] = payload
+	}
+	require.NoError(t, rows.Err())
+	require.Len(t, got, 2)
+
+	var p1 trajectory.LLMResponsePayload
+	require.NoError(t, json.Unmarshal([]byte(got["resp_loop_seq1"]), &p1))
+	require.NotNil(t, p1.PromptTokens)
+	require.NotNil(t, p1.CompletionTokens)
+	require.NotNil(t, p1.TotalTokens)
+	assert.Equal(t, 210, *p1.PromptTokens)
+	assert.Equal(t, 17, *p1.CompletionTokens)
+	assert.Equal(t, 227, *p1.TotalTokens)
+
+	assert.NotContains(t, got["resp_loop_seq2"], "prompt_tokens")
+	assert.NotContains(t, got["resp_loop_seq2"], "completion_tokens")
+	assert.NotContains(t, got["resp_loop_seq2"], "total_tokens")
+}

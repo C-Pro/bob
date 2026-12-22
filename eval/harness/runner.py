@@ -1887,6 +1887,84 @@ def extract_task_knowledge_metrics(traj: dict) -> dict:
     return metrics
 
 
+def extract_task_token_usage(traj: dict) -> dict:
+    """Aggregate per-turn token usage strictly from llm_response events (never summing partial telemetry)."""
+    events = traj.get("events") if isinstance(traj, dict) else None
+    if not isinstance(events, list):
+        return {
+            "llm_response_events": 0,
+            "events_with_usage": 0,
+            "complete": False,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        }
+    llm_events = [ev for ev in events if isinstance(ev, dict) and ev.get("event_type") == "llm_response"]
+    if not llm_events:
+        return {
+            "llm_response_events": 0,
+            "events_with_usage": 0,
+            "complete": False,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        }
+
+    def _valid_tok(val):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        if not math.isfinite(float(val)) or float(val) < 0.0:
+            return None
+        return int(round(val))
+
+    pt_sum = 0
+    ct_sum = 0
+    tt_sum = 0
+    pt_complete = True
+    ct_complete = True
+    tt_complete = True
+    events_with_usage = 0
+    for ev in llm_events:
+        pl = ev.get("payload")
+        if not isinstance(pl, dict):
+            pt_complete = False
+            ct_complete = False
+            tt_complete = False
+            continue
+        usage = pl.get("usage") if isinstance(pl.get("usage"), dict) else {}
+        pt = _valid_tok(pl.get("prompt_tokens"))
+        if pt is None:
+            pt = _valid_tok(usage.get("prompt_tokens"))
+        ct = _valid_tok(pl.get("completion_tokens"))
+        if ct is None:
+            ct = _valid_tok(usage.get("completion_tokens"))
+        tt = _valid_tok(pl.get("total_tokens"))
+        if tt is None:
+            tt = _valid_tok(usage.get("total_tokens"))
+        if pt is not None:
+            events_with_usage += 1
+            pt_sum += pt
+        else:
+            pt_complete = False
+        if ct is not None:
+            ct_sum += ct
+        else:
+            ct_complete = False
+        if tt is not None:
+            tt_sum += tt
+        else:
+            tt_complete = False
+
+    return {
+        "llm_response_events": len(llm_events),
+        "events_with_usage": events_with_usage,
+        "complete": pt_complete,
+        "prompt_tokens": pt_sum if pt_complete else None,
+        "completion_tokens": ct_sum if (pt_complete and ct_complete) else None,
+        "total_tokens": tt_sum if (pt_complete and tt_complete) else None,
+    }
+
+
 def extract_task_routing_metrics(
     traj: dict,
     requested_tier: Optional[str] = None,
@@ -2429,6 +2507,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                 adapter_id=adapter_id,
                 local_gatekeeper=local_gatekeeper,
             ),
+            "usage": extract_task_token_usage(traj),
             "grade_feedback_trajectory_id": feedback_traj_id,
             "stdout": stdout_output,
             "stderr": stderr_output,
