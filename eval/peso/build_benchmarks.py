@@ -1,0 +1,343 @@
+"""Reproducible builder for eval/tasks/train/train_pool_v2.json ([B-005]).
+
+Downloads revision-pinned, ungated, permissive-license external benchmark parquet files:
+  - evalplus/mbppplus (Apache-2.0)
+  - bigcode/bigcodebench (Apache-2.0, stdlib-only filtered)
+  - openai/gsm8k (MIT, first 300 train rows)
+
+Validates canonical solutions via the exact eval/harness/runner.py graders so only
+host-verifiable tasks enter train_pool_v2.json. Never modifies eval/peso/uv.lock
+(parses parquet via `uv run --no-project --with pyarrow`).
+Never reads eval/tasks/heldout/* or eval/results/heldout/*.
+"""
+from __future__ import annotations
+
+import ast
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from huggingface_hub import hf_hub_download
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from eval.harness.runner import grade_bigcodebench, grade_gsm8k, grade_mbpp_plus
+from eval.harness.train_provenance import PARTITIONS, generate_certificate
+from eval.peso.gatekeeper import preflight_acceptance_cohort
+
+TRAIN_POOL_V1 = REPO_ROOT / "eval/tasks/train/train_pool.json"
+TRAIN_POOL_V2 = REPO_ROOT / "eval/tasks/train/train_pool_v2.json"
+PROVENANCE_OUT = REPO_ROOT / "eval/peso/data/benchmark_sources.v1.json"
+
+SOURCES = {
+    "mbpp-plus": {
+        "repo_id": "evalplus/mbppplus",
+        "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+        "filename": "data/test-00000-of-00001-d5781c9c51e02795.parquet",
+        "license": "Apache-2.0",
+    },
+    "bigcodebench-stdlib": {
+        "repo_id": "bigcode/bigcodebench",
+        "revision": "b74c0d0bf70d2c0bc459be537895cca163007f1a",
+        "filename": "data/v0.1.4-00000-of-00001.parquet",
+        "license": "Apache-2.0",
+    },
+    "gsm8k": {
+        "repo_id": "openai/gsm8k",
+        "revision": "740312add88f781978c0658806c59bc2815b9866",
+        "filename": "main/train-00000-of-00001.parquet",
+        "license": "MIT",
+        "target_unique_gold": 300,
+    },
+}
+
+_GSM8K_ANS_RE = re.compile(r"####\s*([^\s]+)")
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parquet_to_jsonl(parquet_path: Path, out_jsonl: Path, limit: int | None = None) -> None:
+    code = (
+        "import json, sys, pyarrow.parquet as pq\n"
+        "tbl = pq.read_table(sys.argv[1])\n"
+        "lim = int(sys.argv[3]) if sys.argv[3] else None\n"
+        "rows = tbl.to_pylist()\n"
+        "if lim is not None: rows = rows[:lim]\n"
+        "with open(sys.argv[2], 'w', encoding='utf-8') as f:\n"
+        "    for r in rows:\n"
+        "        f.write(json.dumps(r, ensure_ascii=False) + '\\n')\n"
+    )
+    cmd = ["uv", "run", "--no-project", "--with", "pyarrow", "python", "-c", code, str(parquet_path), str(out_jsonl), str(limit or "")]
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"pyarrow parquet parse failed ({res.returncode}): {res.stderr.strip()}")
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def _parse_libs(raw_libs: Any) -> list[str]:
+    if isinstance(raw_libs, list):
+        return [str(x).strip() for x in raw_libs if str(x).strip()]
+    if isinstance(raw_libs, str):
+        s = raw_libs.strip()
+        if s.startswith("["):
+            try:
+                parsed = ast.literal_eval(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except (ValueError, SyntaxError):
+                pass
+        return [x.strip() for x in s.split(",") if x.strip()]
+    return []
+
+
+def _is_stdlib_only(libs: list[str]) -> bool:
+    stdlib = set(sys.stdlib_module_names)
+    for lib in libs:
+        root = lib.split(".", 1)[0].strip()
+        if not root or root not in stdlib:
+            return False
+    return True
+
+
+def main() -> int:
+    v1 = json.loads(TRAIN_POOL_V1.read_text(encoding="utf-8"))
+    v1_tasks = list(v1["tasks"] if isinstance(v1, dict) else v1)
+    seen_ids = {str(t["task_id"]).strip() for t in v1_tasks}
+
+    source_records: dict[str, dict[str, Any]] = {}
+    new_tasks: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="peso_bench_") as td:
+        tmp = Path(td)
+
+        # 1. evalplus/mbppplus
+        cfg_m = SOURCES["mbpp-plus"]
+        pq_m = Path(hf_hub_download(repo_id=cfg_m["repo_id"], filename=cfg_m["filename"], revision=cfg_m["revision"], repo_type="dataset"))
+        sha_m = _file_sha256(pq_m)
+        jl_m = tmp / "mbppplus.jsonl"
+        _parquet_to_jsonl(pq_m, jl_m)
+        rows_m = _read_jsonl(jl_m)
+        kept_m = 0
+        ws_empty = tmp / "ws_empty"
+        ws_empty.mkdir()
+        for r in rows_m:
+            tid = f"mbpp_plus_{str(r['task_id']).strip()}"
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id collision: {tid}")
+            test_imports = r.get("test_imports") or []
+            if isinstance(test_imports, str):
+                test_imports = ast.literal_eval(test_imports) if test_imports.strip() else []
+            test_list = r.get("test_list") or []
+            if isinstance(test_list, str):
+                test_list = ast.literal_eval(test_list) if test_list.strip() else []
+            if not test_list:
+                continue
+            code = str(r.get("code") or "")
+            prompt_text = str(r.get("prompt") or "").strip()
+            sample_assert = str(test_list[0]).strip()
+            instruction = (
+                f"{prompt_text}\n\n"
+                f"Save your Python implementation to `solution.py` (or return it inside a single ```python code block). "
+                f"Example assertion your function must satisfy:\n```python\n{sample_assert}\n```"
+            )
+            task = {
+                "task_id": tid,
+                "benchmark": "mbpp-plus",
+                "instruction": instruction,
+                "test_imports": [str(x) for x in test_imports],
+                "test_list": [str(x) for x in test_list],
+                "metadata": {"source_repo": cfg_m["repo_id"], "source_revision": cfg_m["revision"], "license": cfg_m["license"]},
+            }
+            ws = tmp / f"ws_{tid}"
+            ws.mkdir()
+            (ws / "solution.py").write_text(code, encoding="utf-8")
+            gres = grade_mbpp_plus(task, ws, "")
+            if gres.get("benchmark_reward") == 1.0:
+                new_tasks.append(task)
+                seen_ids.add(tid)
+                kept_m += 1
+        source_records["mbpp-plus"] = {
+            **cfg_m,
+            "parquet_sha256": sha_m,
+            "raw_rows": len(rows_m),
+            "canonical_verified_kept": kept_m,
+        }
+        print(f"[build_benchmarks] mbpp-plus: {kept_m}/{len(rows_m)} canonical-verified", flush=True)
+
+        # 2. bigcode/bigcodebench (stdlib-only filtered)
+        cfg_b = SOURCES["bigcodebench-stdlib"]
+        pq_b = Path(hf_hub_download(repo_id=cfg_b["repo_id"], filename=cfg_b["filename"], revision=cfg_b["revision"], repo_type="dataset"))
+        sha_b = _file_sha256(pq_b)
+        jl_b = tmp / "bigcodebench.jsonl"
+        _parquet_to_jsonl(pq_b, jl_b)
+        rows_b = _read_jsonl(jl_b)
+        stdlib_candidates = 0
+        kept_b = 0
+        for r in rows_b:
+            libs = _parse_libs(r.get("libs"))
+            if not _is_stdlib_only(libs):
+                continue
+            stdlib_candidates += 1
+            raw_tid = str(r["task_id"]).strip().replace("/", "_").lower()
+            tid = f"bcb_stdlib_{raw_tid.split('_', 1)[-1]}" if raw_tid.startswith("bigcodebench_") else f"bcb_stdlib_{raw_tid}"
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id collision: {tid}")
+            code_prompt = str(r.get("code_prompt") or "")
+            canon_sol = str(r.get("canonical_solution") or "")
+            full_canon = code_prompt + canon_sol
+            instruct = str(r.get("instruct_prompt") or "").strip()
+            instruction = (
+                f"{instruct}\n\n"
+                f"Save your complete self-contained Python module to `solution.py` (or return it inside a single ```python code block)."
+            )
+            task = {
+                "task_id": tid,
+                "benchmark": "bigcodebench-stdlib",
+                "instruction": instruction,
+                "entry_point": str(r.get("entry_point") or "task_func"),
+                "test": str(r.get("test") or ""),
+                "libs": libs,
+                "metadata": {"source_repo": cfg_b["repo_id"], "source_revision": cfg_b["revision"], "license": cfg_b["license"], "libs": libs},
+            }
+            ws = tmp / f"ws_{tid}"
+            ws.mkdir()
+            (ws / "solution.py").write_text(full_canon, encoding="utf-8")
+            gres = grade_bigcodebench(task, ws, "")
+            if gres.get("benchmark_reward") == 1.0:
+                new_tasks.append(task)
+                seen_ids.add(tid)
+                kept_b += 1
+        source_records["bigcodebench-stdlib"] = {
+            **cfg_b,
+            "parquet_sha256": sha_b,
+            "raw_rows": len(rows_b),
+            "stdlib_candidates": stdlib_candidates,
+            "canonical_verified_kept": kept_b,
+        }
+        print(f"[build_benchmarks] bigcodebench-stdlib: {kept_b}/{stdlib_candidates} stdlib canonical-verified (from {len(rows_b)} total)", flush=True)
+
+        # 3. openai/gsm8k (first 300 deterministic rows with unique gold_answer disjoint from v1_tasks)
+        from eval.harness.train_provenance import identity_keys
+        seen_gold_keys: set[tuple[str, str]] = set()
+        for t in v1_tasks:
+            for k in identity_keys(t):
+                if k[0] == "gold_target_sha256":
+                    seen_gold_keys.add(k)
+        cfg_g = SOURCES["gsm8k"]
+        pq_g = Path(hf_hub_download(repo_id=cfg_g["repo_id"], filename=cfg_g["filename"], revision=cfg_g["revision"], repo_type="dataset"))
+        sha_g = _file_sha256(pq_g)
+        jl_g = tmp / "gsm8k.jsonl"
+        _parquet_to_jsonl(pq_g, jl_g, limit=None)
+        rows_g = _read_jsonl(jl_g)
+        kept_g = 0
+        for idx, r in enumerate(rows_g):
+            if kept_g >= int(cfg_g["target_unique_gold"]):
+                break
+            tid = f"gsm8k_train_{idx:04d}"
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id collision: {tid}")
+            ans_text = str(r.get("answer") or "")
+            m = _GSM8K_ANS_RE.search(ans_text)
+            if not m:
+                continue
+            gold = m.group(1).replace(",", "").strip()
+            q = str(r.get("question") or "").strip()
+            instruction = f"{q}\n\nShow brief reasoning and end your final reply with `#### <number>`."
+            task = {
+                "task_id": tid,
+                "benchmark": "gsm8k",
+                "instruction": instruction,
+                "gold_answer": gold,
+                "metadata": {"source_repo": cfg_g["repo_id"], "source_revision": cfg_g["revision"], "license": cfg_g["license"], "row_index": idx},
+            }
+            gkeys = {k for k in identity_keys(task) if k[0] == "gold_target_sha256"}
+            if gkeys & seen_gold_keys:
+                continue
+            gres = grade_gsm8k(task, ws_empty, ans_text)
+            if gres.get("benchmark_reward") == 1.0:
+                new_tasks.append(task)
+                seen_ids.add(tid)
+                seen_gold_keys.update(gkeys)
+                kept_g += 1
+        source_records["gsm8k"] = {
+            **cfg_g,
+            "parquet_sha256": sha_g,
+            "raw_rows_loaded": len(rows_g),
+            "canonical_verified_kept": kept_g,
+        }
+        print(f"[build_benchmarks] gsm8k: {kept_g}/{len(rows_g)} canonical-verified", flush=True)
+
+    all_tasks = v1_tasks + new_tasks
+    out_obj = {
+        "schema_version": "train-pool-v2",
+        "base_manifest_sha256": _file_sha256(TRAIN_POOL_V1),
+        "task_count": len(all_tasks),
+        "tasks": all_tasks,
+    }
+    TRAIN_POOL_V2.write_text(json.dumps(out_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    cert = generate_certificate(TRAIN_POOL_V2)
+    task_bench = {t["task_id"]: t["benchmark"] for t in all_tasks}
+    acc_by_bench: dict[str, list[str]] = defaultdict(list)
+    part_counts: dict[str, dict[str, int]] = defaultdict(lambda: {p: 0 for p in PARTITIONS})
+    seen_groups: set[tuple[str, str, str]] = set()
+    for tid, entry in cert["assignments"].items():
+        b = task_bench[tid]
+        p = entry["partition"]
+        gid = entry["group_id"]
+        if (b, p, gid) not in seen_groups:
+            seen_groups.add((b, p, gid))
+            part_counts[b][p] += 1
+        if p == "train_acceptance":
+            acc_by_bench[b].append(tid)
+
+    preflight = preflight_acceptance_cohort(cert, acc_by_bench, min_groups=20)
+    new_benches = ("mbpp-plus", "bigcodebench-stdlib", "gsm8k")
+    for nb in new_benches:
+        cnt = preflight["per_skill"].get(nb, {}).get("independent_group_count", 0)
+        if cnt < 20:
+            raise RuntimeError(f"New benchmark {nb} has only {cnt} train_acceptance groups (< 20)")
+
+    prov = {
+        "schema_version": "peso-benchmark-sources-v1",
+        "train_pool_v1_sha256": _file_sha256(TRAIN_POOL_V1),
+        "train_pool_v2_sha256": _file_sha256(TRAIN_POOL_V2),
+        "certificate_sha256": cert["certificate_sha256"],
+        "total_tasks": len(all_tasks),
+        "benchmark_task_counts": dict(sorted(Counter(t["benchmark"] for t in all_tasks).items())),
+        "partition_group_counts_by_benchmark": {k: dict(v) for k, v in sorted(part_counts.items())},
+        "train_acceptance_independent_groups": {
+            k: v["independent_group_count"] for k, v in sorted(preflight["per_skill"].items())
+        },
+        "sources": source_records,
+    }
+    PROVENANCE_OUT.parent.mkdir(parents=True, exist_ok=True)
+    PROVENANCE_OUT.write_text(json.dumps(prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print("[build_benchmarks] DONE! acceptance groups:", json.dumps(prov["train_acceptance_independent_groups"]), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

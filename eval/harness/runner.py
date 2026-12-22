@@ -432,6 +432,124 @@ def grade_bash(task: dict, workspace: Path, stdout_output: str, oracle_info: dic
         "eval_details": f"Oracle answer '{norm_oracle[:60]}...' missing in stdout"
     }
 
+_PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_GSM8K_HASH_RE = re.compile(r"####\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)")
+_NUM_TOKEN_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+
+
+def _extract_python_solution(workspace: Path, stdout_output: str) -> str:
+    sol_path = workspace / "solution.py"
+    if sol_path.is_file():
+        try:
+            txt = sol_path.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                return txt
+        except OSError:
+            pass
+    matches = _PY_FENCE_RE.findall(stdout_output or "")
+    if matches:
+        return matches[-1].strip()
+    return ""
+
+
+def _run_isolated_python(script_dir: Path, script_path: Path, timeout_sec: float) -> subprocess.CompletedProcess:
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"}
+    return subprocess.run(
+        [sys.executable, "-I", str(script_path)],
+        cwd=script_dir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+
+
+def grade_mbpp_plus(task: dict, workspace: Path, stdout_output: str) -> dict:
+    code = _extract_python_solution(workspace, stdout_output)
+    if not code:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "No Python solution found"}
+    test_imports = task.get("test_imports") or []
+    test_list = task.get("test_list") or []
+    if not test_list:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_tests", "eval_details": "Missing test_list"}
+    script = code + "\n\n" + "\n".join(str(x) for x in test_imports) + "\n\n" + "\n".join(str(x) for x in test_list) + "\n"
+    with tempfile.TemporaryDirectory(prefix="grade_mbpp_") as td:
+        tmp = Path(td)
+        sp = tmp / "run_check.py"
+        sp.write_text(script, encoding="utf-8")
+        try:
+            proc = _run_isolated_python(tmp, sp, timeout_sec=10.0)
+        except subprocess.TimeoutExpired:
+            return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "MBPP+ test timed out (10s)"}
+        if proc.returncode == 0:
+            return {"benchmark_reward": 1.0, "grading_status": "graded", "eval_details": f"Passed {len(test_list)} assertions"}
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        summary = err[-1][:160] if err else f"exit={proc.returncode}"
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"MBPP+ failed: {summary}"}
+
+
+def grade_bigcodebench(task: dict, workspace: Path, stdout_output: str) -> dict:
+    code = _extract_python_solution(workspace, stdout_output)
+    if not code:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "No Python solution found"}
+    test_code = str(task.get("test") or "").strip()
+    if not test_code:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_tests", "eval_details": "Missing unittest test code"}
+    runner_script = (
+        "import sys, unittest\n"
+        "sys.path.insert(0, '.')\n"
+        "from solution import *\n\n"
+        f"{test_code}\n\n"
+        "if __name__ == '__main__':\n"
+        "    unittest.main(argv=['unittest'], verbosity=1)\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="grade_bcb_") as td:
+        tmp = Path(td)
+        (tmp / "solution.py").write_text(code + "\n", encoding="utf-8")
+        tp = tmp / "test_task.py"
+        tp.write_text(runner_script, encoding="utf-8")
+        try:
+            proc = _run_isolated_python(tmp, tp, timeout_sec=15.0)
+        except subprocess.TimeoutExpired:
+            return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "BigCodeBench test timed out (15s)"}
+        if proc.returncode == 0:
+            return {"benchmark_reward": 1.0, "grading_status": "graded", "eval_details": "BigCodeBench unittest passed"}
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        summary = err[-1][:160] if err else f"exit={proc.returncode}"
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"BigCodeBench failed: {summary}"}
+
+
+def grade_gsm8k(task: dict, workspace: Path, stdout_output: str) -> dict:
+    from decimal import Decimal, InvalidOperation
+
+    raw_gold = str(task.get("gold_answer") or "").replace(",", "").replace("$", "").strip()
+    if not raw_gold:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_gold", "eval_details": "Missing gold_answer"}
+    try:
+        gold = Decimal(raw_gold)
+    except InvalidOperation:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_invalid_gold", "eval_details": f"Invalid gold_answer: {raw_gold}"}
+
+    text = stdout_output or ""
+    hm = _GSM8K_HASH_RE.findall(text)
+    if hm:
+        cand_raw = hm[-1]
+    else:
+        nm = _NUM_TOKEN_RE.findall(text)
+        if not nm:
+            return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "No numeric answer found"}
+        cand_raw = nm[-1]
+    try:
+        cand = Decimal(cand_raw.replace(",", ""))
+    except InvalidOperation:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"Unparseable answer: {cand_raw}"}
+    if cand == gold:
+        return {"benchmark_reward": 1.0, "grading_status": "graded", "eval_details": f"Exact numeric match: {cand}"}
+    return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"Expected {gold}, got {cand}"}
+
+
 def grade_task(task: dict, workspace: Path, stdout_output: str, base_sha: str = "HEAD", oracle_info: dict = None, initial_snapshot: dict = None) -> dict:
     bmark = task.get("benchmark")
     if bmark == "intercode-ctf":
@@ -442,6 +560,12 @@ def grade_task(task: dict, workspace: Path, stdout_output: str, base_sha: str = 
         return grade_swe(task, workspace, base_sha=base_sha)
     elif bmark == "intercode-bash":
         return grade_bash(task, workspace, stdout_output, oracle_info=oracle_info, initial_snapshot=initial_snapshot)
+    elif bmark == "mbpp-plus":
+        return grade_mbpp_plus(task, workspace, stdout_output)
+    elif bmark == "bigcodebench-stdlib":
+        return grade_bigcodebench(task, workspace, stdout_output)
+    elif bmark == "gsm8k":
+        return grade_gsm8k(task, workspace, stdout_output)
     else:
         return {"benchmark_reward": 0.0, "grading_status": "unknown_benchmark", "eval_details": "Unknown benchmark"}
 
