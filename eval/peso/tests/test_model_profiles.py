@@ -404,6 +404,100 @@ class TestModelProfiles(unittest.TestCase):
         self.assertFalse(validate_continuation_agreement(cont_partial, min_match_rate=1.0)["ok"])
         self.assertTrue(validate_continuation_agreement(cont_partial, min_match_rate=0.5)["ok"])
 
+    def test_verify_existing_adapter_gguf_parity_roundtrip(self) -> None:
+        import array
+        import hashlib
+        import json
+        from eval.peso.model_profiles import verify_existing_adapter_gguf_parity
+
+        profile = load_profile("compact_dense_qwen2_5_1_5b")
+        cfg = {
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2",
+            "num_hidden_layers": 2,
+            "hidden_size": 1536,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "intermediate_size": 8960,
+        }
+        plan = resolve_target_modules(profile, cfg, _qwen2_shapes(num_layers=2), stage="initial")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tensors = []
+            for mod_name, gguf_base in plan.expected_gguf_base_names.items():
+                d_in, d_out = plan.module_shapes[mod_name]
+                tensors.append((f"{gguf_base}.lora_a", [d_in, 8], 1))
+                tensors.append((f"{gguf_base}.lora_b", [8, d_out], 1))
+            gguf_path = root / "cand.gguf"
+            _write_minimal_lora_gguf(gguf_path, tensors=tensors, alpha=16.0)
+
+            vocab_n = 40
+            off_vals = [-2.0 + 0.05 * i for i in range(vocab_n)]
+            delta_vals = [((i % 7) - 3) * 0.1 for i in range(vocab_n)]
+            on_vals = [o + d for o, d in zip(off_vals, delta_vals)]
+            off_raw = array.array("f", off_vals).tobytes()
+            on_raw = array.array("f", on_vals).tobytes()
+            (root / "base_p1.f32").write_bytes(off_raw)
+            (root / "cand_p1.f32").write_bytes(on_raw)
+
+            idx = {
+                "prompt_token_ids": {"p1": [1, 2, 3]},
+                "peft_off": {
+                    "p1": {
+                        "lprobs_file": "base_p1.f32",
+                        "vocab_size": vocab_n,
+                        "lprobs_sha256": hashlib.sha256(off_raw).hexdigest(),
+                        "top1": vocab_n - 1,
+                        "continuation": "hello",
+                    }
+                },
+                "peft_on": {
+                    "cycle_a": {
+                        "p1": {
+                            "lprobs_file": "cand_p1.f32",
+                            "vocab_size": vocab_n,
+                            "lprobs_sha256": hashlib.sha256(on_raw).hexdigest(),
+                            "top1": vocab_n - 1,
+                            "continuation": "hello!",
+                        }
+                    }
+                },
+            }
+            idx_path = root / "peft_parity_captures.json"
+            idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+            gguf_off = {"p1": {"top_logprobs": {i: off_vals[i] for i in range(vocab_n)}, "top1_token_id": vocab_n - 1, "continuation": "hello"}}
+            gguf_on = {"p1": {"top_logprobs": {i: on_vals[i] + 0.005 for i in range(vocab_n)}, "top1_token_id": vocab_n - 1, "continuation": "hello!"}}
+            rep = verify_existing_adapter_gguf_parity(
+                captures_index_path=idx_path,
+                adapter_name="cycle_a",
+                lora_gguf=gguf_path,
+                plan=plan,
+                rank=8,
+                alpha=16.0,
+                gguf_off=gguf_off,
+                gguf_on=gguf_on,
+            )
+            self.assertTrue(rep["ok"], rep)
+            self.assertTrue(rep["gguf_check"]["ok"])
+            self.assertTrue(rep["delta_check"]["ok"])
+            self.assertTrue(rep["continuation_check"]["ok"])
+
+            # Tampered continuation fails closed.
+            gguf_on_bad = {"p1": {**gguf_on["p1"], "continuation": "wrong"}}
+            rep_bad = verify_existing_adapter_gguf_parity(
+                captures_index_path=idx_path,
+                adapter_name="cycle_a",
+                lora_gguf=gguf_path,
+                plan=plan,
+                rank=8,
+                alpha=16.0,
+                gguf_off=gguf_off,
+                gguf_on=gguf_on_bad,
+            )
+            self.assertFalse(rep_bad["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

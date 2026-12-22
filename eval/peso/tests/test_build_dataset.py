@@ -228,6 +228,56 @@ class TestBuildDataset(unittest.TestCase):
         self.assertIsNone(rec)
         self.assertEqual(rej.reason, "ambiguous_route_telemetry")
 
+        # Go FSM repair retry: model_route phase="repair" paired with llm_response phase="loop" on matching seq/attempt/tier.
+        raw_rep = _base_rollout(with_route=True)
+        for ev in raw_rep["trajectory"]["events"]:
+            if ev.get("event_type") == "model_route":
+                ev["phase"] = "repair"
+                ev["payload"]["phase"] = "repair"
+        rec_rep, rej_rep = reconcile_harness_rollout(raw_rep, require_local_route=True)
+        self.assertIsNone(rej_rep)
+        self.assertIsNotNone(rec_rep)
+
+        # Other mismatched route phases must still fail closed.
+        raw_bad_phase = _base_rollout(with_route=True)
+        for ev in raw_bad_phase["trajectory"]["events"]:
+            if ev.get("event_type") == "model_route":
+                ev["phase"] = "compaction"
+                ev["payload"]["phase"] = "compaction"
+        rec_bp, rej_bp = reconcile_harness_rollout(raw_bad_phase, require_local_route=True)
+        self.assertIsNone(rec_bp)
+        self.assertEqual(rej_bp.reason, "ambiguous_route_telemetry")
+
+    def test_skipped_step_zero_attempt_allowed_but_completed_rejected(self) -> None:
+        raw_skip = _base_rollout(with_route=True)
+        raw_skip["trajectory"]["steps"][0]["status"] = "SKIPPED"
+        raw_skip["trajectory"]["steps"][0]["attempt"] = 0
+        rec_skip, rej_skip = reconcile_harness_rollout(raw_skip, require_local_route=True)
+        self.assertIsNone(rej_skip)
+        self.assertIsNotNone(rec_skip)
+
+        raw_bad = _base_rollout(with_route=True)
+        raw_bad["trajectory"]["steps"][0]["status"] = "COMPLETED"
+        raw_bad["trajectory"]["steps"][0]["attempt"] = 0
+        rec_bad, rej_bad = reconcile_harness_rollout(raw_bad, require_local_route=True)
+        self.assertIsNone(rec_bad)
+        self.assertEqual(rej_bad.reason, "invalid_step_attempt")
+
+        # Trailing unexecuted tool_call after a SKIPPED step reconciles for eval reads only.
+        raw_trail = _base_rollout(with_route=True)
+        raw_trail["trajectory"]["steps"][0]["status"] = "SKIPPED"
+        raw_trail["trajectory"]["steps"][0]["attempt"] = 0
+        for ev in reversed(raw_trail["trajectory"]["events"]):
+            if ev.get("event_type") == "llm_response":
+                ev["payload"]["tool_calls"] = [{"id": "tc_unexec", "function": {"name": "execute", "arguments": "{\"command\":\"ls\"}"}}]
+                break
+        rec_eval, rej_eval = reconcile_harness_rollout(raw_trail, require_local_route=True, require_verified_success=False)
+        self.assertIsNone(rej_eval)
+        self.assertIsNotNone(rec_eval)
+        rec_trn, rej_trn = reconcile_harness_rollout(raw_trail, require_local_route=True, require_verified_success=True)
+        self.assertIsNone(rec_trn)
+        self.assertEqual(rej_trn.reason, "ambiguous_tool_reconciliation")
+
     def test_tool_attempt_conflict_and_nan_reward_and_bad_compaction(self) -> None:
         raw_dup = _base_rollout(with_route=True)
         raw_dup["trajectory"]["events"].append({

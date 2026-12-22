@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from eval.harness.runner import grade_bigcodebench, grade_gsm8k, grade_mbpp_plus
+from eval.harness.runner import grade_bbh_algo, grade_bigcodebench, grade_gsm8k, grade_mbpp_plus
 from eval.harness.train_provenance import PARTITIONS, generate_certificate
 from eval.peso.gatekeeper import preflight_acceptance_cohort
 
@@ -56,6 +56,15 @@ SOURCES = {
         "filename": "main/train-00000-of-00001.parquet",
         "license": "MIT",
         "target_unique_gold": 300,
+    },
+    "bbh-algo": {
+        "repo_id": "Joschka/big_bench_hard",
+        "revision": "76eaa8c29ad448752cd44201a1246618e2454cac",
+        "subtasks": (
+            ("multistep_arithmetic_two", "multistep_arithmetic_two/multistep_arithmetic_two-00000-of-00001.parquet"),
+            ("word_sorting", "word_sorting/word_sorting-00000-of-00001.parquet"),
+        ),
+        "license": "MIT",
     },
 }
 
@@ -289,6 +298,73 @@ def main() -> int:
         }
         print(f"[build_benchmarks] gsm8k: {kept_g}/{len(rows_g)} canonical-verified", flush=True)
 
+        # 4. Joschka/big_bench_hard (multistep_arithmetic_two + word_sorting, unique gold disjoint from v1 + gsm8k)
+        cfg_bbh = SOURCES["bbh-algo"]
+        bbh_shas: dict[str, str] = {}
+        bbh_raw_total = 0
+        kept_bbh = 0
+        kept_by_sub: dict[str, int] = {}
+        for subtask, fname in cfg_bbh["subtasks"]:
+            pq_bbh = Path(hf_hub_download(repo_id=cfg_bbh["repo_id"], filename=fname, revision=cfg_bbh["revision"], repo_type="dataset"))
+            bbh_shas[subtask] = _file_sha256(pq_bbh)
+            jl_bbh = tmp / f"bbh_{subtask}.jsonl"
+            _parquet_to_jsonl(pq_bbh, jl_bbh)
+            rows_bbh = _read_jsonl(jl_bbh)
+            bbh_raw_total += len(rows_bbh)
+            sub_kept = 0
+            for idx, r in enumerate(rows_bbh):
+                tid = f"bbh_{'arith' if subtask == 'multistep_arithmetic_two' else 'wsort'}_{idx:03d}"
+                if tid in seen_ids:
+                    raise ValueError(f"Duplicate task_id collision: {tid}")
+                q = str(r.get("question") or "").strip()
+                gold = str(r.get("target") or "").strip()
+                if not q or not gold:
+                    continue
+                if subtask == "multistep_arithmetic_two":
+                    instruction = (
+                        f"Evaluate the following arithmetic expression carefully:\n{q}\n\n"
+                        f"End your final reply with `#### <exact_integer>`."
+                    )
+                else:
+                    instruction = (
+                        f"{q}\n\n"
+                        f"End your final reply with `#### <space-separated sorted words>`."
+                    )
+                task = {
+                    "task_id": tid,
+                    "benchmark": "bbh-algo",
+                    "subtask": subtask,
+                    "instruction": instruction,
+                    "gold_answer": gold,
+                    "metadata": {
+                        "source_repo": cfg_bbh["repo_id"],
+                        "source_revision": cfg_bbh["revision"],
+                        "license": cfg_bbh["license"],
+                        "subtask": subtask,
+                        "row_index": idx,
+                    },
+                }
+                gkeys = {k for k in identity_keys(task) if k[0] == "gold_target_sha256"}
+                if gkeys & seen_gold_keys:
+                    continue
+                gres = grade_bbh_algo(task, ws_empty, f"#### {gold}")
+                if gres.get("benchmark_reward") == 1.0:
+                    new_tasks.append(task)
+                    seen_ids.add(tid)
+                    seen_gold_keys.update(gkeys)
+                    sub_kept += 1
+                    kept_bbh += 1
+            kept_by_sub[subtask] = sub_kept
+        source_records["bbh-algo"] = {
+            **cfg_bbh,
+            "subtasks": [list(pair) for pair in cfg_bbh["subtasks"]],
+            "parquet_sha256_by_subtask": bbh_shas,
+            "raw_rows": bbh_raw_total,
+            "canonical_verified_kept": kept_bbh,
+            "canonical_verified_by_subtask": kept_by_sub,
+        }
+        print(f"[build_benchmarks] bbh-algo: {kept_bbh}/{bbh_raw_total} canonical-verified ({kept_by_sub})", flush=True)
+
     all_tasks = v1_tasks + new_tasks
     out_obj = {
         "schema_version": "train-pool-v2",
@@ -314,7 +390,7 @@ def main() -> int:
             acc_by_bench[b].append(tid)
 
     preflight = preflight_acceptance_cohort(cert, acc_by_bench, min_groups=20)
-    new_benches = ("mbpp-plus", "bigcodebench-stdlib", "gsm8k")
+    new_benches = ("mbpp-plus", "bigcodebench-stdlib", "gsm8k", "bbh-algo")
     for nb in new_benches:
         cnt = preflight["per_skill"].get(nb, {}).get("independent_group_count", 0)
         if cnt < 20:

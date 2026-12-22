@@ -472,6 +472,43 @@ class TestExportAndGatekeeper(unittest.TestCase):
                     decoding_signature="server_default", resource_limits="54GiB_ram", repo_root=root,
                 )
 
+    def test_run_2x2_matrix_forwards_timeout_and_max_iterations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+            b0_seed = root / "seed_b0"
+            b1_seed = root / "seed_b1"
+            b0_seed.mkdir()
+            b1_seed.mkdir()
+            cmds: list[list[str]] = []
+            run_2x2_matrix(
+                manifest_path=manifest,
+                b0_seed_dir=b0_seed,
+                b1_seed_dir=b1_seed,
+                out_dir=root / "out",
+                target_skill_version="skill_a@1",
+                target_skill_hash="a" * 64,
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                base_adapter_id="base",
+                candidate_adapter_id="cand_a",
+                replicate_id=0,
+                timeout=90,
+                max_iterations=5,
+                gguf_parity_ok=True,
+                activate_actor_fn=lambda m, a: None,
+                server_check_fn=lambda m, a: True,
+                runner_exec=lambda c: cmds.append(list(c)),
+                repo_root=root,
+            )
+            self.assertEqual(len(cmds), 4)
+            for cmd in cmds:
+                self.assertIn("--timeout", cmd)
+                self.assertEqual(cmd[cmd.index("--timeout") + 1], "90")
+                self.assertIn("--max-iterations", cmd)
+                self.assertEqual(cmd[cmd.index("--max-iterations") + 1], "5")
+
 
 if __name__ == "__main__":
     unittest.main()

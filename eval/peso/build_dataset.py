@@ -270,8 +270,9 @@ def _evaluate_routing(
             return False, ("tier2_contamination" if sel_tier == "tier2" else "ambiguous_route_telemetry"), telemetry_meta
 
         # Cross-check phase, attempt, tier, model, and adapter consistency when present on both.
+        # On Go FSM repair retries, model_route logs phase="repair" while the recovered llm_response logs phase="loop".
         r_phase = str(r_pl.get("phase") or r_ev.get("phase") or "").strip()
-        if r_phase and r_phase != phase:
+        if r_phase and r_phase != phase and not (r_phase == "repair" and phase == "loop"):
             return False, "ambiguous_route_telemetry", telemetry_meta
         llm_att = _safe_int(ev.get("attempt"), default=1)
         r_att = _safe_int(r_pl.get("attempt") if "attempt" in r_pl else r_ev.get("attempt"), default=1)
@@ -551,6 +552,21 @@ def reconcile_harness_rollout(
             if tc_id:
                 matched_step = steps_by_tc_id.get(tc_id)
                 if matched_step is None:
+                    # On non-training evaluation reads, Go FSM may terminate right after a SKIPPED step
+                    # before recording a step for the LLM's trailing unexecuted tool_call at ev_iter.
+                    has_prior_skipped = any(
+                        _safe_int(st.get("iteration")) == ev_iter
+                        and str(st.get("status") or "").strip().upper() == "SKIPPED"
+                        for st in steps
+                        if isinstance(st, Mapping)
+                    )
+                    has_next_step = any(
+                        _safe_int(st.get("iteration")) == ev_iter + 1
+                        for st in steps
+                        if isinstance(st, Mapping)
+                    )
+                    if not require_verified_success and has_prior_skipped and not has_next_step:
+                        continue
                     return None, Rejection(source_path, record_id, task_id, "ambiguous_tool_reconciliation", f"unmatched tool_call_id={tc_id}")
             else:
                 matched_step = steps_by_iter_idx.get((ev_iter + 1, tc_idx))
@@ -574,8 +590,9 @@ def reconcile_harness_rollout(
                 return None, Rejection(source_path, record_id, task_id, "ambiguous_tool_reconciliation", f"reused step_id={step_id}")
             consumed_step_ids.add(step_id)
 
+            step_status = str(matched_step.get("status") or "").strip().upper()
             win_attempt = _safe_int(matched_step.get("attempt"), default=1)
-            if win_attempt is None or win_attempt <= 0:
+            if win_attempt is None or win_attempt < 0 or (win_attempt == 0 and step_status != "SKIPPED"):
                 return None, Rejection(source_path, record_id, task_id, "invalid_step_attempt", f"step={step_id}")
 
             # Prevent fallback-generation responses from consuming stale durable FSM steps.

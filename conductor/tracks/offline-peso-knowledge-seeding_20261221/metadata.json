@@ -1,8 +1,8 @@
 {
   "track_id": "offline-peso-knowledge-seeding_20261221",
   "type": "feature",
-  "status": "in_progress",
+  "status": "completed",
   "created_at": "2026-12-21T14:00:00Z",
-  "updated_at": "2026-12-22T00:39:00Z",
-  "description": "Roadmap Phase 6: Low-resource, single-device offline shared-path PESO continual LoRA consolidation and verified skill-guided knowledge seeding pipeline (eval/peso/). Engineering pipeline, exports, seals, and bounded historical-rescue ablations shipped with honest INCONCLUSIVE gate (eval/peso/RESULTS.md); external SafeInstruct/golden replay freeze ([B-006]) and live two-skill 2x2 promotion gate ([B-004], [B-005]) remain open."
+  "updated_at": "2026-12-22T05:25:00Z",
+  "description": "Roadmap Phase 6: Low-resource, single-device offline shared-path PESO continual LoRA consolidation and verified skill-guided knowledge seeding pipeline (eval/peso/). All prerequisites ([B-004], [B-005] + bbh-algo, [B-006]) closed and live conclusive two-skill 2x2 evaluation (conclusive_v1) sealed with honest conclusive FAIL verdict on Qwen2.5-1.5B-Instruct (zero INCONCLUSIVE, both manifests verified ok=true; see eval/peso/RESULTS.md). Follow-up production-model evaluation tracked in [B-008]."
 }

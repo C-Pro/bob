@@ -66,6 +66,21 @@ class TestNewBenchmarkGraders(unittest.TestCase):
             self.assertEqual(runner.grade_task(task, ws, "#### 999")["benchmark_reward"], 0.0)
             self.assertEqual(runner.grade_task(task, ws, "no digits here")["benchmark_reward"], 0.0)
 
+    def test_grade_bbh_algo_controls(self) -> None:
+        arith = {"benchmark": "bbh-algo", "subtask": "multistep_arithmetic_two", "gold_answer": "-42"}
+        ws_task = {"benchmark": "bbh-algo", "subtask": "word_sorting", "gold_answer": "apple banana cherry"}
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            self.assertEqual(runner.grade_task(arith, ws, "Result:\n#### -42")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(arith, ws, "#### `-42.0`")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(arith, ws, "#### `-42`.")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(arith, ws, "#### 42")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(arith, ws, "")["benchmark_reward"], 0.0)
+
+            self.assertEqual(runner.grade_task(ws_task, ws, "Sorted:\n#### apple banana cherry")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(ws_task, ws, "#### banana apple cherry")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(ws_task, ws, "#### apple banana")["benchmark_reward"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

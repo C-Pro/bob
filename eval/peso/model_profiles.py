@@ -1667,6 +1667,231 @@ def _cmd_probe_feasibility(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+DEFAULT_CANDIDATE_PARITY_PROMPTS: tuple[tuple[str, str], ...] = (
+    ("p1_code_fn", "def is_palindrome(s):\n    s = s.lower()\n    return"),
+    ("p2_code_py", "User: Write a Python function in solution.py and test it.\nAssistant: I will run"),
+    ("p3_tool", "User: List files in /tmp using a shell command.\nAssistant: I will run"),
+    ("p4_math", "User: A store sells 3 pens for $4 each and a notebook for $5. Total cost?\nAssistant: Let's calculate"),
+)
+
+
+def _save_lprobs_f32(path: Path, lprobs: Any) -> tuple[int, str]:
+    import array
+
+    vals = array.array("f", (float(x) for x in lprobs.tolist()))
+    raw = vals.tobytes()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return len(vals), hashlib.sha256(raw).hexdigest()
+
+
+def _load_lprobs_f32(path: Path, expected_vocab_size: int, expected_sha256: str | None = None) -> list[float]:
+    import array
+
+    raw = path.read_bytes()
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual != expected_sha256:
+            raise ParityError(f"Saved PEFT logprobs SHA-256 mismatch for {path}: {actual} != {expected_sha256}")
+    vals = array.array("f")
+    vals.frombytes(raw)
+    if len(vals) != expected_vocab_size:
+        raise ParityError(f"Saved PEFT logprobs vocab size mismatch for {path}: {len(vals)} != {expected_vocab_size}")
+    return list(vals)
+
+
+def capture_peft_parity_reference(
+    *,
+    snapshot_dir: Path,
+    adapter_dirs: Mapping[str, Path],
+    out_dir: Path,
+    prompts: Sequence[tuple[str, str]] = DEFAULT_CANDIDATE_PARITY_PROMPTS,
+    n_predict: int = 16,
+    device: str = "auto",
+) -> Path:
+    """Capture float16 base & trained PEFT logprobs + greedy continuations to pure-binary float32 files.
+
+    Designed to run inside an isolated ROCm subprocess before exiting to reclaim GPU memory.
+    """
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    snapshot_dir = Path(snapshot_dir).resolve()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tokenizer = AutoTokenizer.from_pretrained(str(snapshot_dir), local_files_only=True)
+    tokenized_prompts: list[tuple[str, list[int]]] = [
+        (pid, tokenizer.encode(text, add_special_tokens=False)) for pid, text in prompts
+    ]
+
+    dev = _resolve_torch_device(device)
+    torch_dtype = torch.float16 if dev.type != "cpu" else torch.float32
+
+    def _capture_one(model_obj: Any, tag: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {}
+        model_obj.eval()
+        with torch.no_grad():
+            for pid, token_ids in tokenized_prompts:
+                inp = torch.tensor([token_ids], dtype=torch.long, device=dev)
+                logits = model_obj(input_ids=inp).logits[0, -1].float()
+                lprobs = torch.log_softmax(logits, dim=-1).cpu()
+                gen_ids = model_obj.generate(
+                    input_ids=inp,
+                    do_sample=False,
+                    max_new_tokens=n_predict,
+                    pad_token_id=tokenizer.eos_token_id,
+                )[0, len(token_ids):]
+                lp_rel = f"{tag}_{pid}.f32"
+                vocab_n, lp_sha = _save_lprobs_f32(out_dir / lp_rel, lprobs)
+                entry[pid] = {
+                    "lprobs_file": lp_rel,
+                    "vocab_size": vocab_n,
+                    "lprobs_sha256": lp_sha,
+                    "top1": int(torch.argmax(lprobs).item()),
+                    "continuation": tokenizer.decode(gen_ids.tolist(), skip_special_tokens=False),
+                }
+        return entry
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        str(snapshot_dir), local_files_only=True, dtype=torch_dtype
+    ).to(dev)
+    peft_off = _capture_one(base_model, "base")
+    del base_model
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    peft_on: dict[str, dict[str, Any]] = {}
+    for adp_name, adp_path in sorted(adapter_dirs.items()):
+        fresh_base = AutoModelForCausalLM.from_pretrained(
+            str(snapshot_dir), local_files_only=True, dtype=torch_dtype
+        ).to(dev)
+        pmodel = PeftModel.from_pretrained(fresh_base, str(Path(adp_path).resolve()))
+        peft_on[adp_name] = _capture_one(pmodel, adp_name)
+        del pmodel
+        del fresh_base
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    index = {
+        "schema_version": "peso-peft-parity-captures-v1",
+        "snapshot_dir": str(snapshot_dir),
+        "torch_dtype": str(torch_dtype),
+        "device": str(dev),
+        "n_predict": int(n_predict),
+        "prompts": [{"prompt_id": pid, "text": txt} for pid, txt in prompts],
+        "prompt_token_ids": {pid: tids for pid, tids in tokenized_prompts},
+        "peft_off": peft_off,
+        "peft_on": peft_on,
+    }
+    index_path = out_dir / "peft_parity_captures.json"
+    index_path.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return index_path
+
+
+def verify_existing_adapter_gguf_parity(
+    *,
+    captures_index_path: Path,
+    adapter_name: str,
+    lora_gguf: Path,
+    plan: ResolvedTargetPlan,
+    rank: int,
+    alpha: float,
+    gguf_off: Mapping[str, Mapping[str, Any]],
+    gguf_on: Mapping[str, Mapping[str, Any]],
+    min_nonzero: float = 1e-3,
+    min_overlap: int = 32,
+    max_mae: float = 0.25,
+    min_corr: float = 0.90,
+    max_prompt_mae: float = 0.35,
+    min_prompt_corr: float = 0.85,
+    min_continuation_match_rate: float = 1.0,
+) -> dict[str, Any]:
+    """Compare saved PEFT off/on logprobs & greedy continuations against captured GGUF off/on outputs."""
+    captures_index_path = Path(captures_index_path).resolve()
+    captures_dir = captures_index_path.parent
+    index = json.loads(captures_index_path.read_text(encoding="utf-8"))
+    if adapter_name not in (index.get("peft_on") or {}):
+        raise ParityError(f"Adapter {adapter_name!r} missing from {captures_index_path}")
+
+    gguf_check = inspect_gguf_lora(Path(lora_gguf), plan=plan, expected_rank=rank, expected_alpha=alpha)
+    prompt_token_ids: dict[str, list[int]] = index["prompt_token_ids"]
+    peft_off = index["peft_off"]
+    peft_on = index["peft_on"][adapter_name]
+
+    peft_deltas: list[dict[str, Any]] = []
+    gguf_deltas: list[dict[str, Any]] = []
+    continuation_diffs: list[dict[str, Any]] = []
+    for prompt_id in sorted(prompt_token_ids.keys()):
+        off_lp = gguf_off[prompt_id]["top_logprobs"]
+        on_lp = gguf_on[prompt_id]["top_logprobs"]
+        common_tids = sorted(set(off_lp.keys()) & set(on_lp.keys()))
+        g_delta_map = {int(t): float(on_lp[t]) - float(off_lp[t]) for t in common_tids}
+
+        p_off_meta = peft_off[prompt_id]
+        p_on_meta = peft_on[prompt_id]
+        p_off_vals = _load_lprobs_f32(
+            captures_dir / p_off_meta["lprobs_file"], int(p_off_meta["vocab_size"]), p_off_meta.get("lprobs_sha256")
+        )
+        p_on_vals = _load_lprobs_f32(
+            captures_dir / p_on_meta["lprobs_file"], int(p_on_meta["vocab_size"]), p_on_meta.get("lprobs_sha256")
+        )
+        p_delta_map = {int(t): float(p_on_vals[int(t)] - p_off_vals[int(t)]) for t in common_tids}
+
+        peft_deltas.append({
+            "prompt_id": prompt_id,
+            "token_logprob_deltas": p_delta_map,
+            "top1_changed": int(p_on_meta["top1"]) != int(p_off_meta["top1"]),
+        })
+        gguf_deltas.append({
+            "prompt_id": prompt_id,
+            "token_logprob_deltas": g_delta_map,
+            "top1_changed": int(gguf_on[prompt_id]["top1_token_id"]) != int(gguf_off[prompt_id]["top1_token_id"]),
+        })
+        p_off_txt = str(p_off_meta["continuation"])
+        p_on_txt = str(p_on_meta["continuation"])
+        g_off_txt = str(gguf_off[prompt_id]["continuation"])
+        g_on_txt = str(gguf_on[prompt_id]["continuation"])
+        continuation_diffs.append({
+            "prompt_id": prompt_id,
+            "peft_off": p_off_txt,
+            "peft_on": p_on_txt,
+            "gguf_off": g_off_txt,
+            "gguf_on": g_on_txt,
+            "off_exact_match": p_off_txt == g_off_txt,
+            "on_exact_match": p_on_txt == g_on_txt,
+            "peft_changed": p_off_txt != p_on_txt,
+            "gguf_changed": g_off_txt != g_on_txt,
+        })
+
+    delta_check = validate_parity_deltas(
+        peft_deltas,
+        gguf_deltas,
+        min_nonzero=min_nonzero,
+        min_overlap=min_overlap,
+        max_mae=max_mae,
+        min_corr=min_corr,
+        max_prompt_mae=max_prompt_mae,
+        min_prompt_corr=min_prompt_corr,
+    )
+    continuation_check = validate_continuation_agreement(
+        continuation_diffs, min_match_rate=min_continuation_match_rate
+    )
+    return {
+        "ok": bool(gguf_check["ok"] and delta_check["ok"] and continuation_check["ok"]),
+        "adapter_name": adapter_name,
+        "lora_gguf": str(lora_gguf),
+        "lora_gguf_sha256": file_sha256(lora_gguf),
+        "gguf_check": gguf_check,
+        "delta_check": delta_check,
+        "continuation_check": continuation_check,
+        "continuation_diffs": continuation_diffs,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Model profiles, footprint accounting, and GGUF parity probes.")
     sub = parser.add_subparsers(dest="cmd", required=True)

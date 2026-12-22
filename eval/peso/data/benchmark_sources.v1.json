@@ -1,6 +1,7 @@
 {
   "benchmark_task_counts": {
-    "bigcodebench-stdlib": 290,
+    "bbh-algo": 373,
+    "bigcodebench-stdlib": 286,
     "frames": 65,
     "gsm8k": 300,
     "intercode-bash": 198,
@@ -8,13 +9,19 @@
     "mbpp-plus": 378,
     "swe-bench-lite": 75
   },
-  "certificate_sha256": "0afe925f6bdefa051d6913252d89f93966982d400266e64dabaf97fe9d4ebe4b",
+  "certificate_sha256": "6b81ce2ea18998e0d385e688e846f6adc69f93fdd99c3dce35e0366adaa35da1",
   "partition_group_counts_by_benchmark": {
+    "bbh-algo": {
+      "train_acceptance": 41,
+      "train_calibration": 37,
+      "train_dev": 33,
+      "train_fit": 262
+    },
     "bigcodebench-stdlib": {
       "train_acceptance": 27,
-      "train_calibration": 30,
+      "train_calibration": 29,
       "train_dev": 22,
-      "train_fit": 211
+      "train_fit": 208
     },
     "frames": {
       "train_acceptance": 7,
@@ -55,15 +62,40 @@
   },
   "schema_version": "peso-benchmark-sources-v1",
   "sources": {
+    "bbh-algo": {
+      "canonical_verified_by_subtask": {
+        "multistep_arithmetic_two": 123,
+        "word_sorting": 250
+      },
+      "canonical_verified_kept": 373,
+      "license": "MIT",
+      "parquet_sha256_by_subtask": {
+        "multistep_arithmetic_two": "9c7fd13fe41da2418240a4f9b8e53df7372eddd7d8b0b37144055244cf922b9b",
+        "word_sorting": "f5044f2e2b944f71aee803612b2905ad3a0c29aae6c8500a1176f1316ce540ae"
+      },
+      "raw_rows": 500,
+      "repo_id": "Joschka/big_bench_hard",
+      "revision": "76eaa8c29ad448752cd44201a1246618e2454cac",
+      "subtasks": [
+        [
+          "multistep_arithmetic_two",
+          "multistep_arithmetic_two/multistep_arithmetic_two-00000-of-00001.parquet"
+        ],
+        [
+          "word_sorting",
+          "word_sorting/word_sorting-00000-of-00001.parquet"
+        ]
+      ]
+    },
     "bigcodebench-stdlib": {
-      "canonical_verified_kept": 290,
+      "canonical_verified_kept": 286,
       "filename": "data/v0.1.4-00000-of-00001.parquet",
       "license": "Apache-2.0",
       "parquet_sha256": "d9a4965821c9507ebdfb551c288656b2d5fe553234f5183044333ca8a4018267",
       "raw_rows": 1140,
       "repo_id": "bigcode/bigcodebench",
       "revision": "b74c0d0bf70d2c0bc459be537895cca163007f1a",
-      "stdlib_candidates": 327
+      "stdlib_candidates": 324
     },
     "gsm8k": {
       "canonical_verified_kept": 300,
@@ -85,8 +117,9 @@
       "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077"
     }
   },
-  "total_tasks": 1385,
+  "total_tasks": 1754,
   "train_acceptance_independent_groups": {
+    "bbh-algo": 41,
     "bigcodebench-stdlib": 27,
     "frames": 7,
     "gsm8k": 26,
@@ -96,5 +129,5 @@
     "swe-bench-lite": 9
   },
   "train_pool_v1_sha256": "d5c85c7503bf17f5da57353406be0a43ed0f252a416c92aefbaeeaf9fc32bac3",
-  "train_pool_v2_sha256": "ddcb649e19893c4e8ea493542f94911f4656a5e043ad6a9aba37e1ca53338c2a"
+  "train_pool_v2_sha256": "8a63196d3ff5ee21589a753932da8b93eca1885a2fc964cdd0bcfb5cd489ec6d"
 }

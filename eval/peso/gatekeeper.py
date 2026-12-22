@@ -730,6 +730,8 @@ def run_2x2_matrix(
     base_adapter_id: str,
     candidate_adapter_id: str,
     replicate_id: int = 0,
+    timeout: int | None = None,
+    max_iterations: int | None = None,
     gguf_parity_ok: bool,
     activate_actor_fn: Callable[[str, str], None],
     server_check_fn: Callable[[str, str], bool],
@@ -769,6 +771,10 @@ def run_2x2_matrix(
                 "--exclude-quarantined", "true",
                 "--output-dir", str(cell_out),
             ]
+            if timeout is not None:
+                cmd.extend(["--timeout", str(timeout)])
+            if max_iterations is not None:
+                cmd.extend(["--max-iterations", str(max_iterations)])
             if inject_skill:
                 cmd.extend(["--eval-skill-version", target_skill_version, "--eval-skill-hash", target_skill_hash])
             else:

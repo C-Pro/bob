@@ -521,6 +521,48 @@ def grade_bigcodebench(task: dict, workspace: Path, stdout_output: str) -> dict:
         return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"BigCodeBench failed: {summary}"}
 
 
+def grade_bbh_algo(task: dict, workspace: Path, stdout_output: str) -> dict:
+    raw_gold = str(task.get("gold_answer") or "").strip()
+    subtask = str(task.get("subtask") or "").strip()
+    if not raw_gold:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_gold", "eval_details": "Missing gold_answer"}
+
+    text = stdout_output or ""
+    if "####" in text:
+        cand = text.rsplit("####", 1)[1]
+    else:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        cand = lines[-1] if lines else ""
+    if "\n" in cand.strip():
+        cand = cand.strip().splitlines()[0]
+    cand = cand.strip("`\"'., \t\r\n")
+
+    if subtask == "multistep_arithmetic_two":
+        try:
+            gold_int = int(raw_gold.replace(",", "").strip())
+        except ValueError:
+            return {"benchmark_reward": 0.0, "grading_status": "ungraded_bad_gold", "eval_details": f"Invalid gold integer: {raw_gold!r}"}
+        norm_cand = cand.replace(",", "").rstrip(".").strip()
+        if norm_cand.endswith(".0") and norm_cand[:-2].lstrip("-+").isdigit():
+            norm_cand = norm_cand[:-2]
+        m = re.fullmatch(r"[-+]?\d+", norm_cand)
+        if not m:
+            return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"No integer answer found (got {cand!r})"}
+        got_int = int(norm_cand)
+        passed = got_int == gold_int
+        details = f"Exact integer match: {got_int}" if passed else f"Expected {gold_int}, got {got_int}"
+        return {"benchmark_reward": 1.0 if passed else 0.0, "grading_status": "graded", "eval_details": details}
+
+    if subtask == "word_sorting":
+        norm_gold = " ".join(raw_gold.lower().split())
+        norm_cand = " ".join(cand.lower().split())
+        passed = bool(norm_cand) and norm_cand == norm_gold
+        details = f"Exact word sort match ({len(norm_gold.split())} words)" if passed else f"Expected {norm_gold!r}, got {norm_cand!r}"
+        return {"benchmark_reward": 1.0 if passed else 0.0, "grading_status": "graded", "eval_details": details}
+
+    return {"benchmark_reward": 0.0, "grading_status": "ungraded_unknown_subtask", "eval_details": f"Unknown bbh-algo subtask: {subtask!r}"}
+
+
 def grade_gsm8k(task: dict, workspace: Path, stdout_output: str) -> dict:
     from decimal import Decimal, InvalidOperation
 
@@ -566,6 +608,8 @@ def grade_task(task: dict, workspace: Path, stdout_output: str, base_sha: str = 
         return grade_bigcodebench(task, workspace, stdout_output)
     elif bmark == "gsm8k":
         return grade_gsm8k(task, workspace, stdout_output)
+    elif bmark == "bbh-algo":
+        return grade_bbh_algo(task, workspace, stdout_output)
     else:
         return {"benchmark_reward": 0.0, "grading_status": "unknown_benchmark", "eval_details": "Unknown benchmark"}
 
