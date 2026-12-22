@@ -18,3 +18,7 @@ reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on torch >= 2.1
 [[IgnoredVulns]]
 id = "GHSA-rrmf-rvhw-rf47"
 reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on torch >= 2.13.0); torch.jit.script is unused"
+
+[[IgnoredVulns]]
+id = "GHSA-p9cj-vqc4-6qf6"
+reason = "transformers 5.24.1 pinned for Step 1/Step 7 parity_report.json and uv.lock SHA-256 reproducibility; eval/peso never invokes transformers serve or exposes /load_model (upgrade tracked in BACKLOG.md [B-007])"

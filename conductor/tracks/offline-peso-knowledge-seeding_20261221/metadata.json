@@ -3,6 +3,6 @@
   "type": "feature",
   "status": "in_progress",
   "created_at": "2026-12-21T14:00:00Z",
-  "updated_at": "2026-12-21T14:00:00Z",
-  "description": "Roadmap Phase 6: Low-resource, single-device offline shared-path PESO continual LoRA consolidation and verified skill-guided knowledge seeding pipeline (eval/peso/), with GGUF parity preflight, narrow Go --eval-skill-version prompt injection, immutable Phase 7 adapter manifest, and two-cycle continual gatekeeper."
+  "updated_at": "2026-12-22T00:39:00Z",
+  "description": "Roadmap Phase 6: Low-resource, single-device offline shared-path PESO continual LoRA consolidation and verified skill-guided knowledge seeding pipeline (eval/peso/). Engineering pipeline, exports, seals, and bounded historical-rescue ablations shipped with honest INCONCLUSIVE gate (eval/peso/RESULTS.md); external SafeInstruct/golden replay freeze ([B-006]) and live two-skill 2x2 promotion gate ([B-004], [B-005]) remain open."
 }

@@ -48,6 +48,6 @@
 
 ---
 
-- [~] **Track: Roadmap Phase 6 — Offline Shared-Path PESO & Knowledge Seeding Pipeline** (`offline-peso-knowledge-seeding_20261221`) - [Plan](tracks/offline-peso-knowledge-seeding_20261221/plan.md) | [Spec](tracks/offline-peso-knowledge-seeding_20261221/spec.md)
+- [~] **Track: Roadmap Phase 6 — Offline Shared-Path PESO & Knowledge Seeding Pipeline** (`offline-peso-knowledge-seeding_20261221`) - [Plan](tracks/offline-peso-knowledge-seeding_20261221/plan.md) | [Spec](tracks/offline-peso-knowledge-seeding_20261221/spec.md) | [Results](../eval/peso/RESULTS.md) *(pipeline & bounded historical-rescue ablation shipped, gate `INCONCLUSIVE`; `[B-004]`–`[B-006]` open for promotable two-skill `2×2` run)*
 - [~] **Track: Phase 4 — Unified 0.8B Multimodal Decision & Embedding Model (`bob-s1`, dev codename `Jev`)**
 *Link: [./tracks/jev-multimodal-decision-embedder_20261114/](./tracks/jev-multimodal-decision-embedder_20261114/) (Steps 1–2 complete; Steps 3–5 shipped in `bob-s1-go-integration_20261119`; Step 6 `llama.cpp` fork deferred per `bob-s1-go-integration_20261119/spec.md`)*

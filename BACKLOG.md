@@ -18,6 +18,31 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Collect balanced `train_pool`-only `loop_guard` teacher windows for web-search / research (`frames`) trajectories and re-evaluate per-domain `train_calibration` → `train_acceptance` transfer (strictly zero held-out reads per [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)).
   2. Tighten `repeated_observation` semantic trigger / per-tool scoping in [`internal/fsm/loop_guard.go`](internal/fsm/loop_guard.go) so non-shell web-research loops do not over-trigger under `enforce` mode before reconsidering `enforce` as default.
 
+### `[B-004]` Per-Turn Token Usage Telemetry (`prompt-token-telemetry`)
+- **Context:** During **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** ([`eval/peso/RESULTS.md`](eval/peso/RESULTS.md)), real `eval/harness/runner.py` rollouts (e.g., `phase5_smoke_4/ic_*.json`) do not emit per-turn `prompt_tokens` / `completion_tokens` in `llm_response` trajectory payloads. Because [`eval/peso/gatekeeper.py`](eval/peso/gatekeeper.py) enforces strict complete `prompt_tokens` coverage across every `llm_response` event and graded `B1`/`C0` pair, real `2×2` skill-transfer evaluations honestly return `INCONCLUSIVE` until token usage is recorded end-to-end.
+- **Concrete Deliverables:**
+  1. Propagate provider/server `usage.prompt_tokens` and `usage.completion_tokens` (and total tokens) from `internal/llm` response structs into `internal/trajectory` `llm_response` event payloads.
+  2. Surface completeness flags and per-turn token counts through `eval/harness/runner.py` so `eval/peso/gatekeeper.py::load_2x2_gate_rows_from_rollout_dirs` computes verified prompt-token savings without returning `INCONCLUSIVE`.
+
+### `[B-005]` Provenance-Certified `train_acceptance` Cohort Expansion (`acceptance-cohort-expansion`)
+- **Context:** Phase 6 `train_acceptance` preflight ([`eval/peso/RESULTS.md`](eval/peso/RESULTS.md#2-train_acceptance-cohort-preflight-zero-held-out-access)) found only **`39`** unique non-quarantined groups in `eval/tasks/train/train_pool.json` (`intercode-bash: 18`, `swe-bench-lite: 9`, `frames: 7`, `intercode-ctf: 5`), below the `>= 20` independent groups per skill required for a promotable two-cycle (`Skill A -> Skill B`) acceptance gate.
+- **Concrete Deliverables:**
+  1. Curate and certify at least `>= 40` additional `train_acceptance` groups (strictly zero overlap with `eval/tasks/heldout/*` per [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)) to provide two disjoint `>= 20`-group skill cohorts plus general retention coverage.
+  2. Re-run `eval/peso/gatekeeper.py` preflight and a full paired `2×2` (`B0`/`B1`/`C0`/`C1`) evaluation against a real local `adapter.gguf`.
+
+### `[B-006]` External `SafeInstruct` Severe-Harm Subset & Certified `train_fit` Golden Replay Freeze (`safeinstruct-replay-freeze`)
+- **Context:** Phase 6 Step 4 (`tokenization-masking-and-replay`) shipped curated local Apache-2.0 seed anchors in [`eval/peso/data/replay_anchors.v1.json`](eval/peso/data/replay_anchors.v1.json) (`14` items, `source_status="curated_local_seed_anchors"`, `external_safeinstruct_pin=null`) and `5` strictly disjoint evaluation probes in [`eval/peso/data/eval_safety_compliance_probes.v1.json`](eval/peso/data/eval_safety_compliance_probes.v1.json). Step 7 (`controlled-experiments-and-decision`) used those seed anchors for the bounded historical-rescue ablation and deferred external dataset curation.
+- **Concrete Deliverables:**
+  1. Curate, license-verify, revision-pin, and SHA-256-pin an external severe-harm-filtered `SafeInstruct` refusal subset (excluding broad dual-use security refusals) paired with expanded benign dual-use security-analysis compliance examples.
+  2. Freeze certified `train_fit` `golden_replay` trajectories (excluding `train_acceptance` and all held-out tasks), verify strict disjointness against `eval_safety_compliance_probes.v1.json`, and expand the safety/compliance probe suite beyond the current `n=5` sanity stratum.
+
+### `[B-007]` Upgrade `transformers >= 5.25.0` across `eval/peso` and `services/bob_s1` (`transformers-5.25-upgrade`)
+- **Context:** Advisory `GHSA-p9cj-vqc4-6qf6` (CVE-2026-145808, CVSS 8.7: unauthenticated arbitrary model loading in `transformers serve` `/load_model` and `/v1/audio/transcriptions`) was published on 2026-12-22 affecting `eval/peso/uv.lock` (`transformers 5.24.1`) and `services/bob_s1/uv.lock` (`transformers 5.13.0`). Neither package invokes `transformers serve` or exposes those endpoints, so narrow temporary ignores were added to [`eval/peso/osv-scanner.toml`](eval/peso/osv-scanner.toml) and [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml) to preserve pinned `uv.lock` SHA-256 and Step 1 / `bob-s1` parity fixtures.
+- **Concrete Deliverables:**
+  1. Upgrade `transformers` to `>= 5.25.0` in `eval/peso/uv.lock` and `services/bob_s1/uv.lock` (preserving `torch==2.9.1+rocm6.4`).
+  2. Re-verify Step 1 PEFT→GGUF→`llama-server --lora` parity report and `services/bob_s1` real-checkpoint parity tests, then remove the `GHSA-p9cj-vqc4-6qf6` ignore entries from both `osv-scanner.toml` files.
+  3. Once a patched `pillow` release ships for `GHSA-rr9w-vmjp-9cg9` (`ImageMath` `INT32_MIN / -1` crash; unused in `services/bob_s1`), upgrade `pillow` in `services/bob_s1/uv.lock` and remove the temporary ignore in [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml).
+
 ## Evaluation runtime follow-ups
 
 - **Skill activation on short and research tasks.** Use training tasks to measure whether richer catalog descriptions and workflow triggers improve skill loading. Baseline `train_acceptance` telemetry shows low activation on short tasks (`0/7` on FRAMES in both arms; `1/18` Control and `3/18` Pressure-Only on InterCode-Bash, `0` duplicate loads) and `ic_bash_fs2_033` failed in both arms because Bob edited the file without echoing the transformed text in its final reply. Verify that any revised shell skill describes grading of Bob's final reply. Keep the held-out task and grader contracts fixed during the comparison.

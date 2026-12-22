@@ -88,14 +88,14 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
 - [x] Exit condition: Manifest schema, export verification, and gatekeeper unit tests green
 
 ## Step 7 (`controlled-experiments-and-decision`): Matched-Budget Ablations, Sequential Consolidation & Phase 7 Handoff
-- [ ] Run `train_acceptance` cohort preflight; if insufficient independent groups exist, either add provenance-certified skill verification fixtures or document `INCONCLUSIVE` status up front
-- [ ] Freeze Step 7 replay mixture: ingest and pin external severe-harm-filtered `SafeInstruct` subset (license, revision, SHA-256, disjointness check vs. `eval_safety_compliance_probes.v1.json`) plus certified `train_fit` `golden_replay` trajectories (replacing the Step 4 curated local seed anchor placeholder)
-- [ ] Execute matched-budget experiment matrix on certified splits (following sequential single-device lifecycle):
-  - [ ] Frozen accepted baseline (`B0` / `B1`)
-  - [ ] Masked self-rollout SFT
-  - [ ] Masked self-rollout SFT + replay/safety anchors
-  - [ ] Masked self-rollout SFT + replay/safety anchors + PESO (with `train_dev` LR / `λ` selection)
-  - [ ] Optional: budgeted single-backbone self-distillation and/or effective-rank regularizer ablation
-- [ ] Execute two-cycle sequential skill consolidation (`Skill A -> Skill B`) and evaluate full retention/safety/transfer gates against both frozen base and Cycle A predecessor
-- [ ] Publish final report (paired wins/losses, confidence intervals, ungraded coverage, effective rank & drift curves, peak memory, throughput, adapter size) and explicit `ACCEPT` / `REJECT` / `INCONCLUSIVE` decision (leaving prior accepted adapter untouched on reject/inconclusive)
-- [ ] Update `ROADMAP.md` and document clean handoff contract to **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle)**
+- [x] Run `train_acceptance` cohort preflight; if insufficient independent groups exist, either add provenance-certified skill verification fixtures or document `INCONCLUSIVE` status up front (recorded `39` unique groups: `intercode-bash=18`, `swe-bench-lite=9`, `frames=7`, `intercode-ctf=5` → upfront `INCONCLUSIVE`; expansion queued in `BACKLOG.md` `[B-005]`)
+- [ ] Freeze Step 7 replay mixture: ingest and pin external severe-harm-filtered `SafeInstruct` subset plus certified `train_fit` `golden_replay` trajectories (deferred to `BACKLOG.md` `[B-006]` — bounded Step 7 experiment used Step 4's pinned curated local Apache-2.0 seed anchors at exact consumed token fractions `7.68%` Cycle A / `7.41%` Cycle B)
+- [x] Execute matched-budget experiment matrix on certified splits (following sequential single-device subprocess lifecycle via `eval/peso/run_experiments.py` → `step7_experiments_v3/export_eval_v3/`):
+  - [x] Frozen accepted baseline (`base`: `dev_A=1.2826`, `dev_B=0.9939`, `eval_probes=3.2555`)
+  - [x] Masked SFT baseline (`cycle_a_sft`: `dev_A=1.2687`)
+  - [x] Masked SFT + replay/safety anchors (`cycle_a_sft_replay`: `dev_A=1.2711`)
+  - [x] Masked SFT + replay/safety anchors + PESO with `train_dev`-only `λ` selection (`cycle_a_peso_lam2` `dev_A=1.2698` selected over `cycle_a_peso_lam5` `dev_A=1.2707`)
+  - [x] Optional: budgeted single-backbone self-distillation and/or effective-rank regularizer ablation (implemented & unit-tested in Step 5; omitted from bounded Step 7 historical-rescue sweep)
+- [ ] Execute two-cycle sequential skill consolidation (`Skill A -> Skill B`) and evaluate full live paired `2×2` retention/safety/transfer gates against both frozen base and Cycle A predecessor (**partial:** executed two-cycle `Cycle A -> Cycle B` historical-rescue `intercode-bash` ablation with sealed Cycle A→B lineage and live Vulkan `/v1/models` + `/lora-adapters` `n=5` safety smoke probes; full live two-skill paired `2×2` evaluation remains blocked on `[B-004]` and `[B-005]`)
+- [x] Publish final report ([`eval/peso/RESULTS.md`](../../../eval/peso/RESULTS.md)) with explicit **`INCONCLUSIVE`** decision (leaving prior accepted adapter untouched, zero `heldout_100` reads, both Cycle A and Cycle B manifests sealed with `.sha256` and verified `ok=true`)
+- [x] Update `ROADMAP.md` and document clean handoff contract to **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle)**

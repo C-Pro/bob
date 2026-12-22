@@ -20,7 +20,7 @@ updates—before consolidating recurring patterns into model weights.
 | [DONE] Phase 3      Evaluation Dataset & Deterministic CLI Gatekeeper Harness     |
 | [DONE] Phase 4      Lightweight Local Control-Plane / Decision Model (Fast/Slow)  |
 | [DONE] Phase 5      Local Open-Weights Actor Backend & Tiered Model Router        |
-| [NEXT] Phase 6      Offline Shared-Path PESO & Knowledge Seeding Pipeline         |
+| [PART] Phase 6      Offline Shared-Path PESO & Knowledge Seeding Pipeline         |
 | [NEXT] Phase 7      SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle        |
 | [NEXT] Phase 8      Sleep-Inspired Sandbox "Dreaming" & Synthetic Rehearsal       |
 +-----------------------------------------------------------------------------------+
@@ -372,9 +372,9 @@ three-tier routing and record the selected tier in `internal/trajectory`:
 
 ---
 
-## Phase 6: Offline Shared-Path PESO & Knowledge Seeding Pipeline
+## Phase 6: Offline Shared-Path PESO & Knowledge Seeding Pipeline [PIPELINE SHIPPED — GATE INCONCLUSIVE]
 
-> **Active Implementation Track:** Planned in Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) (`eval/peso/`, low-resource single-device pipeline).
+> **Implementation Spec & Results:** Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) ([plan](conductor/tracks/offline-peso-knowledge-seeding_20261221/plan.md), [results](eval/peso/RESULTS.md)). Full single-device pipeline (`eval/peso/`), narrow Go `--eval-skill-version` hook, paired `B0`/`B1` collector, template masking & seed anchors, exact per-matrix PESO trainer, immutable `adapter_manifest.v1.json` exporter, and offline `2×2` gatekeeper are implemented and verified end-to-end on `compact_dense_qwen2_5_1_5b` (`Qwen/Qwen2.5-1.5B-Instruct`, isolated ROCm 6.4 subprocess → GGUF → Vulkan `llama-server --lora` with `/v1/models` + `/lora-adapters` verification). Promotion decision is honestly recorded as **`INCONCLUSIVE`** (prior accepted actor untouched, zero `heldout_100` reads, unmeasured gate fields preserved as `null`). External `SafeInstruct`/golden replay freeze and a promotable live two-skill `2×2` acceptance run remain open in [`BACKLOG.md`](BACKLOG.md): **`[B-004]` (`prompt-token-telemetry`)**, **`[B-005]` (`acceptance-cohort-expansion`: `39` unique `train_acceptance` groups vs `>= 20` per skill)**, and **`[B-006]` (`safeinstruct-replay-freeze`)**. Phase 7 consumes the sealed immutable `adapter_manifest.v1.json` + `.sha256` contract (`eval/peso/schemas/adapter_manifest.v1.json`) with all mutable lifecycle/slot/rollback state strictly external.
 
 Scale the slow neocortical consolidation pipeline proven on the Phase 4 decision
 model to the primary local actor as a reproducible, resource-bounded single-device
@@ -663,10 +663,10 @@ To prevent iterative self-improvement collapse from noisy synthetic data:
 
 ## Immediate Next Steps
 
-Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, and **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**.
+Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, and **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**. **Phase 6 (`offline-peso-knowledge-seeding_20261221`, [`eval/peso/RESULTS.md`](eval/peso/RESULTS.md))** has its full engineering pipeline shipped and verified end-to-end with an honest **`INCONCLUSIVE`** promotion gate.
 
-1. **Phase 6 — Offline Shared-Path PESO & Knowledge Seeding ([`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md)):** Start with Step 1 (`feasibility-and-compatibility`) — scaffold `eval/peso/`, carry over Phase 5's live `smoke_4.json` latency/memory baseline capture from [`eval/LOCAL_SERVING.md`](eval/LOCAL_SERVING.md#L152-L156), run nonzero PEFT→GGUF→`llama-server --lora` delta parity probes, and verify single-device forward/backward/optimizer feasibility before dataset collection and two-cycle PESO consolidation.
-2. **Phase 7 — SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle:** Consume Phase 6's immutable `adapter_manifest.v1.json` (PEFT + GGUF + evaluation reports) to automate `SafeMERGE` recovery, modular multi-slot unmasking, mutable lifecycle/rollback registry management, and zero-downtime `/v1/load_lora_adapter` hot-reload.
+1. **Backlog prerequisites for a promotable Phase 6→7 `PASS` gate ([`BACKLOG.md`](BACKLOG.md)):** Close **`[B-004]` (`prompt-token-telemetry`)**, **`[B-005]` (`acceptance-cohort-expansion`)**, and **`[B-006]` (`safeinstruct-replay-freeze`)** before re-running a live paired `2×2` skill-transfer acceptance run.
+2. **Phase 7 — SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle:** Consume Phase 6's sealed immutable `adapter_manifest.v1.json` + `.sha256` (8 required groups, PEFT + verified GGUF artifacts, externalized mutable lifecycle/rollback registry) to automate `SafeMERGE` recovery, modular multi-slot unmasking, and zero-downtime `/v1/load_lora_adapter` hot-reload.
 
 ---
 

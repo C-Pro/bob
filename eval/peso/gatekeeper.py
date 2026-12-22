@@ -197,7 +197,7 @@ def _aggregate_by_group(
     agg: dict[str, dict[str, Any]] = {}
     for gid, items in sorted(by_group.items()):
         sig_set: set[tuple[str, str, str, str]] = set()
-        task_seeds: list[tuple[str, int]] = []
+        task_replicates: list[tuple[str, int]] = []
         for x in items:
             g_ver = str(x.get("grader_version") or "").strip()
             sbx = str(x.get("sandbox_fixture") or "").strip()
@@ -212,7 +212,7 @@ def _aggregate_by_group(
             if type(rep_id) is not int:
                 errors.append(f"{cell_name}:{gid}:invalid_replicate_id")
                 rep_id = -1
-            task_seeds.append((str(x.get("task_id") or ""), rep_id))
+            task_replicates.append((str(x.get("task_id") or ""), rep_id))
         if len(sig_set) > 1:
             errors.append(f"{cell_name}:{gid}:inconsistent_eval_signature")
 
@@ -238,7 +238,7 @@ def _aggregate_by_group(
             "success": success_rate,
             "mean_prompt_tokens": (sum(prompt_tokens) / len(prompt_tokens)) if (pt_valid and prompt_tokens) else None,
             "signature": next(iter(sig_set)),
-            "task_seeds": sorted(task_seeds),
+            "task_replicates": sorted(task_replicates),
             "rows": items,
         }
     return agg, errors
@@ -312,9 +312,9 @@ def evaluate_skill_transfer_2x2(
         sigs = {aggs[c][gid]["signature"] for c in cells}
         if len(sigs) > 1:
             sig_errors.append(f"cross_cell_signature_mismatch:{gid}")
-        ts_sets = {tuple(aggs[c][gid]["task_seeds"]) for c in cells}
+        ts_sets = {tuple(aggs[c][gid]["task_replicates"]) for c in cells}
         if len(ts_sets) > 1:
-            sig_errors.append(f"cross_cell_task_seed_mismatch:{gid}")
+            sig_errors.append(f"cross_cell_task_replicate_mismatch:{gid}")
 
     total_groups = len(common_groups)
     graded_groups = [
