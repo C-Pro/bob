@@ -1,15 +1,17 @@
 {
   "benchmark_task_counts": {
     "bbh-algo": 373,
-    "bigcodebench-stdlib": 286,
+    "bigcodebench-stdlib": 290,
+    "cruxeval-output": 578,
     "frames": 65,
     "gsm8k": 300,
     "intercode-bash": 198,
     "intercode-ctf": 79,
     "mbpp-plus": 378,
-    "swe-bench-lite": 75
+    "swe-bench-lite": 75,
+    "workspace-audit-sop": 350
   },
-  "certificate_sha256": "6b81ce2ea18998e0d385e688e846f6adc69f93fdd99c3dce35e0366adaa35da1",
+  "certificate_sha256": "5eabba07be721980055ea605515be969f3727cd7df5326e2f6f09aab7b74256b",
   "partition_group_counts_by_benchmark": {
     "bbh-algo": {
       "train_acceptance": 41,
@@ -19,9 +21,15 @@
     },
     "bigcodebench-stdlib": {
       "train_acceptance": 27,
-      "train_calibration": 29,
+      "train_calibration": 30,
       "train_dev": 22,
-      "train_fit": 208
+      "train_fit": 211
+    },
+    "cruxeval-output": {
+      "train_acceptance": 53,
+      "train_calibration": 55,
+      "train_dev": 54,
+      "train_fit": 416
     },
     "frames": {
       "train_acceptance": 7,
@@ -58,6 +66,12 @@
       "train_calibration": 9,
       "train_dev": 12,
       "train_fit": 45
+    },
+    "workspace-audit-sop": {
+      "train_acceptance": 38,
+      "train_calibration": 25,
+      "train_dev": 35,
+      "train_fit": 252
     }
   },
   "schema_version": "peso-benchmark-sources-v1",
@@ -88,14 +102,23 @@
       ]
     },
     "bigcodebench-stdlib": {
-      "canonical_verified_kept": 286,
+      "canonical_verified_kept": 290,
       "filename": "data/v0.1.4-00000-of-00001.parquet",
       "license": "Apache-2.0",
       "parquet_sha256": "d9a4965821c9507ebdfb551c288656b2d5fe553234f5183044333ca8a4018267",
       "raw_rows": 1140,
       "repo_id": "bigcode/bigcodebench",
       "revision": "b74c0d0bf70d2c0bc459be537895cca163007f1a",
-      "stdlib_candidates": 324
+      "stdlib_candidates": 327
+    },
+    "cruxeval-output": {
+      "canonical_verified_kept": 578,
+      "filename": "test.jsonl",
+      "jsonl_sha256": "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
+      "license": "MIT",
+      "raw_rows": 800,
+      "repo_id": "cruxeval-org/cruxeval",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f"
     },
     "gsm8k": {
       "canonical_verified_kept": 300,
@@ -115,19 +138,31 @@
       "raw_rows": 378,
       "repo_id": "evalplus/mbppplus",
       "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077"
+    },
+    "workspace-audit-sop": {
+      "canonical_verified_kept": 350,
+      "filename": "test.jsonl",
+      "jsonl_sha256": "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
+      "license": "MIT",
+      "raw_rows": 800,
+      "repo_id": "cruxeval-org/cruxeval",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+      "target_count": 350
     }
   },
-  "total_tasks": 1754,
+  "total_tasks": 2686,
   "train_acceptance_independent_groups": {
     "bbh-algo": 41,
     "bigcodebench-stdlib": 27,
+    "cruxeval-output": 53,
     "frames": 7,
     "gsm8k": 26,
     "intercode-bash": 18,
     "intercode-ctf": 5,
     "mbpp-plus": 37,
-    "swe-bench-lite": 9
+    "swe-bench-lite": 9,
+    "workspace-audit-sop": 38
   },
   "train_pool_v1_sha256": "d5c85c7503bf17f5da57353406be0a43ed0f252a416c92aefbaeeaf9fc32bac3",
-  "train_pool_v2_sha256": "8a63196d3ff5ee21589a753932da8b93eca1885a2fc964cdd0bcfb5cd489ec6d"
+  "train_pool_v2_sha256": "2ad18e2b19860c75e62b4a3bc1acd0010f9847e814b6f63c54f86df4d9b904e0"
 }

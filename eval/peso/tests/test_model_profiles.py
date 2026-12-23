@@ -132,6 +132,13 @@ class TestModelProfiles(unittest.TestCase):
         self.assertEqual(len(plan_exp.target_modules), 14)
         self.assertIn("model.layers.1.mlp.gate_proj", plan_exp.target_modules)
 
+        profile_7b = load_profile("compact_dense_qwen2_5_7b")
+        self.assertEqual(profile_7b["profile_id"], "compact_dense_qwen2_5_7b")
+        self.assertEqual(profile_7b["hf_model_id"], "Qwen/Qwen2.5-7B-Instruct")
+        cfg_7b = {"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "num_hidden_layers": 2, "hidden_size": 3584}
+        plan_7b = resolve_target_modules(profile_7b, cfg_7b, _qwen2_shapes(2, h=3584, kv=512, inter=18944), stage="initial")
+        self.assertEqual(len(plan_7b.target_modules), 8)
+
     def test_gemma3_model_language_model_and_legacy_prefixes(self) -> None:
         cfg = {
             "architectures": ["Gemma3ForConditionalGeneration"],
@@ -497,6 +504,20 @@ class TestModelProfiles(unittest.TestCase):
                 gguf_on=gguf_on_bad,
             )
             self.assertFalse(rep_bad["ok"])
+
+    def test_build_chat_parity_prompts_uses_chat_template(self) -> None:
+        from eval.peso.model_profiles import build_chat_parity_prompts
+
+        class _FakeTok:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+                assert tokenize is False and add_generation_prompt is True
+                return f"<sys>{msgs[0]['content']}</sys><usr>{msgs[1]['content']}</usr><asst>"
+
+        prompts = build_chat_parity_prompts(_FakeTok())
+        self.assertEqual(len(prompts), 4)
+        ids = [pid for pid, _ in prompts]
+        self.assertEqual(ids, ["c1_wsort", "c2_audit", "c3_math", "c4_shell"])
+        self.assertTrue(all(txt.startswith("<sys>") and txt.endswith("<asst>") for _, txt in prompts))
 
 
 if __name__ == "__main__":

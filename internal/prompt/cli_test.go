@@ -214,6 +214,7 @@ func TestRenderCLI(t *testing.T) {
 		}
 		withSkill := RenderCLI(withSkillCtx)
 		assert.Contains(t, withSkill, "- execute: Runs a shell command")
+		assert.NotContains(t, withSkill, "Active Skills Catalog")
 		assert.Contains(t, withSkill, "Active Skill Instructions (bash_helper [skill_abc@2]):")
 		assert.Contains(t, withSkill, "Step 1: Inspect files before editing.\nStep 2: Verify exit code.")
 		assert.Equal(t, withoutSkill, RenderCLIWithoutEvalSkill(withSkillCtx))

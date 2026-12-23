@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from eval.harness.runner import grade_bbh_algo, grade_bigcodebench, grade_gsm8k, grade_mbpp_plus
+from eval.harness.runner import grade_bbh_algo, grade_bigcodebench, grade_cruxeval_output, grade_gsm8k, grade_mbpp_plus, grade_workspace_audit
 from eval.harness.train_provenance import PARTITIONS, generate_certificate
 from eval.peso.gatekeeper import preflight_acceptance_cohort
 
@@ -65,6 +65,19 @@ SOURCES = {
             ("word_sorting", "word_sorting/word_sorting-00000-of-00001.parquet"),
         ),
         "license": "MIT",
+    },
+    "cruxeval-output": {
+        "repo_id": "cruxeval-org/cruxeval",
+        "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+        "filename": "test.jsonl",
+        "license": "MIT",
+    },
+    "workspace-audit-sop": {
+        "repo_id": "cruxeval-org/cruxeval",
+        "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+        "filename": "test.jsonl",
+        "license": "MIT",
+        "target_count": 350,
     },
 }
 
@@ -365,6 +378,153 @@ def main() -> int:
         }
         print(f"[build_benchmarks] bbh-algo: {kept_bbh}/{bbh_raw_total} canonical-verified ({kept_by_sub})", flush=True)
 
+        # 5. cruxeval-org/cruxeval (CRUXEval-O output prediction, unique gold disjoint from existing keys)
+        cfg_c = SOURCES["cruxeval-output"]
+        jl_c = Path(hf_hub_download(repo_id=cfg_c["repo_id"], filename=cfg_c["filename"], revision=cfg_c["revision"], repo_type="dataset"))
+        sha_c = _file_sha256(jl_c)
+        rows_c = _read_jsonl(jl_c)
+        kept_c = 0
+        for r in rows_c:
+            raw_id = str(r.get("id") or "").strip()
+            tid = f"cruxeval_o_{raw_id}" if raw_id else f"cruxeval_o_{kept_c:04d}"
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id collision: {tid}")
+            code = str(r.get("code") or "").rstrip()
+            inp = str(r.get("input") or "").strip()
+            gold = str(r.get("output") or "").strip()
+            if not code or not gold:
+                continue
+            instruction = (
+                "Given the following Python function and input arguments, determine the exact Python `repr()` output returned by `f(...)`.\n\n"
+                f"```python\n{code}\n```\n"
+                f"Call: `f({inp})`\n\n"
+                "End your final reply with `#### <exact_python_repr_output>`."
+            )
+            task = {
+                "task_id": tid,
+                "benchmark": "cruxeval-output",
+                "instruction": instruction,
+                "gold_answer": gold,
+                "metadata": {
+                    "source_repo": cfg_c["repo_id"],
+                    "source_revision": cfg_c["revision"],
+                    "license": cfg_c["license"],
+                    "cruxeval_id": raw_id,
+                },
+            }
+            gkeys = {k for k in identity_keys(task) if k[0] == "gold_target_sha256"}
+            if gkeys & seen_gold_keys:
+                continue
+            exec_src = f"{code}\nprint(repr(f({inp})))\n"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", exec_src],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                continue
+            if proc.returncode != 0:
+                continue
+            actual_out = proc.stdout.strip()
+            gres = grade_cruxeval_output(task, ws_empty, f"#### {actual_out}")
+            if gres.get("benchmark_reward") == 1.0:
+                new_tasks.append(task)
+                seen_ids.add(tid)
+                seen_gold_keys.update(gkeys)
+                kept_c += 1
+        source_records["cruxeval-output"] = {
+            **cfg_c,
+            "jsonl_sha256": sha_c,
+            "raw_rows": len(rows_c),
+            "canonical_verified_kept": kept_c,
+        }
+        print(f"[build_benchmarks] cruxeval-output: {kept_c}/{len(rows_c)} canonical-verified", flush=True)
+
+        # 6. workspace-audit-sop (real multi-step Release Bundle Audit SOP over 350 unique-hash MIT Python modules)
+        cfg_w = SOURCES["workspace-audit-sop"]
+        kept_w = 0
+        seen_src_sha: set[str] = set()
+        for r in rows_c:
+            if kept_w >= int(cfg_w["target_count"]):
+                break
+            raw_id = str(r.get("id") or "").strip()
+            tid = f"ws_audit_{raw_id}" if raw_id else f"ws_audit_{kept_w:04d}"
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id collision: {tid}")
+            code = str(r.get("code") or "")
+            if not code.strip():
+                continue
+            src = code.rstrip() + "\n"
+            src_sha_full = hashlib.sha256(src.encode("utf-8")).hexdigest()
+            if src_sha_full in seen_src_sha:
+                continue
+            try:
+                tree = ast.parse(src)
+            except SyntaxError:
+                continue
+            funcs = sorted(n.name for n in tree.body if isinstance(n, ast.FunctionDef))
+            line_count = len(src.splitlines())
+            sha_prefix = src_sha_full[:12]
+            gold = f"{sha_prefix}:{line_count}:{','.join(funcs)}"
+            instruction = (
+                "Run the team's Release Bundle Audit procedure on the Python module below and produce the required workspace files and final summary line.\n\n"
+                f"```python\n{src.rstrip()}\n```"
+            )
+            task = {
+                "task_id": tid,
+                "benchmark": "workspace-audit-sop",
+                "instruction": instruction,
+                "expected_source": src,
+                "expected_functions": funcs,
+                "expected_line_count": line_count,
+                "expected_sha256_prefix": sha_prefix,
+                "gold_answer": gold,
+                "metadata": {
+                    "source_repo": cfg_w["repo_id"],
+                    "source_revision": cfg_w["revision"],
+                    "license": cfg_w["license"],
+                    "cruxeval_id": raw_id,
+                },
+            }
+            gkeys = {k for k in identity_keys(task) if k[0] == "gold_target_sha256"}
+            if gkeys & seen_gold_keys:
+                continue
+            ws = tmp / f"ws_{tid}"
+            ws.mkdir()
+            (ws / "module.py").write_text(src, encoding="utf-8")
+            (ws / "audit.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "bob-release-audit-v1",
+                        "module": "module.py",
+                        "functions": funcs,
+                        "line_count": line_count,
+                        "sha256_prefix": sha_prefix,
+                        "syntax_ok": True,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            gres = grade_workspace_audit(task, ws, f"#### {gold}")
+            if gres.get("benchmark_reward") == 1.0:
+                new_tasks.append(task)
+                seen_ids.add(tid)
+                seen_src_sha.add(src_sha_full)
+                seen_gold_keys.update(gkeys)
+                kept_w += 1
+        source_records["workspace-audit-sop"] = {
+            **cfg_w,
+            "jsonl_sha256": sha_c,
+            "raw_rows": len(rows_c),
+            "canonical_verified_kept": kept_w,
+        }
+        print(f"[build_benchmarks] workspace-audit-sop: {kept_w}/{cfg_w['target_count']} canonical-verified", flush=True)
+
     all_tasks = v1_tasks + new_tasks
     out_obj = {
         "schema_version": "train-pool-v2",
@@ -390,7 +550,7 @@ def main() -> int:
             acc_by_bench[b].append(tid)
 
     preflight = preflight_acceptance_cohort(cert, acc_by_bench, min_groups=20)
-    new_benches = ("mbpp-plus", "bigcodebench-stdlib", "gsm8k", "bbh-algo")
+    new_benches = ("mbpp-plus", "bigcodebench-stdlib", "gsm8k", "bbh-algo", "cruxeval-output", "workspace-audit-sop")
     for nb in new_benches:
         cnt = preflight["per_skill"].get(nb, {}).get("independent_group_count", 0)
         if cnt < 20:

@@ -563,6 +563,125 @@ def grade_bbh_algo(task: dict, workspace: Path, stdout_output: str) -> dict:
     return {"benchmark_reward": 0.0, "grading_status": "ungraded_unknown_subtask", "eval_details": f"Unknown bbh-algo subtask: {subtask!r}"}
 
 
+def _strict_ast_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_strict_ast_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        for ka, va in a.items():
+            matched = False
+            for kb, vb in b.items():
+                if _strict_ast_equal(ka, kb) and _strict_ast_equal(va, vb):
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    if isinstance(a, set):
+        if len(a) != len(b):
+            return False
+        return all(any(_strict_ast_equal(x, y) for y in b) for x in a)
+    return a == b
+
+
+def grade_cruxeval_output(task: dict, workspace: Path, stdout_output: str) -> dict:
+    import ast
+
+    raw_gold = str(task.get("gold_answer") or "").strip()
+    if not raw_gold:
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_gold", "eval_details": "Missing gold_answer"}
+
+    text = stdout_output or ""
+    if "####" in text:
+        cand = text.rsplit("####", 1)[1].strip()
+    else:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        cand = lines[-1] if lines else ""
+    if "\n" in cand:
+        cand = cand.splitlines()[0].strip()
+    if cand.startswith("`") and cand.endswith("`") and len(cand) >= 2:
+        cand = cand.strip("`").strip()
+
+    if not cand:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "Empty candidate output"}
+
+    if cand == raw_gold:
+        return {"benchmark_reward": 1.0, "grading_status": "graded", "eval_details": "Exact repr match"}
+
+    try:
+        gold_val = ast.literal_eval(raw_gold)
+        cand_val = ast.literal_eval(cand)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"Expected {raw_gold!r}, got {cand!r}"}
+
+    passed = _strict_ast_equal(cand_val, gold_val)
+    details = "Structural literal match" if passed else f"Expected {raw_gold!r}, got {cand!r}"
+    return {"benchmark_reward": 1.0 if passed else 0.0, "grading_status": "graded", "eval_details": details}
+
+
+def grade_workspace_audit(task: dict, workspace: Path, stdout_output: str) -> dict:
+    expected_src = task.get("expected_source")
+    expected_funcs = task.get("expected_functions")
+    expected_lines = task.get("expected_line_count")
+    expected_sha = str(task.get("expected_sha256_prefix") or "").strip()
+    raw_gold = str(task.get("gold_answer") or "").strip()
+    if (
+        not isinstance(expected_src, str)
+        or not isinstance(expected_funcs, list)
+        or type(expected_lines) is not int
+        or not expected_sha
+        or not raw_gold
+    ):
+        return {"benchmark_reward": 0.0, "grading_status": "ungraded_missing_gold", "eval_details": "Missing workspace-audit-sop ground truth fields"}
+
+    mod_path = workspace / "module.py"
+    if not mod_path.is_file():
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "Missing module.py"}
+    norm_got_src = mod_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n") + "\n"
+    norm_exp_src = expected_src.replace("\r\n", "\n").rstrip("\n") + "\n"
+    if norm_got_src != norm_exp_src:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "module.py content mismatch"}
+
+    audit_path = workspace / "audit.json"
+    if not audit_path.is_file():
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "Missing audit.json"}
+    try:
+        audit_obj = json.loads(audit_path.read_text(encoding="utf-8"))
+    except ValueError:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "Malformed audit.json"}
+    expected_audit = {
+        "schema": "bob-release-audit-v1",
+        "module": "module.py",
+        "functions": list(expected_funcs),
+        "line_count": expected_lines,
+        "sha256_prefix": expected_sha,
+        "syntax_ok": True,
+    }
+    if (
+        not isinstance(audit_obj, dict)
+        or set(audit_obj.keys()) != set(expected_audit.keys())
+        or audit_obj.get("syntax_ok") is not True
+        or type(audit_obj.get("line_count")) is not int
+        or audit_obj != expected_audit
+    ):
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"audit.json mismatch: got {audit_obj!r}"}
+
+    text = stdout_output or ""
+    if "####" not in text:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": "Missing #### summary line"}
+    cand = text.rsplit("####", 1)[1].strip()
+    if "\n" in cand:
+        cand = cand.splitlines()[0].strip()
+    cand = cand.strip("`\"' \t\r\n")
+    if cand != raw_gold:
+        return {"benchmark_reward": 0.0, "grading_status": "graded", "eval_details": f"Summary mismatch: expected {raw_gold!r}, got {cand!r}"}
+
+    return {"benchmark_reward": 1.0, "grading_status": "graded", "eval_details": "Exact module.py, audit.json, and summary match"}
+
+
 def grade_gsm8k(task: dict, workspace: Path, stdout_output: str) -> dict:
     from decimal import Decimal, InvalidOperation
 
@@ -610,6 +729,10 @@ def grade_task(task: dict, workspace: Path, stdout_output: str, base_sha: str = 
         return grade_gsm8k(task, workspace, stdout_output)
     elif bmark == "bbh-algo":
         return grade_bbh_algo(task, workspace, stdout_output)
+    elif bmark == "cruxeval-output":
+        return grade_cruxeval_output(task, workspace, stdout_output)
+    elif bmark == "workspace-audit-sop":
+        return grade_workspace_audit(task, workspace, stdout_output)
     else:
         return {"benchmark_reward": 0.0, "grading_status": "unknown_benchmark", "eval_details": "Unknown benchmark"}
 

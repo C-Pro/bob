@@ -81,6 +81,68 @@ class TestNewBenchmarkGraders(unittest.TestCase):
             self.assertEqual(runner.grade_task(ws_task, ws, "#### banana apple cherry")["benchmark_reward"], 0.0)
             self.assertEqual(runner.grade_task(ws_task, ws, "#### apple banana")["benchmark_reward"], 0.0)
 
+    def test_grade_cruxeval_output_controls(self) -> None:
+        list_task = {"benchmark": "cruxeval-output", "gold_answer": "[(4, 1), (2, 3)]"}
+        bool_task = {"benchmark": "cruxeval-output", "gold_answer": "True"}
+        str_task = {"benchmark": "cruxeval-output", "gold_answer": "'hello'"}
+        missing_task = {"benchmark": "cruxeval-output", "gold_answer": ""}
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            self.assertEqual(runner.grade_task(list_task, ws, "Done.\n#### [(4, 1), (2, 3)]")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(list_task, ws, "#### `[(4,1),(2,3)]`")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(list_task, ws, "#### [[4, 1], [2, 3]]")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(list_task, ws, "#### [(4, 1)]")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(list_task, ws, "")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(bool_task, ws, "#### True")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(bool_task, ws, "#### 1")["benchmark_reward"], 0.0)
+            self.assertEqual(runner.grade_task(str_task, ws, "#### 'hello'")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(str_task, ws, "#### \"hello\"")["benchmark_reward"], 1.0)
+            self.assertEqual(runner.grade_task(missing_task, ws, "#### 1")["grading_status"], "ungraded_missing_gold")
+
+    def test_grade_workspace_audit_controls(self) -> None:
+        import hashlib
+        import json
+
+        src = "def alpha(x):\n    return x + 1\n\ndef beta():\n    return 2\n"
+        sha = hashlib.sha256(src.encode("utf-8")).hexdigest()[:12]
+        lc = len(src.splitlines())
+        funcs = ["alpha", "beta"]
+        gold = f"{sha}:{lc}:{','.join(funcs)}"
+        task = {
+            "benchmark": "workspace-audit-sop",
+            "expected_source": src,
+            "expected_functions": funcs,
+            "expected_line_count": lc,
+            "expected_sha256_prefix": sha,
+            "gold_answer": gold,
+        }
+        good_audit = {
+            "schema": "bob-release-audit-v1",
+            "module": "module.py",
+            "functions": funcs,
+            "line_count": lc,
+            "sha256_prefix": sha,
+            "syntax_ok": True,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            # Negative: missing module.py / audit.json
+            (ws / "module.py").write_text(src, encoding="utf-8")
+            self.assertEqual(runner.grade_task(task, ws, f"#### {gold}")["benchmark_reward"], 0.0)
+            # Positive: all three match
+            (ws / "audit.json").write_text(json.dumps(good_audit), encoding="utf-8")
+            self.assertEqual(runner.grade_task(task, ws, f"Done.\n#### {gold}")["benchmark_reward"], 1.0)
+            # Negative: wrong summary
+            self.assertEqual(runner.grade_task(task, ws, "#### wrong:0:none")["benchmark_reward"], 0.0)
+            # Negative: wrong schema/sha256
+            bad_audit = {**good_audit, "sha256_prefix": "000000000000"}
+            (ws / "audit.json").write_text(json.dumps(bad_audit), encoding="utf-8")
+            self.assertEqual(runner.grade_task(task, ws, f"#### {gold}")["benchmark_reward"], 0.0)
+            # Negative: wrong module.py
+            (ws / "audit.json").write_text(json.dumps(good_audit), encoding="utf-8")
+            (ws / "module.py").write_text("def alpha(x):\n    return x\n", encoding="utf-8")
+            self.assertEqual(runner.grade_task(task, ws, f"#### {gold}")["benchmark_reward"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

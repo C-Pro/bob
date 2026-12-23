@@ -72,24 +72,7 @@ func RenderCLIWithoutEvalSkill(ctx CLIPromptContext) string {
 	}
 	ctx.EvalSkill = nil
 	if targetItemID != "" && ctx.Knowledge != nil {
-		clean := *ctx.Knowledge
-		filtered := make([]CLISkillSummary, 0, len(ctx.Knowledge.Skills))
-		removed := 0
-		for _, s := range ctx.Knowledge.Skills {
-			if strings.TrimSpace(s.ItemID) == targetItemID {
-				removed++
-				continue
-			}
-			filtered = append(filtered, s)
-		}
-		clean.Skills = filtered
-		if removed > 0 {
-			clean.SkillCount -= removed
-			if clean.SkillCount < 0 {
-				clean.SkillCount = 0
-			}
-		}
-		ctx.Knowledge = &clean
+		ctx.Knowledge = filterKnowledgeItem(ctx.Knowledge, targetItemID)
 	}
 	return RenderCLI(ctx)
 }
@@ -170,23 +153,29 @@ func RenderCLI(ctx CLIPromptContext) string {
 	}
 
 	// Knowledge Base
-	if ctx.Knowledge != nil {
+	knowledge := ctx.Knowledge
+	if ctx.EvalSkill != nil && strings.TrimSpace(ctx.EvalSkill.ItemID) != "" && knowledge != nil {
+		// Omit the deterministically injected EvalSkill from the catalog so the model does not
+		// redundantly call load_skill for instructions already present below.
+		knowledge = filterKnowledgeItem(knowledge, strings.TrimSpace(ctx.EvalSkill.ItemID))
+	}
+	if knowledge != nil {
 		b.WriteString("\nKnowledge Base:\n")
-		if ctx.Knowledge.MemoryCount == 0 && ctx.Knowledge.SkillCount == 0 && len(ctx.Knowledge.Skills) == 0 {
+		if knowledge.MemoryCount == 0 && knowledge.SkillCount == 0 && len(knowledge.Skills) == 0 {
 			b.WriteString("Currently empty (0 memories, 0 skills stored). Use knowledge tools if they become available during the run.\n")
 		} else {
 			switch {
-			case ctx.Knowledge.MemoryCount > 0 && ctx.Knowledge.SkillCount > 0:
+			case knowledge.MemoryCount > 0 && knowledge.SkillCount > 0:
 				fmt.Fprintf(&b, "Available: %d memories, %d skills stored. Use discover_memories or discover_skills to query when relevant.\n",
-					ctx.Knowledge.MemoryCount, ctx.Knowledge.SkillCount)
-			case ctx.Knowledge.MemoryCount == 0:
+					knowledge.MemoryCount, knowledge.SkillCount)
+			case knowledge.MemoryCount == 0:
 				fmt.Fprintf(&b, "Available: %d skills stored (0 memories). Use load_skill or discover_skills to query when relevant.\n",
-					ctx.Knowledge.SkillCount)
+					knowledge.SkillCount)
 			default:
 				fmt.Fprintf(&b, "Available: %d memories stored (0 skills). Use discover_memories to query when relevant.\n",
-					ctx.Knowledge.MemoryCount)
+					knowledge.MemoryCount)
 			}
-			renderCLISkillCatalog(&b, ctx.Knowledge)
+			renderCLISkillCatalog(&b, knowledge)
 		}
 	}
 
@@ -199,6 +188,27 @@ func RenderCLI(ctx CLIPromptContext) string {
 	}
 
 	return strings.TrimSpace(b.String())
+}
+
+func filterKnowledgeItem(info *CLIKnowledgeInfo, itemID string) *CLIKnowledgeInfo {
+	clean := *info
+	filtered := make([]CLISkillSummary, 0, len(info.Skills))
+	removed := 0
+	for _, s := range info.Skills {
+		if strings.TrimSpace(s.ItemID) == itemID {
+			removed++
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+	clean.Skills = filtered
+	if removed > 0 {
+		clean.SkillCount -= removed
+		if clean.SkillCount < 0 {
+			clean.SkillCount = 0
+		}
+	}
+	return &clean
 }
 
 func renderCLISkillCatalog(b *strings.Builder, info *CLIKnowledgeInfo) {

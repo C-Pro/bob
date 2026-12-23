@@ -668,6 +668,7 @@ def load_2x2_gate_rows_from_rollout_dirs(
     decoding_signature: str,
     resource_limits: str,
     repo_root: Path = REPO_ROOT,
+    allow_timeout_ungraded: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Reconcile certified harness rollout JSONs from B0/B1/C0/C1 into gate rows (zero fabrication)."""
     out: dict[str, list[dict[str, Any]]] = {}
@@ -683,7 +684,14 @@ def load_2x2_gate_rows_from_rollout_dirs(
                 raw, source_path=str(path), source_cohort="local_verified",
                 require_local_route=True, require_verified_success=False,
             )
-            if rej is not None or rec is None:
+            timeout_fallback = (
+                allow_timeout_ungraded
+                and rej is not None
+                and rej.reason == "missing_llm_response_events"
+                and raw.get("exit_code") != 0
+                and "timed out" in str(raw.get("stderr") or "").lower()
+            )
+            if (rej is not None or rec is None) and not timeout_fallback:
                 raise ValueError(f"Invalid rollout {path} in {cell_name}: {rej.reason if rej else 'unknown'}")
             raw_rep = raw.get("replicate_id")
             if raw_rep is None and isinstance(raw.get("run_config"), Mapping):
@@ -693,13 +701,22 @@ def load_2x2_gate_rows_from_rollout_dirs(
             raw_reset = raw.get("state_reset")
             if type(raw_reset) is not bool:
                 raise ValueError(f"Rollout {path} in {cell_name} missing recorded boolean state_reset")
+            if timeout_fallback:
+                grading_status = "ungraded_timeout"
+                verified_success = False
+                prompt_tokens: int | float | None = None
+            else:
+                assert rec is not None
+                grading_status = str(raw.get("grading_status") or "")
+                verified_success = rec["domain_verification"] in ("swe_resolved", "reward_verified")
+                prompt_tokens = _extract_prompt_tokens(raw)
             rows.append({
                 "group_id": str(entry["group_id"]),
                 "task_id": tid,
                 "replicate_id": raw_rep,
-                "grading_status": str(raw.get("grading_status") or ""),
-                "verified_success": rec["domain_verification"] in ("swe_resolved", "reward_verified"),
-                "prompt_tokens": _extract_prompt_tokens(raw),
+                "grading_status": grading_status,
+                "verified_success": verified_success,
+                "prompt_tokens": prompt_tokens,
                 "grader_version": grader_version,
                 "sandbox_fixture": sandbox_fixture,
                 "decoding_signature": decoding_signature,

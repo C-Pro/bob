@@ -1674,6 +1674,59 @@ DEFAULT_CANDIDATE_PARITY_PROMPTS: tuple[tuple[str, str], ...] = (
     ("p4_math", "User: A store sells 3 pens for $4 each and a notebook for $5. Total cost?\nAssistant: Let's calculate"),
 )
 
+CHAT_PARITY_USER_PROMPTS: tuple[tuple[str, str], ...] = (
+    (
+        "c1_wsort",
+        "Sort the following words alphabetically: List: quartz harbor velvet mango cedar prism won't\n\n"
+        "End your final reply with `#### <space-separated sorted words>`.",
+    ),
+    (
+        "c2_audit",
+        "Run the team's Release Bundle Audit procedure on the Python module below and produce the required workspace files and final summary line.\n\n"
+        "```python\ndef add_one(x):\n    return x + 1\n```",
+    ),
+    (
+        "c3_math",
+        "A shop sells 4 notebooks for $3 each and 2 pens for $2 each. What is the total cost?\n\n"
+        "Show brief reasoning and end your final reply with `#### <number>`.",
+    ),
+    (
+        "c4_shell",
+        "List the files in /tmp sorted by modification time using a shell command.",
+    ),
+)
+
+
+def build_chat_parity_prompts(
+    tokenizer: Any,
+    *,
+    system_prompt: str = "You are Bob, a helpful and safe AI coding assistant.",
+    items: Sequence[tuple[str, str]] = CHAT_PARITY_USER_PROMPTS,
+) -> tuple[tuple[str, str], ...]:
+    """Render synthetic domain-matched parity prompts with the model's exact chat template."""
+    rendered: list[tuple[str, str]] = []
+    for pid, user_text in items:
+        msgs = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        rendered.append((pid, str(prompt)))
+    return tuple(rendered)
+
+
+def _resolve_capture_dtype(torch_mod: Any, dev: Any, dtype_spec: str) -> Any:
+    spec = str(dtype_spec or "auto").strip().lower()
+    if spec == "auto":
+        return torch_mod.float16 if dev.type != "cpu" else torch_mod.float32
+    if spec in ("fp32", "float32"):
+        return torch_mod.float32
+    if spec in ("fp16", "float16"):
+        return torch_mod.float16
+    if spec in ("bf16", "bfloat16"):
+        return torch_mod.bfloat16
+    raise ValueError(f"Unsupported capture dtype {dtype_spec!r}; expected auto, fp32, fp16, or bf16")
+
 
 def _save_lprobs_f32(path: Path, lprobs: Any) -> tuple[int, str]:
     import array
@@ -1708,10 +1761,12 @@ def capture_peft_parity_reference(
     prompts: Sequence[tuple[str, str]] = DEFAULT_CANDIDATE_PARITY_PROMPTS,
     n_predict: int = 16,
     device: str = "auto",
+    dtype: str = "auto",
 ) -> Path:
-    """Capture float16 base & trained PEFT logprobs + greedy continuations to pure-binary float32 files.
+    """Capture base & trained PEFT logprobs + greedy continuations to pure-binary float32 files.
 
     Designed to run inside an isolated ROCm subprocess before exiting to reclaim GPU memory.
+    Pass ``dtype="fp32"`` for higher SNR when comparing against GGUF outputs.
     """
     import torch
     from peft import PeftModel
@@ -1727,7 +1782,7 @@ def capture_peft_parity_reference(
     ]
 
     dev = _resolve_torch_device(device)
-    torch_dtype = torch.float16 if dev.type != "cpu" else torch.float32
+    torch_dtype = _resolve_capture_dtype(torch, dev, dtype)
 
     def _capture_one(model_obj: Any, tag: str) -> dict[str, Any]:
         entry: dict[str, Any] = {}

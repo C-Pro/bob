@@ -509,6 +509,73 @@ class TestExportAndGatekeeper(unittest.TestCase):
                 self.assertIn("--max-iterations", cmd)
                 self.assertEqual(cmd[cmd.index("--max-iterations") + 1], "5")
 
+    def test_load_2x2_gate_rows_allow_timeout_ungraded(self) -> None:
+        from eval.harness.train_provenance import identity_keys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert = {
+                "assignments": {
+                    "t_00": {
+                        "partition": "train_acceptance",
+                        "group_id": "g_00",
+                        "instruction_sha256": dict(identity_keys({"task_id": "t_00", "instruction": "instr 0"}))["instruction_sha256"],
+                    }
+                },
+                "quarantined_task_ids": [],
+            }
+            outs: dict[str, Path] = {}
+            for cname, is_inj in (("B0", False), ("B1", True), ("C0", False), ("C1", True)):
+                cdir = root / cname
+                cdir.mkdir(parents=True, exist_ok=True)
+                outs[cname] = cdir
+                roll = _base_rollout("t_00", "instr 0", reward=(1.0 if is_inj else 0.0))
+                roll["prompt_tokens"] = 800 if is_inj else 500
+                roll["replicate_id"] = 0
+                roll["state_reset"] = True
+                roll["skill_exposure"] = {
+                    "exposure_mode": "eval_skill_injected" if is_inj else "absent",
+                    "injected_skill_version": "skill_a@1" if is_inj else None,
+                    "injected_skill_content_hash": "a" * 64 if is_inj else None,
+                    "loaded_skill_versions": ["skill_a@1"] if is_inj else [],
+                    "forbidden_skill_leaked": False,
+                }
+                if cname == "B0":
+                    roll["exit_code"] = 1
+                    roll["stderr"] = "Error: execution timed out after 2m0s (--timeout)\n"
+                    roll["trajectory"]["events"] = []
+                (cdir / "t_00.json").write_text(json.dumps(roll), encoding="utf-8")
+
+            kw = dict(
+                certificate=cert,
+                grader_version="v1",
+                sandbox_fixture="sbx_v1",
+                decoding_signature="server_default",
+                resource_limits="54GiB_ram",
+                repo_root=root,
+            )
+            # Default strictly rejects missing_llm_response_events even on timeout.
+            with self.assertRaisesRegex(ValueError, "missing_llm_response_events"):
+                load_2x2_gate_rows_from_rollout_dirs(outs, **kw)
+
+            # With allow_timeout_ungraded=True, timeout becomes honestly ungraded_timeout.
+            loaded = load_2x2_gate_rows_from_rollout_dirs(outs, allow_timeout_ungraded=True, **kw)
+            b0_row = loaded["B0"][0]
+            self.assertEqual(b0_row["grading_status"], "ungraded_timeout")
+            self.assertFalse(b0_row["verified_success"])
+            self.assertIsNone(b0_row["prompt_tokens"])
+            self.assertEqual(b0_row["replicate_id"], 0)
+            self.assertTrue(b0_row["state_reset"])
+            self.assertTrue(loaded["B1"][0]["verified_success"])
+
+            # Non-timeout missing_llm_response_events still fails closed even with flag enabled.
+            b0_path = outs["B0"] / "t_00.json"
+            non_timeout = json.loads(b0_path.read_text(encoding="utf-8"))
+            non_timeout["stderr"] = "Error: connection refused\n"
+            b0_path.write_text(json.dumps(non_timeout), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing_llm_response_events"):
+                load_2x2_gate_rows_from_rollout_dirs(outs, allow_timeout_ungraded=True, **kw)
+
 
 if __name__ == "__main__":
     unittest.main()
