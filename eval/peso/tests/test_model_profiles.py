@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 from pathlib import Path
 import re
 import struct
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 
 from eval.peso.model_profiles import (
+    _decode_continuation,
     ProfileValidationError,
     UnsupportedArchitectureError,
     build_anchored_target_regex,
@@ -21,6 +23,21 @@ from eval.peso.model_profiles import (
     validate_continuation_agreement,
     validate_parity_deltas,
 )
+
+
+class ContinuationTests(unittest.TestCase):
+    def test_only_trailing_eos_is_removed(self):
+        def decode(ids, *, skip_special_tokens):
+            self.assertFalse(skip_special_tokens)
+            return "".join(["hello", "<special>", "world", "<end>"][i] for i in ids)
+
+        tok = SimpleNamespace(eos_token_id=3, decode=decode)
+        for eos in (1, [1, 3], (1, 3)):
+            cfg = SimpleNamespace(eos_token_id=eos)
+            for suffix in ([], [3, 1, 3]):
+                result = _decode_continuation(tok, cfg, [0, 1, 2] + suffix)
+                self.assertEqual(result["continuation"], "hello<special>world")
+                self.assertEqual(result["stopped_on_eos"], bool(suffix))
 
 
 def _write_gguf_string(f, text: str) -> None:

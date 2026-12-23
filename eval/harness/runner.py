@@ -56,7 +56,7 @@ VALID_ROUTING_TIERS = ("auto", "tier1", "tier2")
 VALID_ROUTER_MODES = ("off", "explicit", "auto")
 BLOCKED_ROUTE_OUTCOMES = ("blocked", "denied", "unavailable")
 DISPATCHED_ROUTE_OUTCOMES = ("succeeded", "failed")
-OPTIONAL_ROUTING_SIG_KEYS = ("requested_tier", "adapter_id", "router_mode", "teacher_origin", "teacher_model")
+OPTIONAL_SIG_KEYS = ("max_tokens", "requested_tier", "adapter_id", "router_mode", "teacher_origin", "teacher_model")
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
@@ -1274,6 +1274,7 @@ def build_run_config_signature(
     router_mode: Optional[str] = None,
     teacher_origin: Optional[str] = None,
     teacher_model: Optional[str] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict:
     sig = {
         "model": model,
@@ -1283,6 +1284,8 @@ def build_run_config_signature(
         "compaction_soft_threshold_bytes": 131072,
         "system1_compaction_enabled": False,
     }
+    if max_tokens is not None:
+        sig["max_tokens"] = max_tokens
     if requested_tier:
         sig["requested_tier"] = str(requested_tier).strip().lower()
     if adapter_id:
@@ -1310,7 +1313,7 @@ def _compare_run_config(existing: dict, expected: dict, source: str, require_all
     for k in keys:
         if k in existing and existing[k] is not None and existing[k] != expected[k]:
             mismatches.append(f"{k}: existing={existing[k]!r} != requested={expected[k]!r}")
-    for k in OPTIONAL_ROUTING_SIG_KEYS:
+    for k in OPTIONAL_SIG_KEYS:
         if k in existing and existing[k] is not None and str(existing[k]).strip() != "" and k not in expected:
             mismatches.append(f"{k}: existing={existing[k]!r} != requested=None")
     if mismatches:
@@ -1974,6 +1977,7 @@ def build_config_yaml(
     adapter_id: Optional[str] = None,
     teacher_cfg: Optional[dict] = None,
     router_cfg: Optional[dict] = None,
+    max_tokens: Optional[int] = None,
 ) -> str:
     if compaction_min_iterations < 1:
         raise ValueError("compaction_min_iterations must be positive")
@@ -1991,6 +1995,10 @@ def build_config_yaml(
     reasoning_line = ""
     if reasoning_budget_tokens is not None:
         reasoning_line = f"  reasoning_budget_tokens: {int(reasoning_budget_tokens)}\n"
+    if max_tokens is not None:
+        if max_tokens < 0:
+            raise ValueError("max_tokens must be >= 0")
+        reasoning_line += f"  max_tokens: {max_tokens}\n"
     sandbox_runtime = '  default_driver: "bwrap"\n'
     if swe_sandbox_image:
         image = _yaml_quote(swe_sandbox_image)
@@ -2546,7 +2554,8 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                     eval_skill_version: Optional[str] = None,
                     eval_skill_hash: Optional[str] = None,
                     forbid_skill_ids: Optional[list[str]] = None,
-                    replicate_id: Optional[int] = None) -> dict:
+                    replicate_id: Optional[int] = None,
+                    max_tokens: Optional[int] = None) -> dict:
     if shared_data_dir is not None and seed_data_dir is not None:
         raise ValueError("shared_data_dir and seed_data_dir are mutually exclusive")
     eval_skill_version, eval_skill_hash, norm_forbid_skills = validate_skill_eval_args(
@@ -2612,6 +2621,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
         swe_sandbox_image=swe_sandbox_image if bmark == "swe-bench-lite" else None,
         docker_socket=resolve_docker_socket() if (bmark == "swe-bench-lite" and swe_sandbox_image) else None,
         reasoning_budget_tokens=reasoning_budget_tokens,
+        max_tokens=max_tokens,
         adapter_id=adapter_id,
         teacher_cfg=teacher_cfg,
         router_cfg=router_cfg,
@@ -2812,6 +2822,7 @@ def run_single_task(task: dict, max_iterations: int = 500, timeout_sec: int = 90
                 router_mode=(router_cfg or {}).get("mode"),
                 teacher_origin=(teacher_cfg or {}).get("base_url"),
                 teacher_model=(teacher_cfg or {}).get("model"),
+                max_tokens=max_tokens,
             ),
             "trajectory": traj
         }
@@ -2989,6 +3000,15 @@ def main():
         sys.exit(2)
 
     try:
+        raw_cap = _extract_cli_value_strict(sys.argv, "--max-tokens")
+        max_tokens = int(raw_cap) if raw_cap is not None else None
+        if max_tokens is not None and max_tokens < 0:
+            raise ValueError
+    except ValueError:
+        print("Error: --max-tokens must be a non-negative integer")
+        sys.exit(2)
+
+    try:
         raw_rep = _extract_cli_value_strict(sys.argv, "--replicate-id")
         replicate_id: Optional[int] = int(raw_rep) if raw_rep is not None else None
     except ValueError:
@@ -3106,6 +3126,7 @@ def main():
         router_mode=(router_cfg or {}).get("mode"),
         teacher_origin=(teacher_cfg or {}).get("base_url"),
         teacher_model=(teacher_cfg or {}).get("model"),
+        max_tokens=max_tokens,
     )
     meta_file = batch_dir / "batch_meta.json"
     batch_verified = False
@@ -3179,6 +3200,7 @@ def main():
                 compaction_pressure_only=compaction_pressure_only,
                 compaction_min_iterations=compaction_min_iterations,
                 reasoning_budget_tokens=reasoning_budget_tokens,
+                max_tokens=max_tokens,
             )
             if shared_data_dir is not None:
                 task_kwargs["shared_data_dir"] = shared_data_dir
@@ -3310,6 +3332,7 @@ def main():
             "compaction_min_iterations": compaction_min_iterations,
             "compaction_soft_threshold_bytes": run_sig["compaction_soft_threshold_bytes"],
             "system1_compaction_enabled": run_sig["system1_compaction_enabled"],
+            "max_tokens": max_tokens,
             "reasoning_budget_tokens": eff_reasoning_budget,
             "reasoning_budget_tokens_explicit": reasoning_budget_tokens,
             "system1": {

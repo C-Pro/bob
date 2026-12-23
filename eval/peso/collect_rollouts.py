@@ -482,6 +482,7 @@ def _extract_rl_provenance(
     tool_schema_digest: str | None,
     sandbox_image: str | None,
     reasoning_budget_tokens: int | None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     exposure = raw.get("skill_exposure") if isinstance(raw.get("skill_exposure"), Mapping) else {}
     cm = ((rec.get("context") or {}).get("context_manifest"))
@@ -498,6 +499,7 @@ def _extract_rl_provenance(
         "tool_schema_digest": tool_schema_digest,
         "sandbox_image": sandbox_image,
         "reasoning_budget_tokens": reasoning_budget_tokens,
+        **({"max_tokens": max_tokens} if max_tokens is not None else {}),
         "token_ids": raw.get("token_ids") if isinstance(raw.get("token_ids"), list) else None,
         "behavior_logprobs": raw.get("behavior_logprobs") if isinstance(raw.get("behavior_logprobs"), list) else None,
         "reward_components": {
@@ -614,6 +616,7 @@ def collect_paired_rollouts(
     environment_version: str = "bob-eval-harness-v1",
     swe_sandbox_image: str | None = None,
     reasoning_budget_tokens: int | None = None,
+    max_tokens: int | None = None,
     tool_schema_digest: str | None = None,
     decoding_config: Mapping[str, Any] | None = None,
     include_both_verified: bool = True,
@@ -634,6 +637,8 @@ def collect_paired_rollouts(
             )
     elif adapter_sha256 is not None and not _is_valid_sha256(adapter_sha256):
         raise ValueError(f"Invalid adapter_sha256: expected 64-char hex SHA-256, got {adapter_sha256!r}")
+    if max_tokens is not None and max_tokens < 0:
+        raise ValueError("max_tokens must be non-negative")
     if reasoning_budget_tokens is not None and reasoning_budget_tokens < 0:
         raise ValueError(f"reasoning_budget_tokens must be >= 0, got {reasoning_budget_tokens}")
     if decoding_config is not None and dict(decoding_config) != {"mode": "server_default"}:
@@ -707,6 +712,7 @@ def collect_paired_rollouts(
         "environment_version": environment_version,
         "sandbox_image": norm_sandbox,
         "reasoning_budget_tokens": reasoning_budget_tokens,
+        **({"max_tokens": max_tokens} if max_tokens is not None else {}),
         "tool_schema_digest": norm_tool_digest,
         "timeout": timeout,
         "max_iterations": max_iterations,
@@ -732,6 +738,9 @@ def collect_paired_rollouts(
         common_flags.extend(["--swe-sandbox-image", norm_sandbox])
     if reasoning_budget_tokens is not None:
         common_flags.extend(["--reasoning-budget-tokens", str(reasoning_budget_tokens)])
+
+    if max_tokens is not None:
+        common_flags.extend(["--max-tokens", str(max_tokens)])
 
     cmd_b0 = [
         sys.executable, runner_py, str(manifest_path),
@@ -890,6 +899,7 @@ def collect_paired_rollouts(
                 tool_schema_digest=norm_tool_digest,
                 sandbox_image=norm_sandbox,
                 reasoning_budget_tokens=reasoning_budget_tokens,
+                max_tokens=max_tokens,
             )
             collected.append(rec_b1)
 
@@ -934,6 +944,7 @@ def collect_paired_rollouts(
         "tool_schema_digest": norm_tool_digest,
         "sandbox_image": norm_sandbox,
         "reasoning_budget_tokens": reasoning_budget_tokens,
+        **({"max_tokens": max_tokens} if max_tokens is not None else {}),
         "environment_version": environment_version,
         "decoding_config": sampling_cfg,
         "selected_task_count": len(selected_tasks),

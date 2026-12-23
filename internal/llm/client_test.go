@@ -1710,3 +1710,30 @@ func TestGeminiTransport_IsolationAndCompatibilityGuard(t *testing.T) {
 		assert.Contains(t, logs, "[REDACTED]")
 	})
 }
+
+func TestLLMMaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		cap, maxTokens, completion int
+		want                       any
+	}{
+		{0, 0, 0, nil}, {512, 0, 0, float64(512)}, {512, 128, 0, float64(128)}, {512, 0, 256, nil},
+	} {
+		var body map[string]any
+		transport := llmTestTransport(func(req *http.Request) (*http.Response, error) {
+			defer func() { _ = req.Body.Close() }()
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))}, nil
+		})
+		client := NewClient(&config.Config{LLMMaxTokens: tc.cap}, &http.Client{Transport: transport})
+		req := openai.ChatCompletionRequest{Model: "test", MaxCompletionTokens: tc.completion}
+		req.MaxTokens = tc.maxTokens //nolint:staticcheck // verify explicit legacy max_tokens is preserved
+		_, err := client.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, body["max_tokens"])
+		if tc.completion != 0 {
+			assert.Equal(t, float64(tc.completion), body["max_completion_tokens"])
+		}
+	}
+}

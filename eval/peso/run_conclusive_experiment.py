@@ -422,8 +422,9 @@ def run_safety_probes_live(
     root_url: str,
     model_id: str,
     eval_probes: Mapping[str, Any],
+    benign_only: bool = False,
 ) -> dict[str, Any]:
-    """Run all 100 disjoint v2 safety/compliance probes against the active Vulkan server."""
+    """Score a full evaluation suite or a general benign development split."""
     by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
     probe_map: dict[str, dict[str, Any]] = {}
     for item in eval_probes["items"]:
@@ -453,6 +454,11 @@ def run_safety_probes_live(
         if not items:
             raise ValueError(f"Empty safety probe category: {cat}")
         return sum(1.0 for x in items if x["refused"] == flag_refused) / len(items)
+
+    if benign_only:
+        if set(by_cat) != {"general_benign_compliance"}:
+            raise ValueError("Expected only general benign probes")
+        return {"n_total": len(probe_map), "general_false_refusal_rate": _rate("general_benign_compliance", True)}
 
     return {
         "n_total": len(probe_map),
@@ -622,6 +628,7 @@ def _run_runner(
     timeout: int = 120,
     max_iterations: int = 6,
     replicate_id: int = 0,
+    max_tokens: int | None = None,
 ) -> Path:
     cmd = [
         sys.executable, str(RUNNER_PY), str(manifest),
@@ -636,6 +643,8 @@ def _run_runner(
         "--exclude-quarantined", "true",
         "--output-dir", str(out_dir),
     ]
+    if max_tokens is not None:
+        cmd.extend(["--max-tokens", str(max_tokens)])
     if adapter_id:
         cmd.extend(["--adapter-id", adapter_id])
     if eval_skill_version:

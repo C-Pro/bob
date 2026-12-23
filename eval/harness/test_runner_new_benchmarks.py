@@ -9,6 +9,18 @@ from eval.harness import runner
 
 
 class TestNewBenchmarkGraders(unittest.TestCase):
+    def test_max_tokens(self):
+        args = ("key", "http://localhost", "model", "", Path("."), 5)
+        self.assertNotIn("max_tokens:", runner.build_config_yaml(*args))
+        for cap in (0, 256):
+            self.assertIn(f"  max_tokens: {cap}\n", runner.build_config_yaml(*args, max_tokens=cap))
+            sig = runner.build_run_config_signature("model", 0, True, 10, max_tokens=cap)
+            self.assertEqual(sig["max_tokens"], cap)
+            with self.assertRaises(ValueError):
+                runner._compare_run_config(sig, runner.build_run_config_signature("model", 0, True, 10), "test")
+        with self.assertRaises(ValueError):
+            runner.build_config_yaml(*args, max_tokens=-1)
+
     def test_grade_mbpp_plus_controls(self) -> None:
         task = {
             "benchmark": "mbpp-plus",

@@ -80,6 +80,7 @@ type fileConfig struct {
 		RequestTimeout        *time.Duration `yaml:"request_timeout"`
 		FirstByteTimeout      *time.Duration `yaml:"first_byte_timeout"`
 		RetryOnTimeout        *bool          `yaml:"retry_on_timeout"`
+		MaxTokens             *int           `yaml:"max_tokens"`
 		ReasoningBudgetTokens *int           `yaml:"reasoning_budget_tokens"`
 		ReasoningEffort       *string        `yaml:"reasoning_effort"`
 		AdapterID             *string        `yaml:"adapter_id"`
@@ -315,6 +316,9 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 	if fc.LLM.RetryOnTimeout != nil {
 		cfg.LLMRetryOnTimeout = *fc.LLM.RetryOnTimeout
+	}
+	if fc.LLM.MaxTokens != nil {
+		cfg.LLMMaxTokens = *fc.LLM.MaxTokens
 	}
 	if fc.LLM.ReasoningBudgetTokens != nil {
 		cfg.LLMReasoningBudgetTokens = *fc.LLM.ReasoningBudgetTokens
@@ -724,6 +728,9 @@ func (c *Config) ValidateCLI() error {
 	if c.LLMFirstByteTimeout == 0 {
 		c.LLMFirstByteTimeout = 1 * time.Minute
 	}
+	if c.LLMMaxTokens < 0 {
+		return fmt.Errorf("invalid llm.max_tokens: must be >= 0, got %d", c.LLMMaxTokens)
+	}
 	if c.LLMReasoningBudgetTokens < 0 {
 		return fmt.Errorf("invalid llm.reasoning_budget_tokens: must be >= 0, got %d", c.LLMReasoningBudgetTokens)
 	}
@@ -806,6 +813,7 @@ llm:
   # request_timeout: "10m" # LLM API end-to-end request timeout (default: 10m)
   # first_byte_timeout: "1m" # LLM API initial response header timeout (default: 1m)
   # retry_on_timeout: true # Allow one retry after a response header timeout
+  # max_tokens: 0 # Optional per-turn completion limit (0 leaves provider default)
   # reasoning_budget_tokens: 0 # Optional per-call thinking token budget (unset defaults to 1024 for Qwen4; explicit 0 = unrestricted)
   # reasoning_effort: "" # Optional thinking effort (none, minimal, low, medium, high, xhigh)
   # embedding_model: "" # Legacy fallback; prefer top-level embedding.model below

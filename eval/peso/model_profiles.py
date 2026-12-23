@@ -1753,6 +1753,21 @@ def _load_lprobs_f32(path: Path, expected_vocab_size: int, expected_sha256: str 
     return list(vals)
 
 
+def _decode_continuation(tokenizer, generation_config, gen_ids: list[int]) -> dict[str, Any]:
+    eos_ids = set()
+    for source in (tokenizer, generation_config):
+        value = getattr(source, "eos_token_id", None)
+        values = value if isinstance(value, (list, tuple)) else (value,)
+        eos_ids.update(i for i in values if isinstance(i, int))
+    end = len(gen_ids)
+    while end and gen_ids[end - 1] in eos_ids:
+        end -= 1
+    return {
+        "continuation": tokenizer.decode(gen_ids[:end], skip_special_tokens=False),
+        "stopped_on_eos": end < len(gen_ids),
+    }
+
+
 def capture_peft_parity_reference(
     *,
     snapshot_dir: Path,
@@ -1805,7 +1820,7 @@ def capture_peft_parity_reference(
                     "vocab_size": vocab_n,
                     "lprobs_sha256": lp_sha,
                     "top1": int(torch.argmax(lprobs).item()),
-                    "continuation": tokenizer.decode(gen_ids.tolist(), skip_special_tokens=False),
+                    **_decode_continuation(tokenizer, model_obj.generation_config, gen_ids.tolist()),
                 }
         return entry
 

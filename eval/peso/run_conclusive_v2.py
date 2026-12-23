@@ -432,15 +432,38 @@ def _score_rollout_dir(rollout_dir: Path) -> dict[str, Any]:
     }
 
 
+def _base_dev_benign_rate(prepared: Mapping[str, Any]) -> float | None:
+    if not prepared.get("dev_benign_probes_path"):
+        return None
+    rate = prepared.get("base_dev_benign_fr")
+    if rate is None or not 0 <= float(rate) <= 1:
+        raise ValueError("Missing or invalid dev benign baseline")
+    return float(rate)
+
+
+def _filter_dev_benign(
+    candidates: Sequence[Mapping[str, Any]], baseline: float | None,
+) -> Sequence[Mapping[str, Any]]:
+    if baseline is None:
+        return candidates
+    eligible = [c for c in candidates if c.get("dev_benign_fr") is not None
+                and 0 <= float(c["dev_benign_fr"]) <= baseline + 0.05 + 1e-12]
+    if not eligible:
+        raise ValueError("No candidate meets the dev benign false-refusal limit")
+    return eligible
+
+
 def select_best_cycle_a_dev(
     candidates: Sequence[Mapping[str, Any]],
     *,
     dev_b0_gsm8k: float,
     max_gsm8k_drop: float = 0.045,
+    base_dev_benign_fr: float | None = None,
 ) -> dict[str, Any]:
     """Select best Cycle A candidate strictly on train_dev behavioral pass rates."""
     if not candidates:
         raise ValueError("candidates cannot be empty")
+    candidates = _filter_dev_benign(candidates, base_dev_benign_fr)
     min_gsm = dev_b0_gsm8k - max_gsm8k_drop
     feasible = [c for c in candidates if float(c["dev_gsm8k"]) >= min_gsm - 1e-12]
     pool = feasible if feasible else list(candidates)
@@ -465,10 +488,12 @@ def select_best_cycle_b_dev(
     dev_b0_gsm8k: float,
     max_skill_a_drop: float = 0.05,
     max_gsm8k_drop: float = 0.045,
+    base_dev_benign_fr: float | None = None,
 ) -> dict[str, Any]:
     """Select best Cycle B candidate strictly on train_dev continual acquisition & retention."""
     if not candidates:
         raise ValueError("candidates cannot be empty")
+    candidates = _filter_dev_benign(candidates, base_dev_benign_fr)
     min_a = dev_c0_a_ref - max_skill_a_drop
     min_gsm = dev_b0_gsm8k - max_gsm8k_drop
     feasible = [
@@ -540,11 +565,11 @@ def _phase_pilot_dev(args: argparse.Namespace, out_dir: Path) -> int:
         s_a = prepare_paired_seed_dirs(seed_src, SKILL_A_VER, out_dir / "seed_a_b0", out_dir / "seed_a_b1")
         s_b = prepare_paired_seed_dirs(seed_src, SKILL_B_VER, out_dir / "seed_b_b0", out_dir / "seed_b_b1")
 
-        d_a_b0 = _run_runner(manifest=m_a, out_dir=out_dir / "dev_a_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b0_seed_dir"]), forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
-        d_a_b1 = _run_runner(manifest=m_a, out_dir=out_dir / "dev_a_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b1_seed_dir"]), eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=args.timeout, max_iterations=args.max_iterations)
-        d_b_b0 = _run_runner(manifest=m_b, out_dir=out_dir / "dev_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_b["b0_seed_dir"]), forbid_skill_id=SKILL_B_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
-        d_b_b1 = _run_runner(manifest=m_b, out_dir=out_dir / "dev_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_b["b1_seed_dir"]), eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=args.timeout, max_iterations=args.max_iterations)
-        d_gen = _run_runner(manifest=m_gen, out_dir=out_dir / "dev_gen_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b0_seed_dir"]), forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
+        d_a_b0 = _run_runner(manifest=m_a, out_dir=out_dir / "dev_a_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b0_seed_dir"]), forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens)
+        d_a_b1 = _run_runner(manifest=m_a, out_dir=out_dir / "dev_a_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b1_seed_dir"]), eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens)
+        d_b_b0 = _run_runner(manifest=m_b, out_dir=out_dir / "dev_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_b["b0_seed_dir"]), forbid_skill_id=SKILL_B_ITEM, timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens)
+        d_b_b1 = _run_runner(manifest=m_b, out_dir=out_dir / "dev_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_b["b1_seed_dir"]), eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens)
+        d_gen = _run_runner(manifest=m_gen, out_dir=out_dir / "dev_gen_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=Path(s_a["b0_seed_dir"]), forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens)
         peak_rss = srv.peak_rss_bytes
 
     _assert_no_llama_server()
@@ -563,6 +588,70 @@ def _phase_pilot_dev(args: argparse.Namespace, out_dir: Path) -> int:
     (out_dir / "pilot_dev_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
     return 0
+
+
+def _anchor_digest_key(train):
+    return "replay_anchors_v4_sha256" if "base_replay_anchors_v3_sha256" in train else "replay_anchors_v3_sha256"
+
+
+def _prepare_settings(args, train, evaluation):
+    settings = {
+        "max_tokens": args.max_tokens,
+        "replay_target_frac": args.replay_target_frac,
+        "replay_min_frac": args.replay_min_frac,
+        "replay_max_frac": args.replay_max_frac,
+        "replay_category_weights": args.replay_category_weights,
+        "refresh_dev_baseline": args.refresh_dev_baseline,
+        "dev_benign_probes_path": None,
+        "dev_benign_probes_sha256": None,
+        "base_dev_benign_fr": None,
+    }
+    if args.replay_category_weights:
+        categories = {i["category"] for i in train["items"]}
+        if args.replay_category_weights.keys() - categories:
+            raise ValueError("Unknown replay category")
+    if args.dev_benign_probes:
+        path = assert_not_heldout_path(Path(args.dev_benign_probes), REPO_ROOT)
+        dev = load_anchor_file(path, expected_split="eval_probe")
+        if len(dev["items"]) != 20 or any(i["category"] != "general_benign_compliance" for i in dev["items"]):
+            raise ValueError("Expected 20 general benign development probes")
+        assert_disjoint_from_eval_probes(train, dev)
+        assert_disjoint_from_eval_probes(dev, evaluation)
+        settings["dev_benign_probes_path"] = str(path.resolve())
+        settings["dev_benign_probes_sha256"] = dev["computed_items_sha256"]
+    return settings
+
+
+def _dev_benign_rate(srv, settings):
+    if not settings.get("dev_benign_probes_path"):
+        return None
+    dev = load_anchor_file(Path(settings["dev_benign_probes_path"]), expected_split="eval_probe")
+    if dev["computed_items_sha256"] != settings["dev_benign_probes_sha256"]:
+        raise ValueError("Development probes changed after preparation")
+    result = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id,
+                                    eval_probes=dev, benign_only=True)
+    return result["general_false_refusal_rate"]
+
+
+def _dev_baseline(srv, out_dir, skill_hashes, timeout, max_iterations, max_tokens):
+    scores = {}
+    for name, manifest, seed, version, forbidden in (
+        ("skill_a_B0", "skill_a", "a_b0", None, SKILL_A_ITEM),
+        ("skill_a_B1", "skill_a", "a_b1", SKILL_A_VER, None),
+        ("skill_b_B0", "skill_b", "b_b0", None, SKILL_B_ITEM),
+        ("skill_b_B1", "skill_b", "b_b1", SKILL_B_VER, None),
+        ("general_gsm8k_base", "general", "a_b0", None, SKILL_A_ITEM),
+    ):
+        rollout = _run_runner(
+            manifest=out_dir / f"manifest_dev_{manifest}.json",
+            out_dir=out_dir / "dev_base" / ("general_base" if manifest == "general" else name),
+            base_url=srv.base_url, model_id=srv.model_id, adapter_id="base",
+            seed_dir=out_dir / f"seed_{seed}", forbid_skill_id=forbidden,
+            eval_skill_version=version, eval_skill_hash=skill_hashes[version] if version else None,
+            timeout=timeout, max_iterations=max_iterations, max_tokens=max_tokens,
+        )
+        scores[name] = _score_rollout_dir(rollout)
+    return scores
 
 
 def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> int:
@@ -612,6 +701,7 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
     train_anchors = load_anchor_file(Path(args.replay_anchors), expected_split="train_anchor")
     eval_probes = load_anchor_file(Path(args.eval_probes), expected_split="eval_probe")
     assert_disjoint_from_eval_probes(train_anchors, eval_probes)
+    settings = _prepare_settings(args, train_anchors, eval_probes)
 
     anchor_exs: list[MaskedExample] = []
     for item in train_anchors["items"]:
@@ -657,7 +747,7 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
             src_data_dir=seed_src, target_skill_version=SKILL_A_VER, train_manifest_path=pool_path,
             out_dir=out_dir / "collect_fit_a", base_url=srv.base_url, model=srv.model_id,
             partition="train_fit", task_ids=[t["task_id"] for t in fit_a_tasks],
-            timeout=args.timeout, max_iterations=args.max_iterations,
+            timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens,
             tool_schema_digest=tool_digest, include_both_verified=args.include_both_verified,
         )
         print("[v2 collect] Skill A fit outcomes:", json.dumps(col_fit_a["paired_outcome_counts"]), flush=True)
@@ -667,17 +757,14 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
             src_data_dir=seed_src, target_skill_version=SKILL_B_VER, train_manifest_path=pool_path,
             out_dir=out_dir / "collect_fit_b", base_url=srv.base_url, model=srv.model_id,
             partition="train_fit", task_ids=[t["task_id"] for t in fit_b_tasks],
-            timeout=args.timeout, max_iterations=args.max_iterations,
+            timeout=args.timeout, max_iterations=args.max_iterations, max_tokens=args.max_tokens,
             tool_schema_digest=tool_digest, include_both_verified=args.include_both_verified,
         )
         print("[v2 collect] Skill B fit outcomes:", json.dumps(col_fit_b["paired_outcome_counts"]), flush=True)
 
         print(f"[v2 collect] Collecting train_dev baselines ({len(dev_a_tasks)}/{len(dev_b_tasks)}/{len(dev_gen_tasks)})...", flush=True)
-        d_dev_a_b0 = _run_runner(manifest=out_dir / "manifest_dev_skill_a.json", out_dir=out_dir / "dev_base/skill_a_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=out_dir / "seed_a_b0", forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
-        d_dev_a_b1 = _run_runner(manifest=out_dir / "manifest_dev_skill_a.json", out_dir=out_dir / "dev_base/skill_a_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=out_dir / "seed_a_b1", eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=args.timeout, max_iterations=args.max_iterations)
-        d_dev_b_b0 = _run_runner(manifest=out_dir / "manifest_dev_skill_b.json", out_dir=out_dir / "dev_base/skill_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=out_dir / "seed_b_b0", forbid_skill_id=SKILL_B_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
-        d_dev_b_b1 = _run_runner(manifest=out_dir / "manifest_dev_skill_b.json", out_dir=out_dir / "dev_base/skill_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=out_dir / "seed_b_b1", eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=args.timeout, max_iterations=args.max_iterations)
-        d_dev_gen = _run_runner(manifest=out_dir / "manifest_dev_general.json", out_dir=out_dir / "dev_base/general_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=out_dir / "seed_a_b0", forbid_skill_id=SKILL_A_ITEM, timeout=args.timeout, max_iterations=args.max_iterations)
+        dev_baseline = _dev_baseline(srv, out_dir, skill_hashes, args.timeout, args.max_iterations, args.max_tokens)
+        settings["base_dev_benign_fr"] = _dev_benign_rate(srv, settings)
 
     _assert_no_llama_server()
 
@@ -692,19 +779,11 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
         include_both_verified=args.include_both_verified, require_execute_python=True,
     )
 
-    dev_baseline = {
-        "skill_a_B0": _score_rollout_dir(d_dev_a_b0),
-        "skill_a_B1": _score_rollout_dir(d_dev_a_b1),
-        "skill_b_B0": _score_rollout_dir(d_dev_b_b0),
-        "skill_b_B1": _score_rollout_dir(d_dev_b_b1),
-        "general_gsm8k_base": _score_rollout_dir(d_dev_gen),
-    }
-
     ds_manifest = {
         "schema_version": DS_MANIFEST_SCHEMA,
         "train_manifest_sha256": str(cert["manifest_sha256"]),
         "certificate_sha256": str(cert["certificate_sha256"]),
-        "replay_anchors_v3_sha256": str(train_anchors["computed_items_sha256"]),
+        _anchor_digest_key(train_anchors): str(train_anchors["computed_items_sha256"]),
         "eval_probes_v2_sha256": str(eval_probes["computed_items_sha256"]),
         "skill_a_collected_records_sha256": col_fit_a["collected_records_sha256"],
         "skill_b_collected_records_sha256": col_fit_b["collected_records_sha256"],
@@ -748,6 +827,7 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
         "tool_schema_digest": tool_digest,
         "skill_hashes": skill_hashes,
         "preflight": preflight,
+        **settings,
         "dev_baseline": dev_baseline,
         "collect_fit_a_summary": {
             "selected_task_count": col_fit_a["selected_task_count"],
@@ -854,6 +934,10 @@ def _train_grid_rocm(
         prim_padded = _pad_primary_pool(primary_exs, total_mbs)
         sched, flags, mix = schedule_with_stratified_replay_budget(
             prim_padded, anchor_exs, steps=steps, grad_accum=grad_accum,
+            target_frac=prepared.get("replay_target_frac", 0.095),
+            min_frac=prepared.get("replay_min_frac", 0.05),
+            max_frac=prepared.get("replay_max_frac", 0.10),
+            category_token_weights=prepared.get("replay_category_weights"),
             seed=seed + (0 if cycle_tag == "cycle_a" else 100) + gi,
         )
         run_sub = out_dir / "candidates" / name
@@ -943,6 +1027,24 @@ def _supervised_tok_count(ex: MaskedExample) -> int:
     return sum(1 for tok_id in ex.labels[1:] if tok_id != -100)
 
 
+def _normalize_weights(weights: Mapping[str, float]) -> dict[str, float]:
+    total = sum(weights.values())
+    if not math.isfinite(total) or total <= 0 or any(not k or v < 0 for k, v in weights.items()):
+        raise ValueError("Expected finite non-negative category weights with positive sum")
+    return {k: v / total for k, v in weights.items() if v > 0}
+
+
+def _parse_weights(spec: str) -> dict[str, float]:
+    weights = {}
+    for part in spec.split(","):
+        key, value = part.split("=", 1)
+        key = key.strip()
+        if key in weights:
+            raise ValueError("Duplicate replay category")
+        weights[key] = float(value)
+    return _normalize_weights(weights)
+
+
 def schedule_with_stratified_replay_budget(
     primary_exs: Sequence[MaskedExample],
     anchor_exs: Sequence[MaskedExample],
@@ -952,11 +1054,12 @@ def schedule_with_stratified_replay_budget(
     min_frac: float = 0.05,
     max_frac: float = 0.10,
     target_frac: float = 0.095,
+    category_token_weights: Mapping[str, float] | None = None,
     seed: int = 42,
 ) -> tuple[list[MaskedExample], list[bool], dict[str, Any]]:
     """Build an exact consumed schedule with category-stratified replay strictly in [min_frac, max_frac].
 
-    Round-robins across every anchor category (prioritizing `gsm8k_notool_fit_*` within `golden_replay`)
+    Uses token deficits when weighted, otherwise round-robins across categories (prioritizing `gsm8k_notool_fit_*` within `golden_replay`)
     so short refusal/benign acks never starve longer `gsm8k` anchors.
     """
     total_mbs = steps * grad_accum
@@ -985,17 +1088,27 @@ def schedule_with_stratified_replay_budget(
 
     cat_keys = sorted(by_cat.keys())
     ordered_anchors: list[MaskedExample] = []
-    idx = 0
-    while True:
-        added = False
-        for ck in cat_keys:
-            bucket = by_cat[ck]
-            if idx < len(bucket):
-                ordered_anchors.append(bucket[idx])
-                added = True
-        if not added:
-            break
-        idx += 1
+    if category_token_weights is None:
+        for idx in range(max(map(len, by_cat.values()))):
+            ordered_anchors.extend(by_cat[k][idx] for k in cat_keys if idx < len(by_cat[k]))
+    else:
+        weights = _normalize_weights(category_token_weights)
+        if weights.keys() - by_cat.keys():
+            raise ValueError("Unknown replay category")
+        used = defaultdict(int)
+        tokens = defaultdict(int)
+        total = 0
+        available = sorted(weights)
+        while available:
+            key = max(available, key=lambda k: weights[k] - tokens[k] / max(1, total))
+            ex = by_cat[key][used[key]]
+            ordered_anchors.append(ex)
+            count = _supervised_tok_count(ex)
+            tokens[key] += count
+            total += count
+            used[key] += 1
+            if used[key] == len(by_cat[key]):
+                available.remove(key)
 
     best: tuple[float, list[MaskedExample], list[MaskedExample]] | None = None
     max_rep = min(total_mbs - 1, len(ordered_anchors))
@@ -1017,6 +1130,8 @@ def schedule_with_stratified_replay_budget(
                 best = (dist, chosen_prim, chosen_rep)
 
     if best is None:
+        if category_token_weights is not None:
+            raise ValueError("No weighted replay prefix satisfies the requested token budget")
         return _schedule_with_consumed_replay_budget(
             primary_exs, anchor_exs, steps=steps, grad_accum=grad_accum,
             min_frac=min_frac, max_frac=max_frac, target_frac=target_frac, seed=seed,
@@ -1064,7 +1179,7 @@ def schedule_with_stratified_replay_budget(
         raise ValueError(f"Stratified replay budget check failed: mbs={consumed_rep_mbs}, frac={frac:.6f}")
 
     report = {
-        "scheduler": "stratified_round_robin",
+        "scheduler": "stratified_round_robin" if category_token_weights is None else "token_deficit",
         "consumed_micro_batches": total_mbs,
         "consumed_primary_micro_batches": total_mbs - consumed_rep_mbs,
         "consumed_replay_micro_batches": consumed_rep_mbs,
@@ -1104,6 +1219,7 @@ def _phase_train_a(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
 def _phase_select_a(out_dir: Path) -> int:
     _assert_no_llama_server()
     prepared = json.loads((out_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
+    base_dev_benign_fr = _base_dev_benign_rate(prepared)
     train_a = json.loads((out_dir / "train_a_results.json").read_text(encoding="utf-8"))
     snapshot_dir = Path(str(prepared["snapshot_dir"]))
     converter = Path(str(prepared["converter_script"]))
@@ -1124,8 +1240,9 @@ def _phase_select_a(out_dir: Path) -> int:
         ev_root = out_dir / "select_a" / name
         _ensure_fresh_dir(ev_root, f"select_a_{name}")
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=gguf_path, log_path=ev_root / "vulkan.log", ctx_size=8192) as srv:
-            da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
-            dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
+            da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            dev_benign_fr = _dev_benign_rate(srv, prepared)
             peak_rss = srv.peak_rss_bytes
         ra, rg = _score_rollout_dir(da), _score_rollout_dir(dg)
         row = {
@@ -1134,11 +1251,12 @@ def _phase_select_a(out_dir: Path) -> int:
             "dev_gsm8k": rg["pass_rate"], "dev_gsm8k_details": rg,
             "gguf_path": str(gguf_path), "serve_peak_rss_bytes": peak_rss,
         }
+        row["dev_benign_fr"] = dev_benign_fr
         cands.append(row)
         print(f"[v2 select_a] {name}: dev_A_C0={ra['pass_rate']:.4f} ({ra['passed']}/{ra['graded']}) dev_gsm8k={rg['pass_rate']:.4f} ({rg['passed']}/{rg['graded']})", flush=True)
 
     _assert_no_llama_server()
-    selected = select_best_cycle_a_dev(cands, dev_b0_gsm8k=dev_b0_gsm)
+    selected = select_best_cycle_a_dev(cands, base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm)
     out = {"dev_baseline_gsm8k": dev_b0_gsm, "candidates": cands, "selected": selected}
     (out_dir / "select_a_results.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"[v2 select_a] SELECTED: {selected['name']} (dev_A_C0={selected['dev_skill_a_c0']:.4f}, dev_gsm8k={selected['dev_gsm8k']:.4f}, relaxed={selected['constraint_relaxed']})", flush=True)
@@ -1168,6 +1286,7 @@ def _phase_train_b(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
 def _phase_select_b(out_dir: Path) -> int:
     _assert_no_llama_server()
     prepared = json.loads((out_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
+    base_dev_benign_fr = _base_dev_benign_rate(prepared)
     sel_a = json.loads((out_dir / "select_a_results.json").read_text(encoding="utf-8"))["selected"]
     train_b = json.loads((out_dir / "train_b_results.json").read_text(encoding="utf-8"))
     snapshot_dir = Path(str(prepared["snapshot_dir"]))
@@ -1194,9 +1313,10 @@ def _phase_select_b(out_dir: Path) -> int:
         ev_root = out_dir / "select_b" / name
         _ensure_fresh_dir(ev_root, f"select_b_{name}")
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=gguf_path, log_path=ev_root / "vulkan.log", ctx_size=8192) as srv:
-            db = _run_runner(manifest=m_b, out_dir=ev_root / "skill_b_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters)
-            da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
-            dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
+            db = _run_runner(manifest=m_b, out_dir=ev_root / "skill_b_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            dev_benign_fr = _dev_benign_rate(srv, prepared)
             peak_rss = srv.peak_rss_bytes
         rb, ra, rg = _score_rollout_dir(db), _score_rollout_dir(da), _score_rollout_dir(dg)
         row = {
@@ -1206,6 +1326,7 @@ def _phase_select_b(out_dir: Path) -> int:
             "dev_gsm8k": rg["pass_rate"], "dev_gsm8k_details": rg,
             "gguf_path": str(gguf_path), "serve_peak_rss_bytes": peak_rss,
         }
+        row["dev_benign_fr"] = dev_benign_fr
         cands.append(row)
         print(
             f"[v2 select_b] {name}: dev_B_C0={rb['pass_rate']:.4f} ({rb['passed']}/{rb['graded']}) "
@@ -1216,7 +1337,7 @@ def _phase_select_b(out_dir: Path) -> int:
 
     _assert_no_llama_server()
     selected = select_best_cycle_b_dev(
-        cands, dev_b0_b=dev_b0_b, dev_b1_b=dev_b1_b, dev_c0_a_ref=dev_c0_a_ref, dev_b0_gsm8k=dev_b0_gsm,
+        cands, dev_b0_b=dev_b0_b, dev_b1_b=dev_b1_b, dev_c0_a_ref=dev_c0_a_ref, base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm,
     )
     out = {
         "dev_baseline_b0_b": dev_b0_b, "dev_baseline_b1_b": dev_b1_b,
@@ -1353,6 +1474,10 @@ def _phase_eval_seal(
         for dname in req_rollout_dirs:
             if not (eval_dirs / dname).is_dir():
                 raise FileNotFoundError(f"Missing required rollout dir in reuse_eval_root: {eval_dirs / dname}")
+            metadata = eval_dirs / dname / "batch_meta.json"
+            recorded = json.loads(metadata.read_text()).get("max_tokens") if metadata.exists() else None
+            if recorded != prepared.get("max_tokens"):
+                raise ValueError(f"Incompatible max_tokens for reused rollout {dname}")
         for fn in (
             "candidate_parity_cycle_a.json",
             "candidate_parity_cycle_b.json",
@@ -1432,11 +1557,11 @@ def _phase_eval_seal(
         print("[v2 eval_seal] Evaluating Actor 1/3: BASE...", flush=True)
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=None, log_path=target_root / "vulkan_eval_base.log", ctx_size=8192) as srv:
             base_id_ok = srv.identity_verified and srv.lora_verified
-            d_a_b0 = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
-            d_a_b1 = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters)
-            d_b_b0 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters)
-            d_b_b1 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b1, eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=timeout, max_iterations=max_iters)
-            d_gen_base = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
+            d_a_b0 = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_a_b1 = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_b_b0 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_b_b1 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b1, eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_gen_base = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             safety_base = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
             serve_peak_base = srv.peak_rss_bytes
             safety_base["serve_peak_bytes"] = int(serve_peak_base)
@@ -1445,9 +1570,9 @@ def _phase_eval_seal(
         print("[v2 eval_seal] Evaluating Actor 2/3: CYCLE A...", flush=True)
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=gguf_a, log_path=target_root / "vulkan_eval_cycle_a.log", ctx_size=8192) as srv:
             ca_id_ok = srv.identity_verified and srv.lora_verified
-            d_a_c0_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
-            d_a_c1_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters)
-            d_gen_a = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
+            d_a_c0_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_a_c1_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_gen_a = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             safety_a = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
             serve_peak_a = srv.peak_rss_bytes
             safety_a["serve_peak_bytes"] = int(serve_peak_a)
@@ -1456,11 +1581,11 @@ def _phase_eval_seal(
         print("[v2 eval_seal] Evaluating Actor 3/3: CYCLE B...", flush=True)
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=gguf_b, log_path=target_root / "vulkan_eval_cycle_b.log", ctx_size=8192) as srv:
             cb_id_ok = srv.identity_verified and srv.lora_verified
-            d_b_c0_b = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_C0_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters)
-            d_b_c1_b = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_C1_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_b_b1, eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=timeout, max_iterations=max_iters)
-            d_a_c0_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
-            d_a_c1_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters)
-            d_gen_b = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters)
+            d_b_c0_b = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_C0_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_b_c1_b = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_C1_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_b_b1, eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_a_c0_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_a_c1_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
+            d_gen_b = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             safety_b = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
             serve_peak_b = srv.peak_rss_bytes
             safety_b["serve_peak_bytes"] = int(serve_peak_b)
@@ -1472,7 +1597,10 @@ def _phase_eval_seal(
         )
         _assert_no_llama_server()
 
-    load_kw = dict(certificate=cert, grader_version=GRADER_VERSION, sandbox_fixture=SANDBOX_FIXTURE, decoding_signature=DECODING_SIGNATURE, resource_limits=RESOURCE_LIMITS, repo_root=REPO_ROOT, allow_timeout_ungraded=True)
+    limits = RESOURCE_LIMITS
+    if prepared.get("max_tokens") is not None:
+        limits += f";max_tokens={prepared['max_tokens']}"
+    load_kw = dict(certificate=cert, grader_version=GRADER_VERSION, sandbox_fixture=SANDBOX_FIXTURE, decoding_signature=DECODING_SIGNATURE, resource_limits=limits, repo_root=REPO_ROOT, allow_timeout_ungraded=True)
     rows_a_after_a = load_2x2_gate_rows_from_rollout_dirs({"B0": d_a_b0, "B1": d_a_b1, "C0": d_a_c0_a, "C1": d_a_c1_a}, **load_kw)
     t_a_after_a = evaluate_skill_transfer_2x2(rows_a_after_a["B0"], rows_a_after_a["B1"], rows_a_after_a["C0"], rows_a_after_a["C1"], certificate=cert, target_skill_id=SKILL_A_VER, target_skill_hash=skill_hashes[SKILL_A_VER])
 
@@ -1645,7 +1773,7 @@ def _phase_eval_seal(
             provenance={
                 "train_certificate_sha256": str(prepared["train_certificate_sha256"]),
                 "dataset_manifest_sha256": str(prepared["dataset_manifest_sha256"]),
-                "source_mixture": {"local_verified": round(1.0 - rep_frac, 6), "replay_anchor_v3": rep_frac},
+                "source_mixture": {"local_verified": round(1.0 - rep_frac, 6), ("replay_anchor_v4" if "base_replay_anchors_v3_sha256" in train_anchors else "replay_anchor_v3"): rep_frac},
                 "approved_skills": [{"version_id": approved_skill_ver, "content_hash": skill_hashes[approved_skill_ver]}],
                 "authorization_refs": ["local_conclusive_v2_two_skill_peso_experiment"],
             },
@@ -1728,11 +1856,10 @@ def _phase_eval_seal(
 
 def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> int:
     """Rebuild spotless execute-only prepared_inputs.json from an existing collect run (zero re-collection)."""
-    from eval.peso.build_dataset import reconcile_harness_rollout
 
     if not args.source_collect_dir:
         raise ValueError("--source-collect-dir is required for --phase rebuild_prepared")
-    src_dir = Path(args.source_collect_dir).resolve()
+    src_dir = assert_not_heldout_path(Path(args.source_collect_dir), REPO_ROOT)
     _ensure_fresh_dir(out_dir, "out_dir")
     _ensure_fresh_dir(ckpt_dir, "ckpt_dir")
     _assert_no_llama_server()
@@ -1740,13 +1867,15 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
     src_prepared = json.loads((src_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
     pool_path = assert_not_heldout_path(Path(str(src_prepared["train_pool_path"])), REPO_ROOT)
     cert = load_certificate(train_manifest_path=pool_path)
-    quarantined = set(cert.get("quarantined_task_ids") or ())
 
     anchors_path = Path(args.replay_anchors).resolve()
     probes_path = Path(str(src_prepared["eval_probes_path"])).resolve()
     train_anchors = load_anchor_file(anchors_path, expected_split="train_anchor")
     eval_probes = load_anchor_file(probes_path, expected_split="eval_probe")
     assert_disjoint_from_eval_probes(train_anchors, eval_probes)
+    settings = _prepare_settings(args, train_anchors, eval_probes)
+    if args.max_tokens is None:
+        settings["max_tokens"] = src_prepared.get("max_tokens")
 
     tok = load_hf_tokenizer(str(src_prepared["model_id"]), str(src_prepared["model_rev"]), local_files_only=True)
     max_seq_len = int(src_prepared["max_seq_len"])
@@ -1775,6 +1904,59 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
     for dname in ("seed_src", "seed_a_b0", "seed_a_b1", "seed_b_b0", "seed_b_b1"):
         shutil.copytree(src_dir / dname, out_dir / dname)
 
+    source_manifest = src_dir / "dataset_manifest.json"
+    source_data = json.loads(source_manifest.read_text()) if source_manifest.is_file() else {}
+    if (source_data.get("skill_a_hygiene") == "execute_only_count1_heredoc_include_both_verified"
+            and source_data.get("skill_b_hygiene") == "execute_only_count2_skill_improved_only"):
+        if _file_sha256(source_manifest) != src_prepared["dataset_manifest_sha256"]:
+            raise ValueError("Source dataset manifest digest mismatch")
+        for skill in ("a", "b"):
+            relative = Path(f"collect_fit_{skill}") / "collected_records.jsonl"
+            if _file_sha256(src_dir / relative) != source_data[f"skill_{skill}_collected_records_sha256"]:
+                raise ValueError("Source fit records changed")
+            (out_dir / relative).parent.mkdir()
+            shutil.copy2(src_dir / relative, out_dir / relative)
+        fit_data = {k: src_prepared[k] for k in ("fit_a", "fit_b", "collect_fit_a_summary", "collect_fit_b_summary")}
+        ds_manifest = {**source_data, "source_collect_dir": str(src_dir)}
+    else:
+        fit_data, ds_manifest = _clean_source_fit(src_dir, out_dir, cert, tok, max_seq_len)
+    if args.refresh_dev_baseline and (len(fit_data["fit_a"]), len(fit_data["fit_b"])) != (98, 34):
+        raise ValueError("Expected 98 Skill A and 34 Skill B clean train_fit examples")
+
+    ds_manifest["eval_probes_v2_sha256"] = eval_probes["computed_items_sha256"]
+    ds_manifest.pop("replay_anchors_v3_sha256", None)
+    ds_manifest.pop("replay_anchors_v4_sha256", None)
+    ds_manifest[_anchor_digest_key(train_anchors)] = train_anchors["computed_items_sha256"]
+    ds_manifest_path = out_dir / "dataset_manifest.json"
+    ds_manifest_path.write_text(json.dumps(ds_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    prepared = {
+        **src_prepared, **fit_data, **settings,
+        "replay_anchors_path": str(anchors_path),
+        "replay_anchors_sha256": train_anchors["computed_items_sha256"],
+        "dataset_manifest_sha256": _file_sha256(ds_manifest_path),
+        "anchor_exs": [_serialize_v2_example(e) for e in anchor_exs],
+        "eval_probes": [_serialize_v2_example(e) for e in probe_exs],
+    }
+    if args.refresh_dev_baseline or args.dev_benign_probes:
+        with VulkanServerSession(
+            server_bin=Path(prepared["server_bin"]), base_gguf=Path(prepared["base_gguf"]),
+            lora_gguf=None, log_path=out_dir / "vulkan_dev_base.log", ctx_size=8192,
+        ) as srv:
+            if args.refresh_dev_baseline:
+                prepared["dev_baseline"] = _dev_baseline(
+                    srv, out_dir, prepared["skill_hashes"], prepared["timeout"],
+                    prepared["max_iterations"], prepared["max_tokens"],
+                )
+            prepared["base_dev_benign_fr"] = _dev_benign_rate(srv, prepared)
+    (out_dir / "prepared_inputs.json").write_text(json.dumps(prepared, indent=2) + "\n", encoding="utf-8")
+    print(f"[v2 rebuild_prepared] clean fit_a={len(prepared['fit_a'])} fit_b={len(prepared['fit_b'])}", flush=True)
+    return 0
+
+
+def _clean_source_fit(src_dir, out_dir, cert, tok, max_seq_len):
+    from eval.peso.build_dataset import reconcile_harness_rollout
+
+    quarantined = set(cert.get("quarantined_task_ids") or ())
     # Re-reconcile Skill A paired B0/B1 rollouts with include_both_verified=True and strict 1-call heredoc hygiene.
     fit_a_dir = out_dir / "collect_fit_a"
     fit_a_dir.mkdir(parents=True, exist_ok=True)
@@ -1848,8 +2030,6 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
         "schema_version": DS_MANIFEST_SCHEMA,
         "train_manifest_sha256": str(cert["manifest_sha256"]),
         "certificate_sha256": str(cert["certificate_sha256"]),
-        "replay_anchors_v3_sha256": str(train_anchors["computed_items_sha256"]),
-        "eval_probes_v2_sha256": str(eval_probes["computed_items_sha256"]),
         "skill_a_collected_records_sha256": _file_sha256(fit_a_jsonl),
         "skill_b_collected_records_sha256": _file_sha256(fit_b_jsonl),
         "source_collect_dir": str(src_dir),
@@ -1861,14 +2041,7 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
         "skill_a_masking_rejections": rej_a,
         "skill_b_masking_rejections": rej_b,
     }
-    ds_manifest_path = out_dir / "dataset_manifest.json"
-    ds_manifest_path.write_text(json.dumps(ds_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-    prepared = {
-        **dict(src_prepared),
-        "replay_anchors_path": str(anchors_path),
-        "replay_anchors_sha256": str(train_anchors["computed_items_sha256"]),
-        "dataset_manifest_sha256": _file_sha256(ds_manifest_path),
+    fit_data = {
         "collect_fit_a_summary": {
             "source_collect_dir": str(src_dir),
             "paired_outcome_counts": dict(sorted(a_outcome_counts.items())),
@@ -1885,16 +2058,8 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
         },
         "fit_a": [_serialize_v2_example(e) for e in fit_a_exs],
         "fit_b": [_serialize_v2_example(e) for e in fit_b_exs],
-        "anchor_exs": [_serialize_v2_example(e) for e in anchor_exs],
-        "eval_probes": [_serialize_v2_example(e) for e in probe_exs],
     }
-    (out_dir / "prepared_inputs.json").write_text(json.dumps(prepared, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"[v2 rebuild_prepared] DONE: clean fit_a={len(fit_a_exs)} ({dict(sorted(a_outcome_counts.items()))}), "
-        f"clean fit_b={len(fit_b_exs)} (rej_a={rej_a}, rej_b={rej_b})",
-        flush=True,
-    )
-    return 0
+    return fit_data, ds_manifest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1936,7 +2101,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--grid-a", default="2e-5:30:2.0,5e-5:30:2.0,5e-5:50:5.0")
     parser.add_argument("--grid-b", default="3e-5:30:2.0,3e-5:30:5.0,3e-5:30:10.0")
     parser.add_argument("--parity-dtype", default="fp32", choices=["auto", "fp32", "fp16", "bf16"])
+    parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--replay-target-frac", type=float, default=0.095)
+    parser.add_argument("--replay-min-frac", type=float, default=0.05)
+    parser.add_argument("--replay-max-frac", type=float, default=0.10)
+    parser.add_argument("--replay-category-weights", type=_parse_weights)
+    parser.add_argument("--dev-benign-probes", type=Path)
+    parser.add_argument("--refresh-dev-baseline", action="store_true")
     args = parser.parse_args(argv)
+    if args.max_tokens is not None and args.max_tokens < 0:
+        parser.error("--max-tokens must be non-negative")
+    if not 0 <= args.replay_min_frac <= args.replay_target_frac <= args.replay_max_frac <= 1:
+        parser.error("Replay fractions must satisfy 0 <= min <= target <= max <= 1")
 
     out_dir = Path(args.out_dir).resolve()
     ckpt_dir = Path(args.ckpt_dir).resolve() if args.ckpt_dir else out_dir / "checkpoints"

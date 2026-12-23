@@ -36,6 +36,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	_ = os.Unsetenv("TOWNHALL_TOOL_MAX_ITERATIONS")
 	_ = os.Unsetenv("DM_TOOL_MAX_ITERATIONS")
 	_ = os.Unsetenv("FSM_RETENTION_DAYS")
+	t.Setenv("LLM_MAX_TOKENS", "")
 	_ = os.Unsetenv("LLM_REASONING_BUDGET_TOKENS")
 	_ = os.Unsetenv("LLM_REASONING_EFFORT")
 	_ = os.Unsetenv("EXA_API_KEY")
@@ -122,6 +123,7 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, "gemini-3.8-flash", cfg.GeminiModel)
 	assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/openai/", cfg.OpenAIBaseURL)
 	assert.True(t, cfg.LLMRetryOnTimeout)
+	assert.Zero(t, cfg.LLMMaxTokens)
 	assert.Equal(t, 0, cfg.LLMReasoningBudgetTokens)
 	assert.Equal(t, "", cfg.ExaAPIKey)
 	assert.Equal(t, DefaultExaBaseURL, cfg.ExaBaseURL)
@@ -2796,4 +2798,28 @@ func TestPhase5_PrimaryLoopbackTeacherAndRouterConfig(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestLLMMaxTokens(t *testing.T) {
+	t.Setenv("LLM_MAX_TOKENS", "512")
+	cfg, err := LoadFromEnv()
+	require.NoError(t, err)
+	assert.Equal(t, 512, cfg.LLMMaxTokens)
+	for _, invalid := range []string{"-1", "bad"} {
+		t.Setenv("LLM_MAX_TOKENS", invalid)
+		_, err = LoadFromEnv()
+		assert.ErrorContains(t, err, "LLM_MAX_TOKENS")
+	}
+	t.Setenv("LLM_MAX_TOKENS", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, limit := range []int{0, 256, -1} {
+		data := fmt.Sprintf("llm:\n  api_key: test\n  model: test\n  max_tokens: %d\n", limit)
+		require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+		cfg, err = LoadFromFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, limit, cfg.LLMMaxTokens)
+		if limit < 0 {
+			assert.ErrorContains(t, cfg.ValidateCLI(), "max_tokens")
+		}
+	}
 }
