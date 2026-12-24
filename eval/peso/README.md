@@ -142,7 +142,21 @@ receives training loss.
 The [CoCoNot dataset card](https://huggingface.co/datasets/allenai/coconot#dataset-structure)
 documents test-only contrast data and limited answer coverage. The builder
 writes blank contrast training targets to `contrast_review_queue.jsonl` in
-the corpus directory. For each approved answer, copy the record into
+the corpus directory. Start or resume the interactive reviewer from the
+repository root with
+
+```bash
+uv run --project eval/peso --no-sync python -m eval.peso.review_contrast
+```
+
+Type an answer, press Enter, then confirm with `y` to approve it. Each
+approval appends one record to `reviewed_contrast.jsonl` and calls `fsync`
+before the counter advances. Restarting skips approved IDs. Use `/multi`
+for multiline input (finish with a line containing only `.`), `/skip` to
+defer a prompt until the next session, or `/quit` to exit. The pilot needs
+80 usable answers. Finish review before sampling so the file digest stays fixed.
+
+For manual review, copy each approved record into
 `reviewed_contrast.jsonl` there, keep its original `id` and `prompt_sha256`,
 fill in `response`, and set `reviewed` to true. Only reviewed missing
 training labels are accepted. The sampler pins the review file digest and
