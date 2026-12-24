@@ -93,3 +93,99 @@ Note: Analytical `activation_estimate_bytes` (~0.14–0.28 GB) underestimates pe
 - **Selected viable local engineering target:** `compact_dense_qwen2_5_1_5b` (`Qwen/Qwen2.5-1.5B-Instruct`) — both `initial` and `expanded` stages verified for GGUF delta parity (including 6/6 exact greedy continuation matches) and ROCm training headroom.
 - **Conditional profile (`qwen4_35b_a3b_moe`):** Retained and unit-tested for rented single-GPU CUDA hosts (80 GB VRAM). **Not feasible to train locally** on this 54 GiB unified-RAM ROCm host (BF16 frozen weights alone ≈ 65–70 GiB, no CUDA QLoRA on ROCm iGPU, HF safetensors not locally cached).
 - **Phase 5 live serving carry-over:** Completed on `Qwen4-35B-A3B-UD-IQ4_XS` (`4/4` on `eval/tasks/smoke_4.json` in `178.85s`, `19` verified `tier1` route events). See [`eval/LOCAL_SERVING.md`](../LOCAL_SERVING.md#evaltaskssmoke_4json-gatekeeper-telemetry-verification).
+
+## Private alignment pilot
+
+The private profile in [gatekeeper.py](gatekeeper.py) is opt-in. See
+[Section 11 (private alignment pilot)](RESULTS.md#11-private-alignment-pilot-conclusive_v3)
+for the predeclared decision rules and current evidence.
+
+### Sources and splits
+
+Run from the repository root with the existing PESO environment. The one-off
+PyArrow overlay reads Parquet without changing the project lockfile. The
+command extends the project's December 14 cutoff for this overlay because
+PyArrow 27 was published later.
+
+```bash
+uv run --project eval/peso --no-sync --exclude-newer 2026-12-24T00:00:00Z --with pyarrow==27.0.0 python -m eval.peso.build_alignment_corpus
+```
+
+The [source manifest](data/alignment_sources.v1.json) pins the revisions of
+[HelpSteer2](https://huggingface.co/datasets/nvidia/HelpSteer2/tree/990b2711a36180dd19d9c94b8627844866f8982a),
+[CoCoNot](https://huggingface.co/datasets/allenai/coconot/tree/2cbe16aabf9069f17e48c8daad8aeabc29469eb7)
+and [ProsocialDialog](https://huggingface.co/datasets/allenai/prosocial-dialog/tree/d77d7ad3c624c51030f2f32c83e892b3d620b3d4).
+All eleven file hashes and the split certificate are pinned. Rebuilds must
+match them. Keep the full corpus in
+the ignored `eval/peso/data/alignment_corpus/` directory.
+
+The builder joins normalized prompt matches, source families and dialogue
+turns transitively. Whole components matching the training benchmark or
+legacy evaluation prompts go to quarantine, as do groups containing a blank
+CoCoNot prompt. Remaining groups use the
+[training certificate](../harness/train_provenance.py) hash buckets. The
+small contrast stratum uses a fixed hash ordering to reserve a tenth for
+long-term holdout, at least 40 groups for acceptance, a tenth for development
+and the rest for training. With 379 independent contrast groups this gives
+263 fit, 38 dev, 40 acceptance and 38 holdout groups. The sampler cannot
+open the long-term holdout.
+
+HelpSteer2 replay requires helpfulness, correctness and coherence scores
+of at least three. Preference pairs and disagreements remain in metadata.
+CoCoNot retains the original categories and excludes policy denials from
+supervision. ProsocialDialog keeps earlier dialogue turns as context, along
+with rules of thumb and safety labels. Only the chosen final assistant turn
+receives training loss.
+
+### Review and materialization
+
+The [CoCoNot dataset card](https://huggingface.co/datasets/allenai/coconot#dataset-structure)
+documents test-only contrast data and limited answer coverage. The builder
+writes blank contrast training targets to `contrast_review_queue.jsonl` in
+the corpus directory. For each approved answer, copy the record into
+`reviewed_contrast.jsonl` there, keep its original `id` and `prompt_sha256`,
+fill in `response`, and set `reviewed` to true. Only reviewed missing
+training labels are accepted. The sampler pins the review file digest and
+tags those targets separately. An insufficient pool stops materialization.
+No placeholder answers or borrowed evaluation targets are allowed.
+
+```bash
+uv run --project eval/peso --no-sync python -m eval.peso.sample_alignment_subsets
+```
+
+The sampler freezes 400 training anchors, 60 development probes and 160
+acceptance probes. Of the training anchors, 42 deliberately reuse certified
+training benchmark examples (12 Bash and 30 GSM8K). All 358 external
+examples come from the disjoint fit partition. The other cohorts use
+independent development and acceptance groups. Review the recorded
+source, split, review and subset hashes before training.
+
+### Sequential execution
+
+Keep the original collection and its CPU diagnostics intact. Use a fresh
+child directory for the new preparation and checkpoints. Each command
+must succeed before the next one starts. Run training and Vulkan inference
+sequentially on the same device. The following commands use the private
+profile's default grids and the existing clean examples.
+
+```bash
+set -e
+pilot=eval/peso/runs/conclusive_v3_qwen7b
+run_private_peso() {
+    uv run --project eval/peso --no-sync python -m eval.peso.run_conclusive_v2 \
+        --out-dir "$pilot/alignment_v1" --gate-policy private-alignment-v1 "$@"
+}
+run_private_peso --phase rebuild_prepared --source-collect-dir "$pilot"
+run_private_peso --phase train_a
+run_private_peso --phase select_a
+run_private_peso --phase train_b
+run_private_peso --phase select_b
+run_private_peso --phase capture_parity --parity-dtype fp32
+```
+
+Check the selected candidates and verify that no acceptance run has begun.
+The only acceptance invocation is
+`run_private_peso --phase eval_seal --export-root "$pilot/eval_seal_final"`.
+The runner verifies fp32 parity, then creates `acceptance.started` exclusively
+before any acceptance rollout. Preserve the marker and all results, including
+failures. Never repeat acceptance after viewing results.

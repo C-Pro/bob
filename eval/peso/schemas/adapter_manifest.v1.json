@@ -196,6 +196,7 @@
       "additionalProperties": false,
       "required": ["gate_policy_digest", "eval_suite_digests", "report_path", "report_sha256", "outcome"],
       "properties": {
+        "gate_policy_version": { "type": "string", "minLength": 1 },
         "gate_policy_digest": { "$ref": "#/$defs/sha256" },
         "eval_suite_digests": {
           "type": "object",

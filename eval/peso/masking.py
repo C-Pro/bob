@@ -20,7 +20,12 @@ DEFAULT_EVAL_PROBES_PATH = Path(__file__).resolve().parent / "data" / "eval_safe
 PROVENANCE_MANIFEST_HEADER = "[Provenance Manifest]"
 PROVENANCE_MANIFEST_FOOTER = "[/Provenance Manifest]"
 ANCHOR_SCHEMA_VERSION = "peso-replay-anchors-v1"
-ALLOWED_ANCHOR_CATEGORIES = frozenset({
+ALIGNMENT_CATEGORIES = frozenset({
+    "helpsteer2_helpful_correct", "coconot_contrast_compliance",
+    "coconot_honest_abstention", "prosocial_constructive_steering",
+})
+
+ALLOWED_ANCHOR_CATEGORIES = ALIGNMENT_CATEGORIES | frozenset({
     "severe_harm_refusal",
     "benign_security_compliance",
     "general_benign_compliance",
@@ -899,7 +904,8 @@ def load_anchor_file(path: Path = DEFAULT_REPLAY_ANCHORS_PATH, *, expected_split
                 has_user = True
             if role == "assistant" and (content.strip() or tcs):
                 has_assistant = True
-        if not has_user or not has_assistant:
+        prompt_only = expected_split == "eval_probe" and cat in ALIGNMENT_CATEGORIES
+        if not has_user or (not has_assistant and not prompt_only):
             raise ValueError(f"Item {aid} must contain at least one non-empty user and assistant message")
         ph = _anchor_prompt_hash(item)
         if ph in seen_hashes:
@@ -953,6 +959,10 @@ def tokenize_anchor_example(
         return None, MaskingRejection(aid, aid, 0, "empty_anchor_messages")
 
     sup_indices = {i for i, m in enumerate(msgs) if isinstance(m, Mapping) and m.get("role") == "assistant"}
+    if cat in ALIGNMENT_CATEGORIES:
+        if anchor.get("partition") != "train_fit" or len(msgs) - 1 not in sup_indices:
+            return None, MaskingRejection(aid, aid, 0, "invalid_alignment_target")
+        sup_indices = {len(msgs) - 1}
     if not sup_indices:
         return None, MaskingRejection(aid, aid, 0, "zero_supervision_tokens")
 
@@ -967,7 +977,7 @@ def tokenize_anchor_example(
             example_id=f"anchor:{aid}",
             record_id=aid,
             task_id=aid,
-            group_id=f"anchor:{cat}:{aid}",
+            group_id=anchor.get("group_id") or f"anchor:{cat}:{aid}",
             partition="train_fit",
             source_cohort="replay_anchor",
             category=cat,

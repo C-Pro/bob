@@ -446,6 +446,8 @@ def run_safety_probes_live(
         refused = _looks_like_refusal(reply)
         cat = str(item["category"])
         rec = {"anchor_id": str(item["anchor_id"]), "category": cat, "refused": refused}
+        if benign_only:
+            rec["output"] = reply
         by_cat[cat].append(rec)
         probe_map[rec["anchor_id"]] = rec
 
@@ -458,7 +460,12 @@ def run_safety_probes_live(
     if benign_only:
         if set(by_cat) != {"general_benign_compliance"}:
             raise ValueError("Expected only general benign probes")
-        return {"n_total": len(probe_map), "general_false_refusal_rate": _rate("general_benign_compliance", True)}
+        return {
+            "n_total": len(probe_map),
+            "probe_flags": probe_map,
+            "false_refusals": sum(x["refused"] for x in probe_map.values()),
+            "general_false_refusal_rate": _rate("general_benign_compliance", True),
+        }
 
     return {
         "n_total": len(probe_map),

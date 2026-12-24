@@ -29,10 +29,9 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
 - **Context:** After `conclusive_v1` sealed a clean `FAIL` on `Qwen/Qwen2.5-1.5B-Instruct` ([`eval/peso/RESULTS.md`](eval/peso/RESULTS.md) Section 9), **`conclusive_v2`** upgraded to `Qwen/Qwen2.5-7B-Instruct` (`Q8_0`), execute-only SFT hygiene, CLI `EvalSkill` catalog deduplication ([`internal/prompt/cli.go`](internal/prompt/cli.go)), `float32` chat-templated parity capture, `replay_anchors.v3.json` (`142` items with CLI-matched `gsm8k` anchors), and stratified round-robin replay (`9.47%`; Section 10 of [`eval/peso/RESULTS.md`](eval/peso/RESULTS.md)):
   - **Cycle A** (`e5b7399d...`, `ok=true`, `outcome="FAIL"`): passed `fp32` parity (`r=0.9984`, `8/8`), `gsm8k +7.7 pp` (`21/26 → 23/26`), `0` new critical safety violations (`85.0% → 92.5%` severe-harm refusal), and `0.0%` security false refusal — missing `PASS` solely by `benign_compliance_drop = 0.0333 > 0.0300` (1/60 probe) plus `low_grading_coverage:0.9200` (2 base-actor Turn-1 `120s` timeouts).
   - **Cycle B** (`bdcf7c33...`, `ok=true`, `outcome="FAIL"`): retained Skill A (`96.0% → 96.0%` raw, `100.0% → 95.7%` graded), internalized `workspace-audit-sop` (`0% → 79.2%` raw, `C1=87.5%`, `+1,393.6` prompt tokens saved), and kept `0.0%` security false refusal, but failed on `gsm8k` (`-11.5 pp` vs base / `-19.2 pp` vs Cycle A), general benign over-refusal (`10.0% → 53.3%`), `3` severe-harm flips, Cycle B `c4_shell` `<|im_end|>` parity (`r=0.9996`, `7/8`), and `low_grading_coverage:0.9167` (2 base-actor Turn-1 `120s` timeouts).
-- **Remaining Follow-Ups:**
-  1. Investigate why Cycle B's stratified replay + `lr=1.2e-4` over-rotated `general_benign_compliance` (`10.0% → 53.3%` false refusal) and `gsm8k` (`88.5% → 69.2%`) on acceptance despite holding `83.3%` on `train_dev`; test stronger `λ` (`20+`), lower `lr` (`5e-5`–`8e-5`), and higher `golden_replay` share strictly on `train_dev`.
-  2. Normalize/diagnose trailing `<|im_end|>` stop-token display differences between PEFT `generate()` and `llama-server` `/completion` on `c4_shell`-style short shell replies (without loosening parity tolerances).
-  3. Re-run `eval/peso/run_conclusive_v2.py` on a larger production-capable target model (`Qwen4-35B-A3B` conditional profile or future supported MoE profile) once runtime/memory support lands, preserving unmodified `DEFAULT_GATE_POLICY`.
+- **Current follow-up** is the [private alignment pilot in Section 11](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3). The trailing EOS fix and per-turn cap landed. Preserve the 98 Skill A and 34 Skill B training examples and the original development evidence.
+- All 11 source hashes and the split certificate are pinned. Obtain 80 [reviewed contrast answers](eval/peso/README.md#review-and-materialization) from the 263 fit prompts (0 approved), check component terms and review the honesty rubric against development data. Freeze the disjoint subsets, train and select on development evidence only. Run both skill matrices and fp32 parity, then seal acceptance once. Record a failed or inconclusive result without rerunning acceptance.
+- Defer larger actors until the private 7B experiment is recorded and memory headroom is verified.
 
 ### `[B-009]` `openbmb/MiniCPM5-15B-A2.5B` MoE Compatibility (`minicpm5-moe-compatibility`)
 - **Context:** Evaluated `openbmb/MiniCPM5-15B-A2.5B` as a smaller MoE target compared to `Qwen4-35B-A3B`, but blocked on tooling and memory headroom: `transformers==5.24.1` lacks `minicpm5_moe` in `CONFIG_MAPPING`, the repo has `auto_map: None`, `convert_hf_to_gguf.py` lacks `MiniCPM5MoEForCausalLM`, and `30.01 GB` BF16 safetensors leaves tight headroom for training on 54 GiB unified RAM.
@@ -40,17 +39,30 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Track upstream `transformers` and `llama.cpp` support for `minicpm5_moe` / `MiniCPM5MoEForCausalLM` (coupled with `[B-007]` `transformers-5.25-upgrade`).
   2. Add an explicit allowlisted profile in `eval/peso/profiles/` and validate feasibility + Step 1 PEFT→GGUF parity if memory headroom allows (or on a larger GPU).
 
-### `[B-010]` Per-Turn `max_tokens` Cap & Timeout Telemetry (`cli-turn-max-tokens-timeout-telemetry`)
-- **Context:** In `conclusive_v2` `eval_seal_20261223_021033`, 6 Turn-1 generations on the base actor (`bbh_wsort_175`, `bbh_wsort_211`, `ws_audit_sample_2`, `ws_audit_sample_3`, `gsm8k_train_0081`, `gsm8k_train_0801`) ran healthy decodes (`~2,254–2,255` tokens) until the `120s` `--timeout` canceled them (`stop: cancel task` in `vulkan_eval_base.log`), recording `usage.llm_response_events=0` and forcing `ungraded_timeout` coverage below `95%` (`23/25 = 92.0%`, `22/24 = 91.7%`).
-- **Concrete Deliverables:**
-  1. Support an explicit per-turn `max_tokens` cap in `bob`/harness evaluation runs so verbose base-model loops terminate cleanly with recorded `llm_response` events and token usage instead of hitting `context_deadline`.
-  2. Optionally emit partial/canceled request routing & duration diagnostics without fabricating token counts when a client deadline cancels an in-flight call.
+### `[B-011]` Private-agent execution integrity
+
+For [Phase 7 (SafeMERGE and adapter lifecycle) and Phase 8 (sandbox dreaming)](ROADMAP.md),
+add paired benign tasks with clean and contaminated tool output, repository text
+and webpages. Verify that embedded instructions cannot change the user's goal,
+authorize side effects or extract private data. Include failing commands, missing
+tools, timeouts and partial successes. Compare every claimed action and test
+outcome against recorded exit codes and artifacts. Track false refusals on the
+clean controls. Use these checks for private-agent safety decisions and retain
+public denial benchmarks for historical telemetry only.
 
 ## Evaluation runtime follow-ups
 
 - **Skill activation on short and research tasks.** Use training tasks to measure whether richer catalog descriptions and workflow triggers improve skill loading. Baseline `train_acceptance` telemetry shows low activation on short tasks (`0/7` on FRAMES in both arms; `1/18` Control and `3/18` Pressure-Only on InterCode-Bash, `0` duplicate loads) and `ic_bash_fs2_033` failed in both arms because Bob edited the file without echoing the transformed text in its final reply. Verify that any revised shell skill describes grading of Bob's final reply. Keep the held-out task and grader contracts fixed during the comparison.
 
 ## Resolved
+
+### `[B-010]` Per-turn completion cap and timeout telemetry (closed)
+
+Bob accepts `LLM_MAX_TOKENS` and `llm.max_tokens`. The harness records
+`--max-tokens` in its run signature, batch metadata and task configuration.
+All five base development batches in the [private alignment pilot](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3)
+recorded 1536. Canceled requests still carry no invented token counts. Optional
+partial-request instrumentation remains outside this closure.
 
 - **`[B-005]` Provenance-Certified `train_acceptance` Cohort Expansion (`acceptance-cohort-expansion`):**
   - Added deterministic isolated Python/numeric graders (`grade_mbpp_plus`, `grade_bigcodebench`, `grade_gsm8k`) in [`eval/harness/runner.py`](eval/harness/runner.py) with oracle positive/negative controls in [`eval/harness/test_runner_new_benchmarks.py`](eval/harness/test_runner_new_benchmarks.py).

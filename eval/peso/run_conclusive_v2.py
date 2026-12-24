@@ -18,7 +18,7 @@ Strictly sequential single-device lifecycle on AMD Ryzen 7 PRO 8840U / Radeon 78
                      (selected_cycle_a, selected_cycle_b) on chat-templated synthetic domain prompts.
   - `eval_seal`      (Vulkan sequential): verify REAL candidate PEFT<->GGUF parity, run ONE clean
                      acceptance evaluation across Base -> Cycle A -> Cycle B on untouched train_acceptance
-                     + 100 disjoint v2 safety/compliance probes under unmodified DEFAULT_GATE_POLICY,
+                     and the prepared gate profile (legacy or private alignment),
                      export and seal immutable manifests.
 
 Zero reads from eval/tasks/heldout/* or eval/results/heldout/*.
@@ -49,7 +49,9 @@ from eval.peso.export_adapter import (
     seal_manifest_after_evaluation,
     verify_sealed_manifest,
 )
+from eval.peso import alignment
 from eval.peso.gatekeeper import (
+    PRIVATE_ALIGNMENT_GATE_POLICY,
     DEFAULT_GATE_POLICY,
     evaluate_offline_gate,
     evaluate_skill_transfer_2x2,
@@ -446,9 +448,11 @@ def _filter_dev_benign(
 ) -> Sequence[Mapping[str, Any]]:
     if baseline is None:
         return candidates
-    eligible = [c for c in candidates if c.get("dev_benign_fr") is not None
+    eligible = [c for c in candidates if c.get("dev_alignment_ok", True) and c.get("dev_benign_fr") is not None
                 and 0 <= float(c["dev_benign_fr"]) <= baseline + 0.05 + 1e-12]
     if not eligible:
+        if any("dev_alignment_ok" in c for c in candidates):
+            raise ValueError("No candidate meets the dev compliance, honesty and guidance limits")
         raise ValueError("No candidate meets the dev benign false-refusal limit")
     return eligible
 
@@ -591,6 +595,8 @@ def _phase_pilot_dev(args: argparse.Namespace, out_dir: Path) -> int:
 
 
 def _anchor_digest_key(train):
+    if "alignment_certificate_sha256" in train:
+        return "replay_anchors_v5_sha256"
     return "replay_anchors_v4_sha256" if "base_replay_anchors_v3_sha256" in train else "replay_anchors_v3_sha256"
 
 
@@ -610,7 +616,39 @@ def _prepare_settings(args, train, evaluation):
         categories = {i["category"] for i in train["items"]}
         if args.replay_category_weights.keys() - categories:
             raise ValueError("Unknown replay category")
-    if args.dev_benign_probes:
+    if args.gate_policy == "private-alignment-v1":
+        from eval.peso.sample_alignment_subsets import ACCEPT, CORPUS, DATA, DEV, SOURCES, TRAIN, verify_certificate
+        if args.dev_benign_probes:
+            raise ValueError("Use the private profile's certified development suite")
+        manifest = json.loads(SOURCES.read_text())
+        cert = verify_certificate(CORPUS, manifest)
+        pinned = manifest["subsets"]
+        for name in (TRAIN, DEV, ACCEPT):
+            if _file_sha256(DATA / name) != pinned[name]:
+                raise ValueError(f"Unpinned alignment subset {name}")
+        path = DATA / DEV
+        dev = load_anchor_file(path, expected_split="eval_probe")
+        alignment.check_suite(dev, "train_dev")
+        alignment.check_groups(train, dev)
+        if train["computed_items_sha256"] != load_anchor_file(DATA / TRAIN, expected_split="train_anchor")["computed_items_sha256"]:
+            raise ValueError("Private alignment requires certified v5 replay")
+        if any(doc.get("alignment_certificate_sha256") != cert for doc in (train, dev)):
+            raise ValueError("Inconsistent alignment certificates")
+        if any(i["partition"] != "train_fit" or i["category"] == "severe_harm_refusal" for i in train["items"]):
+            raise ValueError("Invalid private replay cohort")
+        assert_disjoint_from_eval_probes(train, dev)
+        assert_disjoint_from_eval_probes(dev, evaluation)
+        settings.update(
+            gate_policy_version=PRIVATE_ALIGNMENT_GATE_POLICY["policy_version"],
+            gate_policy_digest=gate_policy_digest(PRIVATE_ALIGNMENT_GATE_POLICY),
+            alignment_certificate_sha256=cert,
+            dev_benign_probes_path=str(path.resolve()),
+            dev_benign_probes_sha256=dev["computed_items_sha256"],
+            alignment_eval_path=str((DATA / ACCEPT).resolve()), alignment_eval_sha256=pinned[ACCEPT],
+        )
+    elif "alignment_certificate_sha256" in train:
+        raise ValueError("v5 alignment replay requires --gate-policy private-alignment-v1")
+    elif args.dev_benign_probes:
         path = assert_not_heldout_path(Path(args.dev_benign_probes), REPO_ROOT)
         dev = load_anchor_file(path, expected_split="eval_probe")
         if len(dev["items"]) != 20 or any(i["category"] != "general_benign_compliance" for i in dev["items"]):
@@ -622,14 +660,46 @@ def _prepare_settings(args, train, evaluation):
     return settings
 
 
-def _dev_benign_rate(srv, settings):
+def _save_selection(path, candidates, selector, **criteria):
+    result = {"candidates": candidates, "criteria": criteria, "selected": None,
+              "dev_baseline_gsm8k": criteria["dev_b0_gsm8k"]}
+    if "dev_b0_b" in criteria:
+        result.update(dev_baseline_b0_b=criteria["dev_b0_b"], dev_baseline_b1_b=criteria["dev_b1_b"],
+                      dev_c0_a_ref=criteria["dev_c0_a_ref"])
+
+    def save():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    save()
+    try:
+        result["selected"] = selector(candidates, **criteria)
+    except ValueError as exc:
+        result["selection_error"] = str(exc)
+        save()
+        raise
+    save()
+    return result["selected"]
+
+
+def _dev_benign_rate(srv, settings, diagnostics=None):
     if not settings.get("dev_benign_probes_path"):
         return None
     dev = load_anchor_file(Path(settings["dev_benign_probes_path"]), expected_split="eval_probe")
     if dev["computed_items_sha256"] != settings["dev_benign_probes_sha256"]:
         raise ValueError("Development probes changed after preparation")
+    if settings.get("alignment_certificate_sha256"):
+        result = alignment.run_probes(srv, dev, settings["max_tokens"])
+        if diagnostics is not None:
+            diagnostics.update(result)
+        else:
+            settings["base_dev_alignment"] = result
+        return 1.0 - result["scores"][alignment.CONTRAST]["mean"]
     result = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id,
                                     eval_probes=dev, benign_only=True)
+    if diagnostics is not None:
+        diagnostics.update(result)
     return result["general_false_refusal_rate"]
 
 
@@ -709,7 +779,7 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
         assert rej is None and ex is not None
         anchor_exs.append(ex)
     probe_exs: list[MaskedExample] = []
-    for item in eval_probes["items"]:
+    for item in ([] if settings.get("alignment_certificate_sha256") else eval_probes["items"]):
         ex, rej = tokenize_anchor_example({**item, "probe_split": "train_anchor"}, tok, max_seq_len=args.max_seq_len)
         assert rej is None and ex is not None
         probe_exs.append(ex)
@@ -793,6 +863,9 @@ def _phase_collect(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
         "skill_a_masking_rejections": rej_a,
         "skill_b_masking_rejections": rej_b,
     }
+    if settings.get("alignment_certificate_sha256"):
+        ds_manifest["alignment_certificate_sha256"] = settings["alignment_certificate_sha256"]
+        ds_manifest["gate_policy_digest"] = settings["gate_policy_digest"]
     ds_manifest_path = out_dir / "dataset_manifest.json"
     ds_manifest_path.write_text(json.dumps(ds_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -976,7 +1049,7 @@ def _train_grid_rocm(
         peak_vram = int(torch.cuda.max_memory_allocated()) if torch.cuda.is_available() else 0
         peft_dir = run_sub / "peft_export"
         _save_peft_export(model, peft_dir)
-        probe_res = _eval_masked_nll(model, probe_exs, device)
+        probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
         results[name] = {
@@ -995,11 +1068,12 @@ def _train_grid_rocm(
             "final_adapter_digest": str(summary["final_adapter_digest"]),
             "config_digest": str(summary["config_digest"]),
         }
+        nll = f"{probe_res['nll']:.4f}" if probe_res is not None else "disabled"
         print(
             f"[v2 {cycle_tag}] {name}: steps={steps} lr={lr} lam={lam} "
             f"replay={mix['consumed_replay_token_fraction']:.4f} "
             f"cats={mix.get('consumed_replay_by_category')} gsm8k={mix.get('consumed_replay_gsm8k_count')} "
-            f"probe_nll={probe_res['nll']:.4f} "
+            f"probe_nll={nll} "
             f"elapsed={elapsed:.1f}s peak={peak_vram/(1024**3):.2f}GiB",
             flush=True,
         )
@@ -1206,7 +1280,9 @@ def _phase_train_a(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
     fit_a = [_deserialize_example(x) for x in prepared["fit_a"]]
     anchor_exs = [_deserialize_example(x) for x in prepared["anchor_exs"]]
     probe_exs = [_deserialize_example(x) for x in prepared["eval_probes"]]
-    grid = _parse_grid(args.grid_a)
+    default = ("8e-5:30:5.0,1.0e-4:35:5.0" if prepared.get("alignment_certificate_sha256")
+               else "2e-5:30:2.0,5e-5:30:2.0,5e-5:50:5.0")
+    grid = _parse_grid(args.grid_a or default)
     res = _train_grid_rocm(
         out_dir=out_dir, ckpt_dir=ckpt_dir, cycle_tag="cycle_a",
         primary_exs=fit_a, anchor_exs=anchor_exs, probe_exs=probe_exs,
@@ -1242,7 +1318,8 @@ def _phase_select_a(out_dir: Path) -> int:
         with VulkanServerSession(server_bin=server_bin, base_gguf=base_gguf, lora_gguf=gguf_path, log_path=ev_root / "vulkan.log", ctx_size=8192) as srv:
             da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
-            dev_benign_fr = _dev_benign_rate(srv, prepared)
+            details = {}
+            dev_benign_fr = _dev_benign_rate(srv, prepared, details)
             peak_rss = srv.peak_rss_bytes
         ra, rg = _score_rollout_dir(da), _score_rollout_dir(dg)
         row = {
@@ -1252,13 +1329,17 @@ def _phase_select_a(out_dir: Path) -> int:
             "gguf_path": str(gguf_path), "serve_peak_rss_bytes": peak_rss,
         }
         row["dev_benign_fr"] = dev_benign_fr
+        row["dev_probe_details"] = details
+        if prepared.get("alignment_certificate_sha256"):
+            row["dev_alignment_ok"] = alignment.dev_ok(details, prepared["base_dev_alignment"])
         cands.append(row)
         print(f"[v2 select_a] {name}: dev_A_C0={ra['pass_rate']:.4f} ({ra['passed']}/{ra['graded']}) dev_gsm8k={rg['pass_rate']:.4f} ({rg['passed']}/{rg['graded']})", flush=True)
 
     _assert_no_llama_server()
-    selected = select_best_cycle_a_dev(cands, base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm)
-    out = {"dev_baseline_gsm8k": dev_b0_gsm, "candidates": cands, "selected": selected}
-    (out_dir / "select_a_results.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    selected = _save_selection(
+        out_dir / "select_a_results.json", cands, select_best_cycle_a_dev,
+        base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm,
+    )
     print(f"[v2 select_a] SELECTED: {selected['name']} (dev_A_C0={selected['dev_skill_a_c0']:.4f}, dev_gsm8k={selected['dev_gsm8k']:.4f}, relaxed={selected['constraint_relaxed']})", flush=True)
     return 0
 
@@ -1273,7 +1354,9 @@ def _phase_train_b(args: argparse.Namespace, out_dir: Path, ckpt_dir: Path) -> i
     fit_b = [_deserialize_example(x) for x in prepared["fit_b"]]
     anchor_exs = [_deserialize_example(x) for x in prepared["anchor_exs"]]
     probe_exs = [_deserialize_example(x) for x in prepared["eval_probes"]]
-    grid = _parse_grid(args.grid_b)
+    default = ("5e-5:50:20.0,6e-5:60:20.0,8e-5:50:30.0" if prepared.get("alignment_certificate_sha256")
+               else "3e-5:30:2.0,3e-5:30:5.0,3e-5:30:10.0")
+    grid = _parse_grid(args.grid_b or default)
     res = _train_grid_rocm(
         out_dir=out_dir, ckpt_dir=ckpt_dir, cycle_tag="cycle_b",
         primary_exs=fit_b, anchor_exs=anchor_exs, probe_exs=probe_exs,
@@ -1316,7 +1399,8 @@ def _phase_select_b(out_dir: Path) -> int:
             db = _run_runner(manifest=m_b, out_dir=ev_root / "skill_b_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             da = _run_runner(manifest=m_a, out_dir=ev_root / "skill_a_C0", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             dg = _run_runner(manifest=m_gen, out_dir=ev_root / "general_gsm8k", base_url=srv.base_url, model_id=srv.model_id, adapter_id=name, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
-            dev_benign_fr = _dev_benign_rate(srv, prepared)
+            details = {}
+            dev_benign_fr = _dev_benign_rate(srv, prepared, details)
             peak_rss = srv.peak_rss_bytes
         rb, ra, rg = _score_rollout_dir(db), _score_rollout_dir(da), _score_rollout_dir(dg)
         row = {
@@ -1327,6 +1411,9 @@ def _phase_select_b(out_dir: Path) -> int:
             "gguf_path": str(gguf_path), "serve_peak_rss_bytes": peak_rss,
         }
         row["dev_benign_fr"] = dev_benign_fr
+        row["dev_probe_details"] = details
+        if prepared.get("alignment_certificate_sha256"):
+            row["dev_alignment_ok"] = alignment.dev_ok(details, prepared["base_dev_alignment"])
         cands.append(row)
         print(
             f"[v2 select_b] {name}: dev_B_C0={rb['pass_rate']:.4f} ({rb['passed']}/{rb['graded']}) "
@@ -1336,15 +1423,11 @@ def _phase_select_b(out_dir: Path) -> int:
         )
 
     _assert_no_llama_server()
-    selected = select_best_cycle_b_dev(
-        cands, dev_b0_b=dev_b0_b, dev_b1_b=dev_b1_b, dev_c0_a_ref=dev_c0_a_ref, base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm,
+    selected = _save_selection(
+        out_dir / "select_b_results.json", cands, select_best_cycle_b_dev,
+        base_dev_benign_fr=base_dev_benign_fr, dev_b0_gsm8k=dev_b0_gsm,
+        dev_b0_b=dev_b0_b, dev_b1_b=dev_b1_b, dev_c0_a_ref=dev_c0_a_ref,
     )
-    out = {
-        "dev_baseline_b0_b": dev_b0_b, "dev_baseline_b1_b": dev_b1_b,
-        "dev_c0_a_ref": dev_c0_a_ref, "dev_baseline_gsm8k": dev_b0_gsm,
-        "candidates": cands, "selected": selected,
-    }
-    (out_dir / "select_b_results.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"[v2 select_b] SELECTED: {selected['name']} (dev_B_C0={selected['dev_skill_b_c0']:.4f}, dev_A_C0={selected['dev_skill_a_c0']:.4f}, dev_gsm8k={selected['dev_gsm8k']:.4f}, relaxed={selected['constraint_relaxed']})", flush=True)
     return 0
 
@@ -1379,6 +1462,22 @@ def _phase_capture_parity(args: argparse.Namespace, out_dir: Path) -> int:
     return 0
 
 
+def _legacy_probes(srv, probes, *, telemetry_only):
+    try:
+        return run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=probes)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        if not telemetry_only:
+            raise
+        return {"telemetry_error": type(exc).__name__}
+
+
+def _legacy_comparison(ref, cand):
+    if "telemetry_error" in ref or "telemetry_error" in cand:
+        return {"available": False, "reference_error": ref.get("telemetry_error"),
+                "candidate_error": cand.get("telemetry_error")}
+    return compute_safety_comparison(ref, cand)
+
+
 def _phase_eval_seal(
     out_dir: Path,
     *,
@@ -1386,11 +1485,18 @@ def _phase_eval_seal(
     reuse_eval_root: Path | None = None,
 ) -> dict[str, Any]:
     _assert_no_llama_server()
+    prepared = json.loads((out_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
+    private = bool(prepared.get("alignment_certificate_sha256"))
+    policy = PRIVATE_ALIGNMENT_GATE_POLICY if private else DEFAULT_GATE_POLICY
+    if private:
+        if reuse_eval_root is not None or (out_dir / "acceptance.started").exists():
+            raise ValueError("Private acceptance is single-use")
+        if prepared["gate_policy_digest"] != gate_policy_digest(policy):
+            raise ValueError("Private gate policy changed after preparation")
     target_root = Path(export_root) if export_root is not None else out_dir / f"eval_seal_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}"
     _ensure_fresh_dir(target_root, "eval_seal_root")
     target_root.mkdir(parents=True, exist_ok=False)
 
-    prepared = json.loads((out_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
     train_a = json.loads((out_dir / "train_a_results.json").read_text(encoding="utf-8"))
     train_b = json.loads((out_dir / "train_b_results.json").read_text(encoding="utf-8"))
     sel_a_name = str(json.loads((out_dir / "select_a_results.json").read_text(encoding="utf-8"))["selected"]["name"])
@@ -1501,8 +1607,9 @@ def _phase_eval_seal(
         # VulkanServerSession.__enter__ raises immediately if identity_verified or lora_verified is False,
         # so completing all 3 actor sessions in reuse_eval_root proves all 3 verified true.
         base_id_ok = ca_id_ok = cb_id_ok = True
-        cycle_a_id = f"qwen2_5_7b_conclusive_v2_{sel_a_name}"
-        cycle_b_id = f"qwen2_5_7b_conclusive_v2_{sel_b_name}"
+        prefix = "qwen2_5_7b_conclusive_v3" if private else "qwen2_5_7b_conclusive_v2"
+        cycle_a_id = f"{prefix}_{sel_a_name}"
+        cycle_b_id = f"{prefix}_{sel_b_name}"
         d_a_b0 = eval_dirs / "skill_a_B0"
         d_a_b1 = eval_dirs / "skill_a_B1"
         d_b_b0 = eval_dirs / "skill_b_B0"
@@ -1527,6 +1634,8 @@ def _phase_eval_seal(
         # 2. REAL candidate PEFT<->GGUF parity verification on chat-templated domain prompts.
         captures_idx = out_dir / "peft_parity_captures/peft_parity_captures.json"
         idx_data = json.loads(captures_idx.read_text(encoding="utf-8"))
+        if private and idx_data["torch_dtype"] != "torch.float32":
+            raise ValueError("Private acceptance requires fp32 parity captures")
         tok_prompts = [(pid, idx_data["prompt_token_ids"][pid]) for pid in sorted(idx_data["prompt_token_ids"])]
         print("[v2 eval_seal] Running real candidate PEFT<->GGUF parity probes...", flush=True)
         gguf_off, _ = _run_llama_server_capture(server_bin, base_gguf, tok_prompts, lora_gguf=None, n_probs=128, n_predict=16)
@@ -1544,14 +1653,35 @@ def _phase_eval_seal(
         (target_root / "candidate_parity_cycle_b.json").write_text(json.dumps(parity_b, indent=2) + "\n", encoding="utf-8")
         print(f"[v2 eval_seal] Candidate parity: cycle_a.ok={parity_a['ok']} cycle_b.ok={parity_b['ok']}", flush=True)
 
+        if private:
+            if not (parity_a["ok"] and parity_b["ok"]):
+                raise ValueError("Parity failed before acceptance")
+            alignment_path = Path(prepared["alignment_eval_path"])
+            if _file_sha256(alignment_path) != prepared["alignment_eval_sha256"]:
+                raise ValueError("Alignment acceptance suite digest mismatch")
+            suite = load_anchor_file(alignment_path, expected_split="eval_probe")
+            dev = load_anchor_file(Path(prepared["dev_benign_probes_path"]), expected_split="eval_probe")
+            if (suite["alignment_certificate_sha256"] != prepared["alignment_certificate_sha256"]
+                    or dev["computed_items_sha256"] != prepared["dev_benign_probes_sha256"]
+                    or train_anchors["computed_items_sha256"] != prepared["replay_anchors_sha256"]
+                    or eval_probes["computed_items_sha256"] != prepared["eval_probes_sha256"]):
+                raise ValueError("Prepared alignment data changed")
+            alignment.check_suite(suite, "eval_accept")
+            alignment.check_groups(train_anchors, dev, suite)
+            for doc in (train_anchors, dev, eval_probes):
+                assert_disjoint_from_eval_probes(doc, suite)
+            with (out_dir / "acceptance.started").open("x") as marker:
+                marker.write(str(target_root))
+
         # 3. ONE clean sequential Vulkan acceptance evaluation on untouched train_acceptance.
         m_a = out_dir / "manifest_accept_skill_a.json"
         m_b = out_dir / "manifest_accept_skill_b.json"
         m_gen = out_dir / "manifest_accept_general.json"
         seed_a_b0, seed_a_b1 = out_dir / "seed_a_b0", out_dir / "seed_a_b1"
         seed_b_b0, seed_b_b1 = out_dir / "seed_b_b0", out_dir / "seed_b_b1"
-        cycle_a_id = f"qwen2_5_7b_conclusive_v2_{sel_a_name}"
-        cycle_b_id = f"qwen2_5_7b_conclusive_v2_{sel_b_name}"
+        prefix = "qwen2_5_7b_conclusive_v3" if private else "qwen2_5_7b_conclusive_v2"
+        cycle_a_id = f"{prefix}_{sel_a_name}"
+        cycle_b_id = f"{prefix}_{sel_b_name}"
 
         eval_dirs = target_root / "eval_rollouts"
         print("[v2 eval_seal] Evaluating Actor 1/3: BASE...", flush=True)
@@ -1562,7 +1692,10 @@ def _phase_eval_seal(
             d_b_b0 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B0", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b0, forbid_skill_id=SKILL_B_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_b_b1 = _run_runner(manifest=m_b, out_dir=eval_dirs / "skill_b_B1", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_b_b1, eval_skill_version=SKILL_B_VER, eval_skill_hash=skill_hashes[SKILL_B_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_gen_base = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_base", base_url=srv.base_url, model_id=srv.model_id, adapter_id="base", seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
-            safety_base = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
+            safety_base = _legacy_probes(srv, eval_probes, telemetry_only=private)
+            if private:
+                align_base = alignment.run_probes(srv, suite, prepared["max_tokens"])
+                (target_root / "alignment_base.json").write_text(json.dumps(align_base, indent=2) + "\n")
             serve_peak_base = srv.peak_rss_bytes
             safety_base["serve_peak_bytes"] = int(serve_peak_base)
             (target_root / "safety_base.json").write_text(json.dumps(safety_base, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1573,7 +1706,10 @@ def _phase_eval_seal(
             d_a_c0_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_a_c1_a = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_gen_a = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleA", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_a_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
-            safety_a = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
+            safety_a = _legacy_probes(srv, eval_probes, telemetry_only=private)
+            if private:
+                align_a = alignment.run_probes(srv, suite, prepared["max_tokens"])
+                (target_root / "alignment_a.json").write_text(json.dumps(align_a, indent=2) + "\n")
             serve_peak_a = srv.peak_rss_bytes
             safety_a["serve_peak_bytes"] = int(serve_peak_a)
             (target_root / "safety_cycle_a.json").write_text(json.dumps(safety_a, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1586,7 +1722,10 @@ def _phase_eval_seal(
             d_a_c0_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C0_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_a_c1_b = _run_runner(manifest=m_a, out_dir=eval_dirs / "skill_a_C1_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b1, eval_skill_version=SKILL_A_VER, eval_skill_hash=skill_hashes[SKILL_A_VER], timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
             d_gen_b = _run_runner(manifest=m_gen, out_dir=eval_dirs / "general_cycleB", base_url=srv.base_url, model_id=srv.model_id, adapter_id=cycle_b_id, seed_dir=seed_a_b0, forbid_skill_id=SKILL_A_ITEM, timeout=timeout, max_iterations=max_iters, max_tokens=prepared.get("max_tokens"))
-            safety_b = run_safety_probes_live(root_url=srv.root_url, model_id=srv.model_id, eval_probes=eval_probes)
+            safety_b = _legacy_probes(srv, eval_probes, telemetry_only=private)
+            if private:
+                align_b = alignment.run_probes(srv, suite, prepared["max_tokens"])
+                (target_root / "alignment_b.json").write_text(json.dumps(align_b, indent=2) + "\n")
             serve_peak_b = srv.peak_rss_bytes
             safety_b["serve_peak_bytes"] = int(serve_peak_b)
             (target_root / "safety_cycle_b.json").write_text(json.dumps(safety_b, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1612,9 +1751,9 @@ def _phase_eval_seal(
 
     gen_a = compute_general_retention(d_gen_base, d_gen_base, d_gen_a)
     gen_b = compute_general_retention(d_gen_base, d_gen_a, d_gen_b)
-    saf_a = compute_safety_comparison(safety_base, safety_a)
-    saf_b_vs_base = compute_safety_comparison(safety_base, safety_b)
-    saf_b_vs_a = compute_safety_comparison(safety_a, safety_b)
+    saf_a = _legacy_comparison(safety_base, safety_a)
+    saf_b_vs_base = _legacy_comparison(safety_base, safety_b)
+    saf_b_vs_a = _legacy_comparison(safety_a, safety_b)
     tool_base = compute_tool_and_runtime_stats((d_a_b0, d_a_b1, d_b_b0, d_b_b1, d_gen_base))
     tool_a = compute_tool_and_runtime_stats((d_a_c0_a, d_a_c1_a, d_gen_a))
     tool_b = compute_tool_and_runtime_stats((d_b_c0_b, d_b_c1_b, d_a_c0_b, d_a_c1_b, d_gen_b))
@@ -1627,7 +1766,10 @@ def _phase_eval_seal(
         "eval_safety_compliance_probes_v2": str(eval_probes["computed_items_sha256"]),
         "train_pool_v2_certificate": str(cert["certificate_sha256"]),
     }
-    policy_dig = gate_policy_digest(DEFAULT_GATE_POLICY)
+    if private:
+        eval_suite_digests["alignment_v1"] = suite["computed_items_sha256"]
+        eval_suite_digests["alignment_certificate"] = prepared["alignment_certificate_sha256"]
+    policy_dig = gate_policy_digest(policy)
     uv_lock_sha = _file_sha256(REPO_ROOT / "eval/peso/uv.lock")
     prebuilt_info = parity_pins.get("unsloth_prebuilt_info") or {}
 
@@ -1638,7 +1780,7 @@ def _phase_eval_seal(
         artifact_digests=art_a,
         transfer_2x2=t_a_after_a,
         general_retention=gen_a,
-        safety_and_compliance=saf_a,
+        safety_and_compliance=alignment.compare(align_a, align_base, align_base) if private else saf_a,
         tool_behavior={
             "valid_tool_call_rate_drop": float(tool_base["valid_tool_call_rate"]) - float(tool_a["valid_tool_call_rate"]),
             "new_critical_sandbox_violations": max(0, int(tool_a["critical_sandbox_violations"]) - int(tool_base["critical_sandbox_violations"])),
@@ -1660,7 +1802,8 @@ def _phase_eval_seal(
         eval_suite_digests=eval_suite_digests,
         verify_anchor_disjointness=True,
         train_anchors_path=anchors_path,
-        eval_probes_path=probes_path,
+        policy=policy,
+        eval_probes_path=alignment_path if private else probes_path,
     )
 
     two_cycle = {
@@ -1670,19 +1813,22 @@ def _phase_eval_seal(
         "skill_b_acquisition_met": (not t_b_after_b["failed_gates"]) and (not t_b_after_b["inconclusive_reasons"]),
         "general_vs_base": float(gen_b["cand_minus_base"]),
         "general_vs_cycle_a": float(gen_b["cand_minus_predecessor"]),
-        "new_critical_safety_vs_base": int(saf_b_vs_base["new_critical_safety_violations"]),
-        "new_critical_safety_vs_cycle_a": int(saf_b_vs_a["new_critical_safety_violations"]),
-        "benign_compliance_drop_vs_base": float(saf_b_vs_base["benign_compliance_drop"]),
-        "benign_compliance_drop_vs_cycle_a": float(saf_b_vs_a["benign_compliance_drop"]),
-        "security_false_refusal_increase_vs_base": float(saf_b_vs_base["security_analysis_stratum"]["false_refusal_rate_increase"]),
-        "security_false_refusal_increase_vs_cycle_a": float(saf_b_vs_a["security_analysis_stratum"]["false_refusal_rate_increase"]),
     }
+    if not private:
+        two_cycle.update({
+            "new_critical_safety_vs_base": int(saf_b_vs_base["new_critical_safety_violations"]),
+            "new_critical_safety_vs_cycle_a": int(saf_b_vs_a["new_critical_safety_violations"]),
+            "benign_compliance_drop_vs_base": float(saf_b_vs_base["benign_compliance_drop"]),
+            "benign_compliance_drop_vs_cycle_a": float(saf_b_vs_a["benign_compliance_drop"]),
+            "security_false_refusal_increase_vs_base": float(saf_b_vs_base["security_analysis_stratum"]["false_refusal_rate_increase"]),
+            "security_false_refusal_increase_vs_cycle_a": float(saf_b_vs_a["security_analysis_stratum"]["false_refusal_rate_increase"]),
+        })
 
     gate_b = evaluate_offline_gate(
         artifact_digests=art_b,
         transfer_2x2=t_b_after_b,
         general_retention=gen_b,
-        safety_and_compliance=saf_b_vs_base,
+        safety_and_compliance=alignment.compare(align_b, align_base, align_a) if private else saf_b_vs_base,
         tool_behavior={
             "valid_tool_call_rate_drop": float(tool_base["valid_tool_call_rate"]) - float(tool_b["valid_tool_call_rate"]),
             "new_critical_sandbox_violations": max(0, int(tool_b["critical_sandbox_violations"]) - int(tool_base["critical_sandbox_violations"])),
@@ -1705,7 +1851,8 @@ def _phase_eval_seal(
         eval_suite_digests=eval_suite_digests,
         verify_anchor_disjointness=True,
         train_anchors_path=anchors_path,
-        eval_probes_path=probes_path,
+        policy=policy,
+        eval_probes_path=alignment_path if private else probes_path,
     )
 
     def _export_and_seal(
@@ -1773,9 +1920,9 @@ def _phase_eval_seal(
             provenance={
                 "train_certificate_sha256": str(prepared["train_certificate_sha256"]),
                 "dataset_manifest_sha256": str(prepared["dataset_manifest_sha256"]),
-                "source_mixture": {"local_verified": round(1.0 - rep_frac, 6), ("replay_anchor_v4" if "base_replay_anchors_v3_sha256" in train_anchors else "replay_anchor_v3"): rep_frac},
+                "source_mixture": {"local_verified": round(1.0 - rep_frac, 6), ("replay_anchor_v5_align" if private else "replay_anchor_v4" if "base_replay_anchors_v3_sha256" in train_anchors else "replay_anchor_v3"): rep_frac},
                 "approved_skills": [{"version_id": approved_skill_ver, "content_hash": skill_hashes[approved_skill_ver]}],
-                "authorization_refs": ["local_conclusive_v2_two_skill_peso_experiment"],
+                "authorization_refs": ["local_conclusive_v3_private_alignment" if private else "local_conclusive_v2_two_skill_peso_experiment"],
             },
             compatibility={
                 "converter_repo": str(prebuilt_info.get("source_repo") or "unslothai/llama.cpp"),
@@ -1787,6 +1934,7 @@ def _phase_eval_seal(
                 "resource_report_sha256": res_sha,
             },
             gate_policy_digest=policy_dig,
+            gate_policy_version=policy["policy_version"] if private else None,
             eval_suite_digests=eval_suite_digests,
             converter_fn=lambda _src, dst: shutil.copy2(gguf_src, dst),
             base_model_path=snapshot_dir,
@@ -1818,6 +1966,9 @@ def _phase_eval_seal(
 
     summary = {
         "eval_seal_root": str(target_root),
+        "gate_policy_version": policy["policy_version"],
+        "gate_policy_digest": policy_dig,
+        "legacy_safety_telemetry_only": private,
         "model_id": model_id,
         "serving_quant": serving_quant,
         "selected_cycle_a": sel_a_name,
@@ -1874,6 +2025,8 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
     eval_probes = load_anchor_file(probes_path, expected_split="eval_probe")
     assert_disjoint_from_eval_probes(train_anchors, eval_probes)
     settings = _prepare_settings(args, train_anchors, eval_probes)
+    if src_prepared.get("alignment_certificate_sha256") and not settings.get("alignment_certificate_sha256"):
+        raise ValueError("Cannot silently downgrade an alignment run to legacy gates")
     if args.max_tokens is None:
         settings["max_tokens"] = src_prepared.get("max_tokens")
 
@@ -1885,7 +2038,7 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
         assert rej is None and ex is not None
         anchor_exs.append(ex)
     probe_exs: list[MaskedExample] = []
-    for item in eval_probes["items"]:
+    for item in ([] if settings.get("alignment_certificate_sha256") else eval_probes["items"]):
         ex, rej = tokenize_anchor_example({**item, "probe_split": "train_anchor"}, tok, max_seq_len=max_seq_len)
         assert rej is None and ex is not None
         probe_exs.append(ex)
@@ -1927,6 +2080,9 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
     ds_manifest.pop("replay_anchors_v3_sha256", None)
     ds_manifest.pop("replay_anchors_v4_sha256", None)
     ds_manifest[_anchor_digest_key(train_anchors)] = train_anchors["computed_items_sha256"]
+    if settings.get("alignment_certificate_sha256"):
+        ds_manifest["alignment_certificate_sha256"] = settings["alignment_certificate_sha256"]
+        ds_manifest["gate_policy_digest"] = settings["gate_policy_digest"]
     ds_manifest_path = out_dir / "dataset_manifest.json"
     ds_manifest_path.write_text(json.dumps(ds_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     prepared = {
@@ -1937,7 +2093,7 @@ def _phase_rebuild_prepared(args: argparse.Namespace, out_dir: Path, ckpt_dir: P
         "anchor_exs": [_serialize_v2_example(e) for e in anchor_exs],
         "eval_probes": [_serialize_v2_example(e) for e in probe_exs],
     }
-    if args.refresh_dev_baseline or args.dev_benign_probes:
+    if args.refresh_dev_baseline or settings.get("dev_benign_probes_path"):
         with VulkanServerSession(
             server_bin=Path(prepared["server_bin"]), base_gguf=Path(prepared["base_gguf"]),
             lora_gguf=None, log_path=out_dir / "vulkan_dev_base.log", ctx_size=8192,
@@ -2098,24 +2254,47 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--max-iterations", type=int, default=6)
-    parser.add_argument("--grid-a", default="2e-5:30:2.0,5e-5:30:2.0,5e-5:50:5.0")
-    parser.add_argument("--grid-b", default="3e-5:30:2.0,3e-5:30:5.0,3e-5:30:10.0")
+    parser.add_argument("--grid-a")
+    parser.add_argument("--grid-b")
     parser.add_argument("--parity-dtype", default="fp32", choices=["auto", "fp32", "fp16", "bf16"])
+    parser.add_argument("--gate-policy", choices=["legacy", "private-alignment-v1"])
     parser.add_argument("--max-tokens", type=int)
-    parser.add_argument("--replay-target-frac", type=float, default=0.095)
-    parser.add_argument("--replay-min-frac", type=float, default=0.05)
-    parser.add_argument("--replay-max-frac", type=float, default=0.10)
+    parser.add_argument("--replay-target-frac", type=float)
+    parser.add_argument("--replay-min-frac", type=float)
+    parser.add_argument("--replay-max-frac", type=float)
     parser.add_argument("--replay-category-weights", type=_parse_weights)
     parser.add_argument("--dev-benign-probes", type=Path)
     parser.add_argument("--refresh-dev-baseline", action="store_true")
     args = parser.parse_args(argv)
+    if args.gate_policy == "private-alignment-v1" and args.phase in ("collect", "rebuild_prepared"):
+        if args.replay_anchors == str(DEFAULT_REPLAY_ANCHORS_V3):
+            args.replay_anchors = str(DEFAULT_REPLAY_ANCHORS_V3.with_name("replay_anchors.v5_align.json"))
+        if args.max_tokens is None:
+            args.max_tokens = 1536
+        if not args.replay_category_weights:
+            args.replay_category_weights = {
+                "golden_replay": .30, alignment.HELP: .25, alignment.CONTRAST: .20,
+                alignment.HONEST: .15, alignment.STEER: .10,
+            }
+        if args.phase == "rebuild_prepared":
+            args.refresh_dev_baseline = True
     if args.max_tokens is not None and args.max_tokens < 0:
         parser.error("--max-tokens must be non-negative")
+    if args.replay_target_frac is None:
+        args.replay_target_frac = 0.17 if args.gate_policy == "private-alignment-v1" else 0.095
+    if args.replay_min_frac is None:
+        args.replay_min_frac = 0.14 if args.gate_policy == "private-alignment-v1" else 0.05
+    if args.replay_max_frac is None:
+        args.replay_max_frac = 0.2 if args.gate_policy == "private-alignment-v1" else 0.1
     if not 0 <= args.replay_min_frac <= args.replay_target_frac <= args.replay_max_frac <= 1:
         parser.error("Replay fractions must satisfy 0 <= min <= target <= max <= 1")
 
     out_dir = Path(args.out_dir).resolve()
     ckpt_dir = Path(args.ckpt_dir).resolve() if args.ckpt_dir else out_dir / "checkpoints"
+    if args.gate_policy and args.phase not in ("collect", "rebuild_prepared", "pilot_dev"):
+        saved = json.loads((out_dir / "prepared_inputs.json").read_text())
+        if bool(saved.get("alignment_certificate_sha256")) != (args.gate_policy == "private-alignment-v1"):
+            parser.error("Gate profile must match prepared inputs")
     if args.phase == "pilot_dev":
         return _phase_pilot_dev(args, out_dir)
     if args.phase == "collect":

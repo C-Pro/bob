@@ -17,6 +17,7 @@ from eval.peso.export_adapter import (
     verify_sealed_manifest,
 )
 from eval.peso.gatekeeper import (
+    PRIVATE_ALIGNMENT_GATE_POLICY,
     evaluate_offline_gate,
     evaluate_skill_transfer_2x2,
     gate_policy_digest,
@@ -276,6 +277,23 @@ class TestExportAndGatekeeper(unittest.TestCase):
             em_rep_path.write_text(json.dumps(em_rep), encoding="utf-8")
             with self.assertRaises(ValueError):
                 seal_manifest_after_evaluation(em_path, evaluation_report_path=em_rep_path)
+
+            private_dir = root / "private"
+            policy = PRIVATE_ALIGNMENT_GATE_POLICY
+            kwargs = {**base_kwargs, "gate_policy_version": policy["policy_version"],
+                      "gate_policy_digest": gate_policy_digest(policy)}
+            private_path = export_immutable_adapter(
+                peft_config_path=peft_cfg, peft_weights_path=peft_wts, export_dir=private_dir, **kwargs)
+            private_report = private_dir / "report.json"
+            private_report.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "policy version"):
+                seal_manifest_after_evaluation(private_path, evaluation_report_path=private_report)
+            private_report.write_text(json.dumps({**report, "gate_policy_version": policy["policy_version"],
+                                                   "gate_policy_digest": gate_policy_digest(policy)}))
+            seal_manifest_after_evaluation(private_path, evaluation_report_path=private_report)
+            self.assertTrue(verify_sealed_manifest(private_path)["ok"])
+            self.assertEqual(json.loads(private_path.read_text())["evaluation"]["gate_policy_version"],
+                             policy["policy_version"])
 
             # Valid seal & verification.
             report_path = export_dir / "gate_report.json"

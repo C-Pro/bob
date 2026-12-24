@@ -70,11 +70,11 @@ def _require_sha256(value: Any, field_name: str) -> str:
     return value
 
 
-def _require_keys(obj: Any, required: tuple[str, ...], group_name: str) -> Mapping[str, Any]:
+def _require_keys(obj: Any, required: tuple[str, ...], group_name: str, *, optional: tuple[str, ...] = ()) -> Mapping[str, Any]:
     if not isinstance(obj, Mapping):
         raise ValueError(f"Manifest group {group_name!r} must be an object")
     missing = [k for k in required if k not in obj]
-    extra = [k for k in obj.keys() if k not in required]
+    extra = [k for k in obj.keys() if k not in required and k not in optional]
     if missing:
         raise ValueError(f"Manifest group {group_name!r} missing required keys: {missing}")
     if extra:
@@ -333,8 +333,10 @@ def validate_manifest(manifest: Mapping[str, Any], *, require_sealed_outcome: bo
     ev = _require_keys(
         manifest["evaluation"],
         ("gate_policy_digest", "eval_suite_digests", "report_path", "report_sha256", "outcome"),
-        "evaluation",
+        "evaluation", optional=("gate_policy_version",),
     )
+    if "gate_policy_version" in ev and (not isinstance(ev["gate_policy_version"], str) or not ev["gate_policy_version"]):
+        raise ValueError("Invalid gate policy version")
     _require_sha256(ev["gate_policy_digest"], "evaluation.gate_policy_digest")
     _validate_digest_map(ev["eval_suite_digests"], "evaluation.eval_suite_digests")
     if ev["outcome"] not in ("PENDING", "PASS", "FAIL", "INCONCLUSIVE"):
@@ -388,6 +390,7 @@ def export_immutable_adapter(
     provenance: Mapping[str, Any],
     compatibility: Mapping[str, Any],
     gate_policy_digest: str,
+    gate_policy_version: str | None = None,
     eval_suite_digests: Mapping[str, str] | None = None,
     converter_fn: Callable[[Path, Path], None] | None = None,
     converter_script: Path | None = None,
@@ -459,6 +462,7 @@ def export_immutable_adapter(
         "compatibility": dict(compatibility),
         "evaluation": {
             "gate_policy_digest": gate_policy_digest,
+            **({"gate_policy_version": gate_policy_version} if gate_policy_version else {}),
             "eval_suite_digests": dict(eval_suite_digests or {}),
             "report_path": None,
             "report_sha256": None,
@@ -512,6 +516,9 @@ def seal_manifest_after_evaluation(
     if rep_digests.get("gguf") != manifest["artifacts"]["gguf"]["sha256"]:
         raise ValueError("Evaluation report artifact_digests.gguf does not match manifest")
 
+    version = manifest["evaluation"].get("gate_policy_version")
+    if report_obj.get("gate_policy_version") != version:
+        raise ValueError("Evaluation report policy version differs from manifest")
     # Frozen policy digest must match pre-evaluation manifest.
     if report_obj.get("gate_policy_digest") != manifest["evaluation"]["gate_policy_digest"]:
         raise ValueError("Evaluation report gate_policy_digest does not match frozen manifest policy")
@@ -538,6 +545,7 @@ def seal_manifest_after_evaluation(
     rel_report = os.path.relpath(report_path.resolve(), manifest_path.resolve().parent)
     manifest["evaluation"] = {
         "gate_policy_digest": manifest["evaluation"]["gate_policy_digest"],
+        **({"gate_policy_version": version} if version else {}),
         "eval_suite_digests": final_suites,
         "report_path": rel_report,
         "report_sha256": report_sha,

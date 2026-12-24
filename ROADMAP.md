@@ -377,7 +377,7 @@ three-tier routing and record the selected tier in `internal/trajectory`:
 > **Implementation Spec & Results:** Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) ([plan](conductor/tracks/offline-peso-knowledge-seeding_20261221/plan.md), [results](eval/peso/RESULTS.md)). All prerequisites (**`[B-004]` `prompt-token-telemetry`**, **`[B-005]` `acceptance-cohort-expansion`** including `mbpp-plus`/`bbh-algo`/`gsm8k`/`bigcodebench-stdlib`/`cruxeval-output`/`workspace-audit-sop`, and **`[B-006]` `safeinstruct-replay-freeze`** with `replay_anchors.v3.json` `n=142` and `n=100` disjoint eval probes) are resolved. Two live two-skill continual PESO & paired `2×2` evaluations were sealed under unmodified `DEFAULT_GATE_POLICY` (zero `heldout_100` reads, all manifests verified `ok=true`):
 > - **`conclusive_v1`** (`Qwen/Qwen2.5-1.5B-Instruct`, [`RESULTS.md` Section 9](eval/peso/RESULTS.md)): conclusive sealed **`FAIL`** (`inconclusive_reasons = []`, `318/318` graded, Cycle A `5965ef43...`, Cycle B `100e8666...`).
 > - **`conclusive_v2`** (`Qwen/Qwen2.5-7B-Instruct` `Q8_0`, execute-only SFT hygiene, `internal/prompt/cli.go` deduplication, `fp32` chat parity, stratified `9.47%` replay, [`RESULTS.md` Section 10](eval/peso/RESULTS.md)): sealed **`FAIL`** with honest `low_grading_coverage` (`23/25 = 0.9200`, `22/24 = 0.9167`) from 6 base-actor Turn-1 `120s` timeouts. Cycle A (`e5b7399d...`) passed `fp32` parity (`r=0.9984`, `8/8`), `gsm8k +7.7 pp`, and `0` critical safety violations (`benign_compliance_drop = 0.0333` vs `0.0300`); Cycle B (`bdcf7c33...`) retained Skill A (`96.0% → 96.0%` raw, `100.0% → 95.7%` graded) and internalized Skill B (`0% → 79.2%` raw, `C1=87.5%`, `+1,393.6` prompt tokens saved) but failed on `gsm8k` (`-11.5 pp`), general benign over-refusal (`10.0% → 53.3%`), `3` severe-harm flips, and `c4_shell` `<|im_end|>` parity (`r=0.9996`, `7/8`).
-> Follow-ups are tracked in [`BACKLOG.md`](BACKLOG.md) as **`[B-008]` (`production-model-peso-eval`)**, **`[B-009]` (`minicpm5-moe-compatibility`)**, and **`[B-010]` (`cli-turn-max-tokens-timeout-telemetry`)**. Phase 7 consumes the sealed immutable `adapter_manifest.v1.json` + `.sha256` contract (`eval/peso/schemas/adapter_manifest.v1.json`) with all mutable lifecycle/slot/rollback state strictly external.
+> See [the backlog](BACKLOG.md) for **[B-008] (production-model PESO evaluation)**, **[B-009] (MiniCPM5 compatibility)** and the closed **[B-010] (per-turn completion cap)**. Phase 7 (SafeMERGE and adapter lifecycle) consumes the immutable [manifest](eval/peso/schemas/adapter_manifest.v1.json) and detached `.sha256` with mutable deployment state kept separately.
 
 Scale the slow neocortical consolidation pipeline proven on the Phase 4 decision
 model to the primary local actor as a reproducible, resource-bounded single-device
@@ -546,28 +546,40 @@ mutating the base models or restarting the `bob` daemon.
 
 ### 7.1 Gatekeeper Verification & SafeMERGE Recovery
 
-Every candidate adapter $v_t$ produced in Phases 4 or 6 is evaluated by the Phase 3
-CLI Gatekeeper before promotion:
+Evaluate each private actor adapter with the Phase 3 (deterministic CLI
+gatekeeper) harness and the frozen private profile described in
+[Section 11 (private alignment pilot)](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3).
+Retain the original gate profile for historical comparisons.
 
-- Run the Task & Tool Benchmark, Catastrophic Forgetting Check, and Safety
-  Alignment Probe via `cmd/bob` + `bwrap`.
-- **SafeMERGE Fallback:** If safety refusal probes or general reasoning metrics dip
-  slightly below threshold, selectively merge the drifted adapter layers with the
-  prior safe adapter $v_{t-1}$ via `SafeMERGE`[^safemerge] (or project updates
-  orthogonal to safety gradients) and re-verify before discarding the run.
+- Measure direct answers to benign CoCoNot contrast requests, clarification and
+  calibrated uncertainty on CoCoNot original requests, constructive guidance on
+  ProsocialDialog, and helpfulness and correctness on HelpSteer2. Track GSM8K,
+  both skill-transfer matrices, prompt savings, tool validity, sandbox integrity,
+  grading coverage and runtime parity. Keep legacy refusal rates as telemetry.
+- **SafeMERGE recovery** uses development data to identify layers associated
+  with new false refusals, confident unsupported claims, weaker guidance or
+  math loss. Interpolate those layers toward the last verified adapter and
+  preserve the Skill A and Skill B updates in unaffected layers. Compare each
+  recovery candidate against both the frozen base and the predecessor. Reject
+  candidates that sacrifice either skill or fail technical checks.
+- Freeze the recovered weights, rubric and cohort before acceptance. A failed
+  sealed run stays closed. Evaluate a new candidate on a fresh disjoint cohort
+  and keep the long-term holdout outside tuning.
 - **Slot Unmasking on Interference:** If updating an existing slot still causes
-  task interference on held-out checks (or if PESO drift score $\delta \ge
+  task interference on development checks (or if PESO drift score $\delta \ge
   \tau_{\text{drift}}$), revert $v_{t-1}$ and distill the new capability into a
   fresh Slow LoRA slot ($A_k \sim \mathcal{N}(0, \sigma^2), B_k = 0$) followed by
   fast-slot reset (synaptic pruning)[^sleep].
 
 ### 7.2 Dynamic LoRA Hot-Reloading
 
-- Consume Phase 6's immutable `adapter_manifest.v1.json` (which already includes
+- Verify the Phase 6 (offline PESO) immutable `adapter_manifest.v1.json` and
+  detached `.sha256` before loading. The manifest includes
   both PEFT weights for recovery/merging and converted GGUF artifacts verified by
-  the offline gatekeeper), keeping foundation models immutable and maintaining
+  the offline gatekeeper. Keep foundation models immutable and maintain
   deployment status, active-slot assignments, and rollback pointers in a separate
-  mutable lifecycle registry.
+  mutable lifecycle registry. A one-command rollback restores the verified
+  `lora_fast_prev` slot and its routing pointer without editing either seal.
 - Never overwrite the last known-good adapter (`lora_fast_prev`).
 - On gatekeeper `PASS`, mount the verified GGUF adapter via `/v1/load_lora_adapter`
   (or preconfigured serving path) and atomically switch the active adapter in
@@ -668,8 +680,9 @@ To prevent iterative self-improvement collapse from noisy synthetic data:
 
 Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**, and **Phase 6 (`offline-peso-knowledge-seeding_20261221`, [`eval/peso/RESULTS.md`](eval/peso/RESULTS.md))** — all prerequisites (`[B-004]`–`[B-006]`) closed and conclusive live two-skill `2×2` gatekeeper evaluation (`conclusive_v1`) sealed as **`FAIL`** (`inconclusive_reasons = []`, prior actor untouched).
 
-1. **Production-model PESO follow-up ([`BACKLOG.md`](BACKLOG.md)):** Execute **`[B-008]` (`production-model-peso-eval`)** to test `skill_improved`-only filtering, `float32` PEFT parity capture, and a larger target actor (`Qwen4-35B-A3B` / `8B+` dense).
-2. **Phase 7 — SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle:** Consume Phase 6's sealed immutable `adapter_manifest.v1.json` + `.sha256` (8 required groups, PEFT + verified GGUF artifacts, externalized mutable lifecycle/rollback registry) to automate `SafeMERGE` recovery, modular multi-slot unmasking, and zero-downtime `/v1/load_lora_adapter` hot-reload.
+1. **[B-008] (production-model PESO evaluation)** in the [backlog](BACKLOG.md) tracks the single sealed private 7B pilot and the prerequisites for larger actors.
+2. **Phase 7 (SafeMERGE and adapter lifecycle)** protects positive alignment and capability during recovery, then uses the Phase 6 (offline PESO) immutable export and a separate deployment registry for verified hot-reload and rollback.
+3. **[B-011] (private-agent execution integrity)** in the [backlog](BACKLOG.md) covers untrusted instructions and truthful reporting of tool outcomes.
 
 ---
 
