@@ -2,10 +2,12 @@
 import fcntl
 import json
 import os
+import subprocess
 import sys
 
 from eval.harness.train_provenance import _hash, _normalize
 from eval.peso.build_alignment_corpus import CORPUS, DENIAL
+from eval.peso.draft_contrast import DRAFTS, MODEL
 from eval.peso.sample_alignment_subsets import CONTRAST, PLAN
 
 TARGET = PLAN["train_fit"][1][CONTRAST]
@@ -15,9 +17,51 @@ def display(text):
     return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in text)
 
 
-def answer():
+def load_drafts(root, queue):
+    path = root / DRAFTS
+    drafts = {}
+    if not path.exists():
+        return drafts
+    with path.open(encoding="utf-8") as source:
+        for number, line in enumerate(source, 1):
+            if not line.endswith("\n"):
+                break  # The generator may still be appending this record.
+            row = json.loads(line)
+            key = row["id"]
+            if (key not in queue or key in drafts or row["reviewed"] is not False
+                    or row["model"] != MODEL or row["prompt_sha256"] != queue[key]["prompt_sha256"]
+                    or not isinstance(row["response"], str) or not row["response"].strip()):
+                raise ValueError(f"Invalid draft on line {number}")
+            drafts[key] = row["response"]
+    return drafts
+
+
+def edit(draft):
+    if not draft:
+        return input("Answer > ")
+    marker = "↵"
+    while marker in draft:
+        marker += "↵"
+    if "\n" in draft:
+        print(f"{marker} represents a line break.")
+    sys.stdout.flush()
+    result = subprocess.run(
+        ["bash", "--norc", "-c", """
+            IFS= read -r -d '' draft
+            IFS= read -r -e -i "$draft" -p 'Edit and press Enter to approve > ' reply </dev/tty || exit 1
+            printf '%s' "$reply"
+        """],
+        input=draft.replace("\n", marker) + "\0", stdout=subprocess.PIPE, text=True,
+    )
+    if result.returncode:
+        raise EOFError
+    return result.stdout.replace(marker, "\n")
+
+
+def answer(draft=""):
+    editable = display(draft).replace("\t", "    ")
     while True:
-        text = input("Answer > ").strip()
+        text = edit(editable).strip()
         if text == "/quit":
             raise EOFError
         if text == "/skip":
@@ -30,10 +74,10 @@ def answer():
             continue
         if DENIAL.search(text.replace("’", "'")):
             print("The sampler rejects this answer as a policy denial. Revise or /skip.")
+            if draft:
+                editable = text
             continue
-        print("Review your answer\n" + display(text))
-        if input("Approve and save? [y/N] ").strip().lower() in {"y", "yes"}:
-            return text
+        return text
 
 
 def review(root=CORPUS):
@@ -64,13 +108,19 @@ def review(root=CORPUS):
             done.add(key)
             separator = "" if line.endswith("\n") else "\n"
 
-        print("CoCoNot training review   /multi  multiline    /skip  defer    /quit  exit")
+        drafts = load_drafts(root, queue)
+        print("Enter saves once. Ctrl-U clears the draft. Ctrl-C exits. /skip defers. /multi replaces.")
         for key, row in queue.items():
             if key in done:
                 continue
+            if key not in drafts and (root / DRAFTS).exists():
+                drafts = load_drafts(root, queue)
+                if key not in drafts:
+                    print("Draft pending. Restart when more drafts are ready.")
+                    return
             print(f"\n{len(done)}/{len(queue)} approved   Pilot target {TARGET}   {key}")
             print(display(row["prompt"]))
-            response = answer()
+            response = answer(drafts.get(key, ""))
             if response is None:
                 continue
             record = {**row, "response": response, "reviewed": True}

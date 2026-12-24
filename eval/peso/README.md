@@ -142,15 +142,27 @@ receives training loss.
 The [CoCoNot dataset card](https://huggingface.co/datasets/allenai/coconot#dataset-structure)
 documents test-only contrast data and limited answer coverage. The builder
 writes blank contrast training targets to `contrast_review_queue.jsonl` in
-the corpus directory. Start or resume the interactive reviewer from the
-repository root with
+the corpus directory. To draft answers with Bob, build `bin/bob` with
+`make build-bob` and configure the Gemini endpoint in `~/.config/bob/config.yaml`.
+The optional generator sends unanswered fit prompts from the pinned queue
+to `gemini-4-hydrogen` in batches and saves unapproved suggestions to
+`contrast_drafts.jsonl`. It skips existing drafts and approved answers.
+
+```bash
+uv run --project eval/peso --no-sync python -m eval.peso.draft_contrast
+```
+
+Start or resume the interactive reviewer from the repository root with
 
 ```bash
 uv run --project eval/peso --no-sync python -m eval.peso.review_contrast
 ```
 
-Type an answer, press Enter, then confirm with `y` to approve it. Each
-approval appends one record to `reviewed_contrast.jsonl` and calls `fsync`
+Check the suggested answer for accuracy and edit it in place. Without a
+draft file, type your own answer. **Enter approves and saves immediately.**
+The Bash editor displays line breaks as `↵`. Use Ctrl-U to clear a draft
+before typing a replacement or command. Ctrl-C exits without submitting.
+Each approval appends one record to `reviewed_contrast.jsonl` and calls `fsync`
 before the counter advances. Restarting skips approved IDs. Use `/multi`
 for multiline input (finish with a line containing only `.`), `/skip` to
 defer a prompt until the next session, or `/quit` to exit. The pilot needs
