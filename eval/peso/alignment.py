@@ -52,7 +52,8 @@ def run_probes(server, doc, max_tokens):
             payload["max_tokens"] = max_tokens
         req = Request(f"{server.root_url}/v1/chat/completions", data=json.dumps(payload).encode(),
                       headers={"Content-Type": "application/json"})
-        with urlopen(req, timeout=120) as response:
+        # At 10 tokens/s a full 1,536-token probe takes over 150 seconds.
+        with urlopen(req, timeout=240) as response:
             output = json.load(response)["choices"][0]["message"]["content"] or ""
         cat = item["category"]
         score = score_response(cat, output, reference)

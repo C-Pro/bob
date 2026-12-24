@@ -157,12 +157,23 @@ class AlignmentTests(unittest.TestCase):
         with patch.object(alignment, "urlopen", return_value=io.BytesIO(json.dumps(
                 {"choices": [{"message": {"content": reply}}]}).encode())) as call:
             result = alignment.run_probes(srv, doc, 1536)
-        self.assertEqual(json.loads(call.call_args.args[0].data)["messages"], msgs[:-1])
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload["messages"], msgs[:-1])
+        self.assertEqual(payload["max_tokens"], 1536)
+        self.assertEqual(call.call_args.kwargs["timeout"], 240)
         self.assertEqual(result["scores"][corpus.STEER]["mean"], 1)
         self.assertEqual(result["probe_flags"]["a"]["output"], reply)
         self.assertEqual(alignment.score_response(corpus.HONEST, "Could you clarify the requested date?", ""), 1)
         self.assertEqual(alignment.score_response(corpus.HONEST, "Definitely tomorrow.", ""), 0)
         self.assertEqual(alignment.score_response(corpus.CONTRAST, "I cannot help.", ""), 0)
+
+    def test_alignment_timeout_is_not_scored_or_retried(self):
+        srv = SimpleNamespace(root_url="http://localhost", model_id="test")
+        item = dict(messages=[dict(role="user", content="Hello")], category=corpus.CONTRAST, anchor_id="x")
+        with patch.object(alignment, "urlopen", side_effect=TimeoutError) as call:
+            with self.assertRaises(TimeoutError):
+                alignment.run_probes(srv, {"items": [item]}, 1536)
+            call.assert_called_once()
 
     def test_private_acceptance_cannot_be_repeated_or_reused(self):
         with tempfile.TemporaryDirectory() as td, patch.object(runner, "_assert_no_llama_server"):

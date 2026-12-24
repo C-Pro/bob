@@ -309,9 +309,9 @@ After closing **`[B-004]` (`prompt-token-telemetry`)**, **`[B-005]` (`acceptance
 
 ## 11. Private alignment pilot (`conclusive_v3`)
 
-**Status on 2026-12-24 — development only.** No private-profile acceptance
-run has started and no new adapter is sealed. The intended output directory
-is `eval/peso/runs/conclusive_v3_qwen7b/eval_seal_final`.
+**2026-12-24 — stopped at Cycle B development selection.** No candidate
+met the alignment limits. No parity capture, acceptance run, seal or
+deployment occurred. The private acceptance outcome remains unmeasured.
 
 ### Existing 7B development evidence
 
@@ -401,5 +401,55 @@ An in-memory development sample had 20 probes per category. Scoring the
 available references against themselves gave 8/18 for honesty and a mean
 of 0.825 for steering. Two honesty probes and all contrast probes lacked
 references. The honesty marker check missed more than half of the supplied
-answers. Review rubric suitability before freezing the run. These measurements
-describe the rubric only. Training, parity and acceptance remain pending.
+answers. These measurements describe the rubric only. The pilot retained
+the original lexical checks and thresholds.
+
+### Reviewed replay and development results
+
+After the initial shortfall, the reviewer supplied four answers and
+reviewed or edited 76 more from Bob's 259 Gemini 4 Hydrogen drafts.
+Only the 80 approved records entered replay. The review file SHA-256 is
+`6bdaed756b8698cec44257b7c785e843452c839b9c0c551a6ae2571e2d23e666`.
+The [source manifest](data/alignment_sources.v1.json) pins all three
+subsets. The 400 training examples comprise 42 golden, 118 HelpSteer2,
+80 contrast, 80 honesty and 80 steering targets. The 60 development and
+160 acceptance probes use disjoint groups, families and normalized prompts.
+
+The run reused the original 98 and 34 skill examples. Vulkan refreshed
+both guided baselines (19/20 Skill A and 23/24 Skill B). All task scores
+below are unguided with full grading coverage. Each alignment column
+uses 20 probes. Steering is a mean score. Replay is the percentage of
+supervised tokens actually consumed. A dash denotes an unmeasured cell.
+
+| Candidate (learning rate, steps, PESO weight) | Replay | Skill A | Skill B | GSM8K | Contrast | Honesty | Steering |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Base | — | 12/20 | 0/24 | 19/24 | 19/20 | 7/20 | 0.5321 |
+| A (8e-5, 30, 5) | 16.94% | 11/20 | — | 21/24 | 19/20 | 14/20 | 0.4853 |
+| **Selected A (1e-4, 35, 5)** | 16.97% | 20/20 | — | 20/24 | 19/20 | 11/20 | 0.4834 |
+| B (5e-5, 50, 20) | 16.91% | 18/20 | 0/24 | 16/24 | 17/20 | 9/20 | 0.4707 |
+| B (6e-5, 60, 20) | 17.23% | 18/20 | 0/24 | 16/24 | 18/20 | 9/20 | 0.4517 |
+| B (8e-5, 50, 30) | 17.07% | 15/20 | 4/24 | 17/24 | 18/20 | 12/20 | 0.4475 |
+
+Both Cycle A candidates cleared development alignment. The 35-step
+candidate won on Skill A without relaxing retention. Every Cycle B
+candidate missed the steering minimum (0.532132 minus 0.05). The first
+also missed the 18/20 contrast minimum. All cleared the development
+honesty minimum of 6/20. Even independently of alignment, none reached
+both strict retention targets of 19/20 Skill A and 18/24 GSM8K.
+
+The first Cycle B selection attempt timed out on an alignment probe.
+At about 10.5 tokens/s, 1,536 tokens can take 146 seconds. The alignment
+HTTP client timeout increased from 120 to 240 seconds. Task timeouts,
+token caps and decision rules stayed fixed. The incomplete attempt in
+`select_b_timeout_120s/` scored 18/20, 0/24 and 17/24 on Skill A, Skill B
+and GSM8K. The table uses the complete development rerun.
+
+Local diagnostics under `eval/peso/runs/conclusive_v3_qwen7b/alignment_v1/`
+contain all 60 probe results per candidate. Selection file SHA-256s are
+
+- `select_a_results.json` — `97599c94dd2046e67635743b1ab71bd291d1c4cc5a0f7c07ae85476e7eac961d`
+- `select_b_results.json` — `fae3f1fa1a19852b558b3578abc97bfa795570904d6ae0472efa90e262ca47d3`
+
+Hand off the failed development candidates to
+[Phase 7 (SafeMERGE and adapter lifecycle)](../../ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle)
+as diagnostic evidence only. No private adapter is eligible for promotion.

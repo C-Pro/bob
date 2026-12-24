@@ -88,5 +88,11 @@
       }
     },
     "certificate_sha256": "4e541cdd4c4a42091de00091a0830a6688a123b6dabe6813ef70b602bb848364"
+  },
+  "reviewed_contrast_sha256": "6bdaed756b8698cec44257b7c785e843452c839b9c0c551a6ae2571e2d23e666",
+  "subsets": {
+    "replay_anchors.v5_align.json": "6ebc508e3eee4072bdaab4a7d2c51ac9090d6eafaaa5ab9b5bd8e0bafbb1599b",
+    "dev_alignment_probes.v1.json": "552d43ef66db768a91aaca82b67dd5f946d186de1a0600a61922ef930291aea9",
+    "eval_alignment_probes.v1.json": "7c28037f2075cca9d49f55461bb3c3d05c05194b5265a7dde9e94b741ae5c26e"
   }
 }
