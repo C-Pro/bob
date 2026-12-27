@@ -28,13 +28,6 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Collect balanced `train_pool`-only `loop_guard` teacher windows for web-search / research (`frames`) trajectories (strictly zero held-out reads per [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)).
   2. Retrain/re-calibrate `bob-s1` and validate per-domain `train_calibration` → `train_acceptance` transfer before considering semantic blocking on research tools.
 
-### `[B-007]` Upgrade `transformers >= 5.25.0` across `eval/peso` and `services/bob_s1` (`transformers-5.25-upgrade`)
-- **Context:** Advisory `GHSA-p9cj-vqc4-6qf6` (CVE-2026-145808, CVSS 8.7: unauthenticated arbitrary model loading in `transformers serve` `/load_model` and `/v1/audio/transcriptions`) was published on 2026-12-22 affecting `eval/peso/uv.lock` (`transformers 5.24.1`) and `services/bob_s1/uv.lock` (`transformers 5.13.0`). Neither package invokes `transformers serve` or exposes those endpoints, so narrow temporary ignores were added to [`eval/peso/osv-scanner.toml`](eval/peso/osv-scanner.toml) and [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml) to preserve pinned `uv.lock` SHA-256 and Step 1 / `bob-s1` parity fixtures. Pillow (`GHSA-rr9w-vmjp-9cg9`) is split out into `[B-013]` (`pillow-imagemath-upstream-upgrade`).
-- **Concrete Deliverables:**
-  1. Raise declared lower bounds to `transformers>=5.25.0,<6.0` and set explicit reproducible `exclude-newer` cutoffs in [`eval/peso/pyproject.toml`](eval/peso/pyproject.toml) and [`services/bob_s1/pyproject.toml`](services/bob_s1/pyproject.toml); target-upgrade `transformers` in both lockfiles to a common validated version (preserving `torch==2.9.1`, explicit CPU/CUDA/ROCm indexes, `2.9.1+rocm6.4`, and `pytorch-triton-rocm==3.5.1`).
-  2. Re-verify Step 1 PEFT→GGUF→`llama-server --lora` parity into fresh output dirs (`compact_dense_qwen2_5_7b` `q8_0` `initial`, `compact_dense_qwen2_5_1_5b` `f16` `initial` & `expanded`) and `services/bob_s1` frozen real-checkpoint parity (`BOB_S1_REQUIRE_PARITY=1` across `cpu fp32`, `cuda fp32`, `cuda bf16`) without loosening fixtures or tolerances.
-  3. Remove only the `GHSA-p9cj-vqc4-6qf6` ignore entries from both package-local `osv-scanner.toml` files and pass `make check`.
-
 ## Phase 7 & Queued Items
 
 ### `[B-012]` Phase 7 Alignment Policy Calibration & Format Anchoring (`phase7-alignment-policy-and-format-anchoring`)
@@ -60,9 +53,10 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   2. Re-run `BOB_S1_REQUIRE_PARITY=1` real-checkpoint multimodal parity tests and remove the `GHSA-rr9w-vmjp-9cg9` ignore entry from [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml).
 
 ### `[B-009]` `openbmb/MiniCPM5-15B-A2.5B` MoE Compatibility (`minicpm5-moe-compatibility`, deferred)
-- **Context:** Evaluated `openbmb/MiniCPM5-15B-A2.5B` as a smaller MoE target compared to `Qwen4-35B-A3B`, but blocked on tooling and memory headroom: `transformers==5.24.1` lacks `minicpm5_moe` in `CONFIG_MAPPING`, the repo has `auto_map: None`, `convert_hf_to_gguf.py` lacks `MiniCPM5MoEForCausalLM`, and `30.01 GB` BF16 safetensors leaves tight headroom for training on 54 GiB unified RAM.
+- **Context:** Evaluated `openbmb/MiniCPM5-15B-A2.5B` as a smaller MoE target compared to `Qwen4-35B-A3B`, originally blocked on tooling and memory headroom: `transformers==5.24.1` lacked `minicpm5_moe` in `CONFIG_MAPPING`, the repo has `auto_map: None`, `convert_hf_to_gguf.py` lacked `MiniCPM5MoEForCausalLM`, and `30.01 GB` BF16 safetensors leaves tight headroom for training on 54 GiB unified RAM.
+- **Status update (after `[B-007]` `transformers-5.25-upgrade`):** Confirmed `"minicpm5_moe" in transformers.models.auto.configuration_auto.CONFIG_MAPPING` is **`True`** in `transformers==5.27.1`. Upstream `llama.cpp` `MiniCPM5MoEForCausalLM` conversion support and 54 GiB unified-RAM headroom remain unverified.
 - **Concrete Deliverables:**
-  1. After `[B-007]` (`transformers-5.25-upgrade`), record whether `minicpm5_moe` appears in `CONFIG_MAPPING`; continue tracking upstream `llama.cpp` support for `MiniCPM5MoEForCausalLM`.
+  1. Continue tracking upstream `llama.cpp` support for `MiniCPM5MoEForCausalLM`.
   2. Add an explicit allowlisted profile in `eval/peso/profiles/` and validate feasibility + Step 1 PEFT→GGUF parity only when tooling and memory headroom allow (or on a larger GPU). Not a Phase 7 prerequisite.
 
 ### `[B-014]` Black-Box ES / Adapter-Space Search Exploration (`blackbox-es-adapter-search`, deferred research)
@@ -77,6 +71,18 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   2. Verify that any revised shell skill explicitly describes grading of Bob's final reply.
 
 ## Resolved
+
+### `[B-007]` Upgrade `transformers >= 5.25.0` across `eval/peso` and `services/bob_s1` (`transformers-5.25-upgrade`, closed)
+- **Outcome:** Raised declared bounds to `transformers>=5.25.0,<6.0` and `huggingface-hub>=2.4.0,<3.0` (required by `transformers>=5.25.0`, which also adds lightweight `kernels>=0.19.1,<0.20`) in both [`eval/peso/pyproject.toml`](eval/peso/pyproject.toml) and [`services/bob_s1/pyproject.toml`](services/bob_s1/pyproject.toml). Aligned `services/bob_s1/pyproject.toml` from relative `exclude-newer = "7 days"` (which `uv 0.9.4` could not parse, dropping `exclude-newer-span`) to explicit UTC `exclude-newer = "2026-12-14T00:00:00Z"` matching `eval/peso` (max package upload timestamp `2026-12-13T04:21:31.447Z` in both lockfiles). Both projects now resolve identically on `transformers==5.27.1`, `huggingface-hub==2.7.0`, `kernels==0.19.1`, `peft==0.22.0`, `accelerate==1.16.0`, `tokenizers==0.23.3`, `torch==2.9.1`, and `pytorch-triton-rocm==3.5.1` (`uv 0.9.4`; `uv lock --check` passed with 0 warnings on both). `eval/peso/uv.lock` SHA-256 `3f423cf323774ad5cc707f4c74b5091a47a8571c4d3f392366489e28f2681deb`; `services/bob_s1/uv.lock` SHA-256 `5facb1e4293f20d0592602323c55cc15e87aafc0a629905aa9d94c03f38adbf1`. Note: `services/bob_s1/uv.lock` underwent a broad refresh across 27 packages (`fastapi 0.168.0`, `uvicorn 0.56.0`, `peft 0.22.0`, etc.) after changing the cutoff from `0001-01-01T00:00:00Z` / `P7D` to `2026-12-14T00:00:00Z` under `uv 0.9.4`; `torch` version pins remain `2.9.1` (resolution markers updated by `uv 0.9.4`).
+- **Verification (untouched frozen fixtures & tolerances):**
+  - `services/bob_s1` (`BOB_S1_REQUIRE_PARITY=1`, 0 skipped, rerun against final lockfile): CPU `fp32` `35/35`, ROCm `cuda fp32` `1/1`, ROCm `cuda bf16` `1/1` passed against [`real_checkpoint_parity_fixtures.json`](services/bob_s1/contracts/real_checkpoint_parity_fixtures.json).
+  - `eval/peso` unit tests (bound to final `eval/peso/uv.lock`): `98/98` passed.
+  - Fresh Step 1 PEFT→GGUF→Vulkan `llama-server --lora` parity probes under `eval/peso/runs/transformers_upgrade_parity/` (bound to final `eval/peso/uv.lock`; `convert_lora_to_gguf.py` SHA-256 `9d278b02b1a7a848372f893015c078d150b5c0590859310c1a133440e772ff95`, `vulkan-unsloth-b13146/llama-server` SHA-256 `40e553e6276266a56603147802f14c533d8523a23e49bc74bb415559cd4b5604`):
+    - `qwen2_5_7b_initial` (`q8_0`): `ok=True`, `mae=0.04939`, `r=0.98827`, `cont=6/6`, GGUF LoRA SHA-256 `28bfa70cb52b4b3b54c68f8b201454b137ea89aea9a41db3a903f32eff169867` (identical to historical `5.24.1` probe).
+    - `qwen2_5_1_5b_initial` (`f16`): `ok=True`, `mae=0.06060`, `r=0.97999`, `cont=6/6`, GGUF LoRA SHA-256 `0ef25f306196b8894a8c48f3358fbc094caf5f482a6d1e21b489d879fdea66c8` (identical to historical `5.24.1` probe).
+    - `qwen2_5_1_5b_expanded` (`f16`, `196` pairs): `ok=True`, `mae=0.07449`, `r=0.99342`, `cont=6/6`, GGUF LoRA SHA-256 `0690ebc330b84866ddeee450c51a16a17d302fe533372a477fa290e8d353dde4`.
+  - Full `make check` (`lint-go` 0 issues, `test-go -race` pass, `semgrep` pass, `osv-scanner` `No issues found`) passed prior to the final `services/bob_s1` cutoff re-lock; `make osv-scanner` was rerun against the final lockfiles (`No issues found`, Go/Semgrep inputs unchanged).
+- **Scanner cleanup:** Removed `GHSA-p9cj-vqc4-6qf6` ignore entries from [`eval/peso/osv-scanner.toml`](eval/peso/osv-scanner.toml) and [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml); Pillow (`GHSA-rr9w-vmjp-9cg9`) remains tracked separately in `[B-013]` (`pillow-imagemath-upstream-upgrade`).
 
 ### `[B-008]` Production-Model PESO Evaluation, `skill_improved`-Only Filtering & `float32` Parity Capture (`production-model-peso-eval`, closed)
 - **Outcome:** Completed the `Qwen/Qwen2.5-7B-Instruct` (`Q8_0`) continual-learning pilot via the 6-stage `skill_b_diversity_v1` study ([Section 12 of `eval/peso/RESULTS.md`](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)), following `conclusive_v1` (`1.5B` `FAIL`, Section 9), `conclusive_v2` (`7B` `FAIL`, Section 10), and `alignment_v1` (Section 11).
