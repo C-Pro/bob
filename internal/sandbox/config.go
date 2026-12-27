@@ -32,6 +32,7 @@ type Config struct {
 	Drivers             []string
 	DockerSocket        string
 	AllowedImages       []string
+	RegistryAuth        string
 	AllowedNetworkModes []string
 	MaxLifetime         time.Duration
 	DefaultExecTimeout  time.Duration

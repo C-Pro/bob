@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -2019,4 +2020,136 @@ func TestDockerDriver_RealDocker_RootlessWritableWorkspace(t *testing.T) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	require.True(t, ok)
 	assert.Equal(t, uint32(os.Getuid()), st.Uid) //nolint:gosec // os.Getuid returns non-negative UID on Unix
+}
+
+func TestDockerDriver_AutoPullSendsRegistryAuth(t *testing.T) {
+	tempDir := t.TempDir()
+	sockPath := filepath.Join(tempDir, "mock_docker_auth.sock")
+
+	listener, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+
+	const image = "asia-southeast2-docker.pkg.dev/proj/repo/img:tag"
+	var createCalls int
+	authHeaderCh := make(chan string, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		authHeaderCh <- r.Header.Get("X-Registry-Auth")
+		assert.Equal(t, image, r.URL.Query().Get("fromImage"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"done"}` + "\n"))
+	})
+	mux.HandleFunc("/containers/create", func(w http.ResponseWriter, r *http.Request) {
+		createCalls++
+		if createCalls == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such image"}`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"auth-container"}`))
+	})
+	mux.HandleFunc("/containers/auth-container/start", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/containers/auth-container/json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"State":{"Running":true,"ExitCode":0}}`))
+	})
+	mux.HandleFunc("/containers/auth-container", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	enc := base64.StdEncoding.EncodeToString([]byte("_json_key:keydata"))
+	authJSON := `{"auths":{"asia-southeast2-docker.pkg.dev":{"auth":"` + enc + `"}}}`
+
+	driver := NewDriver(Config{
+		SocketPath:    sockPath,
+		AllowedImages: []string{image},
+		RegistryAuth:  authJSON,
+	})
+
+	userWorkspace := filepath.Join(tempDir, "ws")
+	require.NoError(t, os.MkdirAll(userWorkspace, 0o755))
+	sbx := &sandbox.UserSandbox{
+		UserID:      "auth_user",
+		DockerImage: image,
+		Network:     sandbox.NetworkPolicy{Mode: sandbox.NetworkNone},
+		Status:      sandbox.StatusRunning,
+	}
+	require.NoError(t, driver.Create(context.Background(), sbx, userWorkspace))
+
+	var authHeader string
+	select {
+	case authHeader = <-authHeaderCh:
+	default:
+		t.Fatal("expected X-Registry-Auth header to be sent on image pull")
+	}
+	require.NotEmpty(t, authHeader)
+
+	cfg := decodeHeader(t, authHeader)
+	assert.Equal(t, "_json_key", cfg.Username)
+	assert.Equal(t, "keydata", cfg.Password)
+	assert.Equal(t, "asia-southeast2-docker.pkg.dev", cfg.ServerAddress)
+	require.NoError(t, driver.Destroy(context.Background(), sbx))
+}
+
+func TestDockerDriver_AutoPullFailsOnBadRegistryAuth(t *testing.T) {
+	d := NewDriver(Config{RegistryAuth: `{not json s3cret`})
+	err := d.pullImage(context.Background(), "gcr.io/x/y:1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SANDBOX_REGISTRY_AUTH")
+	assert.NotContains(t, err.Error(), "s3cret")
+}
+
+func TestDockerDriver_AutoPullUsesGCEMetadata(t *testing.T) {
+	tempDir := t.TempDir()
+	sockPath := filepath.Join(tempDir, "mock_docker_gce.sock")
+
+	listener, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Google", r.Header.Get("Metadata-Flavor"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"ya29.gce-mock"}`))
+	}))
+	defer metaSrv.Close()
+
+	const image = "asia-southeast2-docker.pkg.dev/proj/repo/img:tag"
+	authHeaderCh := make(chan string, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		authHeaderCh <- r.Header.Get("X-Registry-Auth")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"done"}` + "\n"))
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	d := NewDriver(Config{SocketPath: sockPath, AllowedImages: []string{image}})
+	d.metadataTokenURL = metaSrv.URL
+
+	require.NoError(t, d.pullImage(context.Background(), image))
+
+	var authHeader string
+	select {
+	case authHeader = <-authHeaderCh:
+	default:
+		t.Fatal("expected X-Registry-Auth header from GCE metadata server")
+	}
+	cfg := decodeHeader(t, authHeader)
+	assert.Equal(t, "oauth2accesstoken", cfg.Username)
+	assert.Equal(t, "ya29.gce-mock", cfg.Password)
+	assert.Equal(t, "asia-southeast2-docker.pkg.dev", cfg.ServerAddress)
 }
