@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"bob/internal/llm"
+
 	openai "github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -514,4 +516,386 @@ func TestLoopTargetKeys_DoesNotCollideGenericCommandStems(t *testing.T) {
 
 	custom1 := loopTargetKeys("execute", `{"command":"custom_tool --flag a --x 1"}`)
 	assert.Contains(t, custom1, "execute|command_stem:custom_tool --flag")
+}
+
+func TestEvaluateLoopGuard_SemanticScopingAndWebAdvisory(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultLoopGuardConfig()
+	run := &FSMRun{ID: "run_scope", Iteration: 5}
+	profile := "bob-s1-0.8b/loop_guard/cal_v3_jev114_4k"
+	riskThr := 0.66
+	highStall := func(pNone float64) *llm.DecisionResultEntry {
+		thr := riskThr
+		return &llm.DecisionResultEntry{
+			ID:              "loop_guard",
+			Choice:          "intercept",
+			ChoiceBasis:     "calibrated_argmax",
+			ProbabilityKind: "calibrated_temperature",
+			Scores: []llm.DecisionScoreEntry{
+				{ID: "none", Logit: 0, Probability: pNone},
+				{ID: "intercept", Logit: 0.8, Probability: 1.0 - pNone},
+				{ID: "force_synthesis", Logit: -1.0, Probability: 0},
+			},
+			Calibration: llm.DecisionCalibrationMeta{
+				Profile:           &profile,
+				Applied:           true,
+				RiskThreshold5Pct: &thr,
+			},
+		}
+	}
+	stallClient := func() *mockSystemOneDecisionClient {
+		return &mockSystemOneDecisionClient{
+			model: "m_scope",
+			loopGuardFn: func(ctx context.Context, state string, images []string) (*llm.DecisionResultEntry, *llm.DecisionResponse, error) {
+				return highStall(0.10), &llm.DecisionResponse{}, nil
+			},
+		}
+	}
+
+	t.Run("cross-tool identical repeated observations do not trigger unrelated web_search or read_file", func(t *testing.T) {
+		hist := []FSMStep{
+			{ID: "s1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep foo a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nno results"},
+			{ID: "s2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nno results"},
+			{ID: "s3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+		}
+		s1 := stallClient()
+		for _, tc := range []openai.ToolCall{
+			{ID: "ws", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"fresh topic"}`}},
+			{ID: "rf", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "read_file", Arguments: `{"path":"README.md"}`}},
+		} {
+			v, tel, err := EvaluateLoopGuard(ctx, run, "research", hist, []openai.ToolCall{tc}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+			require.NoError(t, err)
+			assert.Equal(t, LoopActionNone, v.Action, "must not block %s", tc.Function.Name)
+			assert.Nil(t, tel)
+		}
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+	})
+
+	t.Run("unrelated fresh call within same tool is not implicated by repeated observations", func(t *testing.T) {
+		wsHist := []FSMStep{
+			{ID: "w1", Iteration: 1, ToolName: "web_search", ArgsJSON: `{"query":"query alpha"}`, Status: StepStatusCompleted, ResultJSON: "no results"},
+			{ID: "w2", Iteration: 2, ToolName: "web_search", ArgsJSON: `{"query":"query beta"}`, Status: StepStatusCompleted, ResultJSON: "no results"},
+			{ID: "w3", Iteration: 3, ToolName: "web_fetch", ArgsJSON: `{"url":"https://example.com/a"}`, Status: StepStatusCompleted, ResultJSON: "summary"},
+		}
+		s1 := stallClient()
+		vWS, telWS, err := EvaluateLoopGuard(ctx, run, "research", wsHist, []openai.ToolCall{
+			{ID: "ws_fresh", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"query gamma"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vWS.Action)
+		assert.Nil(t, telWS)
+
+		shHist := []FSMStep{
+			{ID: "c1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep foo a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+			{ID: "c2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+			{ID: "c3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\ncontent"},
+		}
+		vFreshSh, telFreshSh, err := EvaluateLoopGuard(ctx, run, "debug", shHist, []openai.ToolCall{
+			{ID: "sh_fresh", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep baz b.py"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vFreshSh.Action)
+		assert.Nil(t, telFreshSh)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Same target file (a.py) IS implicated by repeated_observation on a.py.
+		vSameTarget, telSameTarget, err := EvaluateLoopGuard(ctx, run, "debug", shHist, []openai.ToolCall{
+			{ID: "sh_same", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep baz a.py"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vSameTarget.Action)
+		assert.Contains(t, vSameTarget.NoticeByCall, 0)
+		require.NotNil(t, telSameTarget)
+		assert.Equal(t, "repeated_observation", telSameTarget.ProbeTrigger)
+	})
+
+	t.Run("mixed batch intercepts only implicated shell call and leaves unrelated web_search untouched", func(t *testing.T) {
+		shHist := []FSMStep{
+			{ID: "c1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep foo a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+			{ID: "c2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+			{ID: "c3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nbody"},
+		}
+		s1 := stallClient()
+		batch := []openai.ToolCall{
+			{ID: "sh_same", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep baz a.py"}`}},
+			{ID: "ws_unrel", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"unrelated docs"}`}},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "debug", shHist, batch, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, v.Action)
+		assert.Contains(t, v.NoticeByCall, 0)
+		assert.NotContains(t, v.NoticeByCall, 1)
+		require.NotNil(t, tel)
+		assert.Equal(t, "intercept", tel.AppliedAction)
+	})
+
+	t.Run("genuine web_search repeat emits advisory warn under enforce while forced probe cannot block web_search", func(t *testing.T) {
+		wsHist := []FSMStep{
+			{ID: "w1", Iteration: 1, ToolName: "web_search", ArgsJSON: `{"query":"django 123"}`, Status: StepStatusCompleted, ResultJSON: "hit 1"},
+			{ID: "w2", Iteration: 2, ToolName: "web_fetch", ArgsJSON: `{"url":"https://docs.example.com/1"}`, Status: StepStatusCompleted, ResultJSON: "doc 1"},
+			{ID: "w3", Iteration: 3, ToolName: "web_fetch", ArgsJSON: `{"url":"https://docs.example.com/2"}`, Status: StepStatusCompleted, ResultJSON: "doc 2"},
+		}
+		s1 := stallClient()
+		repeatCall := []openai.ToolCall{
+			{ID: "ws_rep", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"django 123"}`}},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "research", wsHist, repeatCall, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, v.Action)
+		assert.Empty(t, v.NoticeByCall)
+		assert.True(t, strings.HasPrefix(v.AdvisoryNotice, LoopGuardAdvisoryPrefix))
+		require.NotNil(t, tel)
+		assert.Equal(t, "warn", tel.AppliedAction)
+		assert.Equal(t, "target_revisit", tel.ProbeTrigger)
+
+		// LoopGuardProbeAlways must not bypass web_search exemption in enforce mode.
+		vForced, telForced, err := EvaluateLoopGuard(ctx, run, "research", wsHist, repeatCall, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode:        "enforce",
+			LoopGuardProbeAlways: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, vForced.Action)
+		assert.Empty(t, vForced.NoticeByCall)
+		require.NotNil(t, telForced)
+		assert.Equal(t, "forced", telForced.ProbeTrigger)
+
+		// Deterministic 3x identical web_search still intercepts via DetectLoop.
+		exactHist := []FSMStep{
+			{ID: "e1", Iteration: 1, ToolName: "web_search", ArgsJSON: `{"query":"django 123"}`, Status: StepStatusCompleted, ResultJSON: "same"},
+			{ID: "e2", Iteration: 2, ToolName: "web_search", ArgsJSON: `{"query":"django 123"}`, Status: StepStatusCompleted, ResultJSON: "same"},
+		}
+		detVerdict := DetectLoop(exactHist, repeatCall, cfg)
+		assert.Equal(t, LoopActionIntercept, detVerdict.Action)
+		assert.Contains(t, detVerdict.NoticeByCall, 0)
+	})
+
+	t.Run("trailing failures scoped by tool family and reset on mutation or success", func(t *testing.T) {
+		wsFailHist := []FSMStep{
+			{ID: "f1", Iteration: 1, ToolName: "web_fetch", ArgsJSON: `{"url":"https://a.example"}`, Status: StepStatusFailed, ErrorText: "timeout"},
+			{ID: "f2", Iteration: 2, ToolName: "web_fetch", ArgsJSON: `{"url":"https://b.example"}`, Status: StepStatusFailed, ErrorText: "timeout"},
+			{ID: "f3", Iteration: 3, ToolName: "web_fetch", ArgsJSON: `{"url":"https://c.example"}`, Status: StepStatusFailed, ErrorText: "timeout"},
+		}
+		s1 := stallClient()
+		// Different tool family (read_file) must not trigger recent_failure from web_fetch failures.
+		vOther, telOther, err := EvaluateLoopGuard(ctx, run, "research", wsFailHist, []openai.ToolCall{
+			{ID: "rf", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "read_file", Arguments: `{"path":"notes.md"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vOther.Action)
+		assert.Nil(t, telOther)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Mutation resets the ledger completely.
+		afterEdit := append(append([]FSMStep(nil), wsFailHist...), FSMStep{
+			ID: "e1", Iteration: 4, ToolName: "write_file", ArgsJSON: `{"path":"notes.md","content":"ok"}`, Status: StepStatusCompleted,
+		})
+		vEdit, telEdit, err := EvaluateLoopGuard(ctx, run, "research", afterEdit, []openai.ToolCall{
+			{ID: "wf", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_fetch", Arguments: `{"url":"https://d.example"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vEdit.Action)
+		assert.Nil(t, telEdit)
+	})
+
+	t.Run("same-family failures warn on unrelated shell candidate and block only overlapping target in mixed batch", func(t *testing.T) {
+		failHist := []FSMStep{
+			{ID: "sf1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep foo a.py"}`, Status: StepStatusFailed, ErrorText: "exit 1"},
+			{ID: "sf2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar a.py"}`, Status: StepStatusFailed, ErrorText: "exit 1"},
+			{ID: "sf3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"grep baz a.py"}`, Status: StepStatusFailed, ErrorText: "exit 1"},
+		}
+		s1 := stallClient()
+
+		vUnrel, telUnrel, err := EvaluateLoopGuard(ctx, run, "debug", failHist, []openai.ToolCall{
+			{ID: "sh_unrel", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat unrelated.txt"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, vUnrel.Action)
+		assert.Empty(t, vUnrel.NoticeByCall)
+		require.NotNil(t, telUnrel)
+		assert.Equal(t, "warn", telUnrel.AppliedAction)
+		assert.Equal(t, "recent_failure", telUnrel.ProbeTrigger)
+
+		vMix, telMix, err := EvaluateLoopGuard(ctx, run, "debug", failHist, []openai.ToolCall{
+			{ID: "sh_imp", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux a.py"}`}},
+			{ID: "sh_unrel", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat unrelated.txt"}`}},
+		}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vMix.Action)
+		assert.Contains(t, vMix.NoticeByCall, 0)
+		assert.NotContains(t, vMix.NoticeByCall, 1)
+		require.NotNil(t, telMix)
+		assert.Equal(t, "intercept", telMix.AppliedAction)
+	})
+
+	t.Run("shell operation keys avoid regex, git -C, cd, and case-sensitivity collisions", func(t *testing.T) {
+		s1 := stallClient()
+		cases := []struct {
+			name string
+			hist []FSMStep
+			cand openai.ToolCall
+		}{
+			{
+				name: "grep regex with dot not treated as file target",
+				hist: []FSMStep{
+					{ID: "g1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"grep 'foo.bar' a.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+					{ID: "g2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep 'foo.bar' b.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n"},
+					{ID: "g3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "gc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep 'foo.bar' c.py"}`}},
+			},
+			{
+				name: "git -C repoA status does not collide with repoB",
+				hist: []FSMStep{
+					{ID: "gc1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"git -C repoA status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "gc2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"git -C repoA status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "gc3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "gcc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"git -C repoB status"}`}},
+			},
+			{
+				name: "cd repoA && cat config.json does not collide with repoB",
+				hist: []FSMStep{
+					{ID: "cd1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"cd repoA && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "cd2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"cd repoA && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "cd3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "cdc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cd repoB && cat config.json"}`}},
+			},
+			{
+				name: "case-sensitive paths A.py and a.py do not collide",
+				hist: []FSMStep{
+					{ID: "cs1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"cat A.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nsame"},
+					{ID: "cs2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"cat A.py"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nsame"},
+					{ID: "cs3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "csc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat a.py"}`}},
+			},
+			{
+				name: "stat --format=%s a.txt does not collide via command_stem with b.txt",
+				hist: []FSMStep{
+					{ID: "st1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"stat --format=%s a.txt"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n42"},
+					{ID: "st2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"stat --format=%s a.txt"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n42"},
+					{ID: "st3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "stc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"stat --format=%s b.txt"}`}},
+			},
+			{
+				name: "git --git-dir=repoA/.git status does not collide with repoB",
+				hist: []FSMStep{
+					{ID: "gd1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"git --git-dir=repoA/.git status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "gd2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"git --git-dir=repoA/.git status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "gd3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "gdc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"git --git-dir=repoB/.git status"}`}},
+			},
+			{
+				name: "env GIT_DIR override does not collide across repos",
+				hist: []FSMStep{
+					{ID: "ge1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"GIT_DIR=repoA/.git git status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "ge2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"GIT_DIR=repoA/.git git status"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nclean"},
+					{ID: "ge3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "gec", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"GIT_DIR=repoB/.git git status"}`}},
+			},
+			{
+				name: "quoted whitespace in filenames is preserved",
+				hist: []FSMStep{
+					{ID: "ws1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"cat \"a  b\""}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nsame"},
+					{ID: "ws2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"cat \"a  b\""}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nsame"},
+					{ID: "ws3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "wsc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat \"a b\""}`}},
+			},
+			{
+				name: "bare cd ($HOME) and cd - ($OLDPWD) do not collide with current dir",
+				hist: []FSMStep{
+					{ID: "bcd1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"cd && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "bcd2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"cd && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "bcd3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "bcdc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat config.json"}`}},
+			},
+			{
+				name: "cd - ($OLDPWD) does not collide with current dir",
+				hist: []FSMStep{
+					{ID: "cdm1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"cd - && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "cdm2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"cd - && cat config.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n{}"},
+					{ID: "cdm3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "cdmc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat config.json"}`}},
+			},
+			{
+				name: "jq filter is not treated as a file operand",
+				hist: []FSMStep{
+					{ID: "jq1", Iteration: 1, ToolName: "run_command", ArgsJSON: `{"command":"jq '.items' a.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n[]"},
+					{ID: "jq2", Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"jq '.items' b.json"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\n[]"},
+					{ID: "jq3", Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"cat README.md"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 0\nok"},
+				},
+				cand: openai.ToolCall{ID: "jqc", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"jq '.items' c.json"}`}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				v, tel, err := EvaluateLoopGuard(ctx, run, "debug", tc.hist, []openai.ToolCall{tc.cand}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+				require.NoError(t, err)
+				assert.Equal(t, LoopActionNone, v.Action)
+				assert.Nil(t, tel)
+			})
+		}
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+	})
+
+	t.Run("web_fetch advisory warn and forced probe exemption under enforce", func(t *testing.T) {
+		wfHist := []FSMStep{
+			{ID: "wf1", Iteration: 1, ToolName: "web_fetch", ArgsJSON: `{"url":"https://docs.example.com/page"}`, Status: StepStatusCompleted, ResultJSON: "page body"},
+			{ID: "wf2", Iteration: 2, ToolName: "web_search", ArgsJSON: `{"query":"other query"}`, Status: StepStatusCompleted, ResultJSON: "results"},
+			{ID: "wf3", Iteration: 3, ToolName: "web_search", ArgsJSON: `{"query":"another query"}`, Status: StepStatusCompleted, ResultJSON: "results 2"},
+		}
+		s1 := stallClient()
+		wfCall := []openai.ToolCall{
+			{ID: "wf_rep", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_fetch", Arguments: `{"url":"https://docs.example.com/page"}`}},
+		}
+		v, tel, err := EvaluateLoopGuard(ctx, run, "research", wfHist, wfCall, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, v.Action)
+		assert.Empty(t, v.NoticeByCall)
+		require.NotNil(t, tel)
+		assert.Equal(t, "warn", tel.AppliedAction)
+		assert.Equal(t, "target_revisit", tel.ProbeTrigger)
+
+		vForced, telForced, err := EvaluateLoopGuard(ctx, run, "research", wfHist, wfCall, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode:        "enforce",
+			LoopGuardProbeAlways: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, vForced.Action)
+		assert.Empty(t, vForced.NoticeByCall)
+		require.NotNil(t, telForced)
+		assert.Equal(t, "forced", telForced.ProbeTrigger)
+	})
+
+	t.Run("deterministic exact-repeat web calls still intercept via EvaluateLoopGuardWithBinding including mixed batch", func(t *testing.T) {
+		exactHist := []FSMStep{
+			{ID: "dw1", Iteration: 1, ToolName: "web_search", ArgsJSON: `{"query":"django 123"}`, Status: StepStatusCompleted, ResultJSON: "same"},
+			{ID: "dw2", Iteration: 2, ToolName: "web_search", ArgsJSON: `{"query":"django 123"}`, Status: StepStatusCompleted, ResultJSON: "same"},
+		}
+		s1 := stallClient()
+		repCall := openai.ToolCall{ID: "ws_exact", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"django 123"}`}}
+		freshFetch := openai.ToolCall{ID: "wf_fresh", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_fetch", Arguments: `{"url":"https://fresh.example.com"}`}}
+
+		vSolo, telSolo, err := EvaluateLoopGuardWithBinding(ctx, run, "research", exactHist, []openai.ToolCall{repCall}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vSolo.Action)
+		assert.Contains(t, vSolo.NoticeByCall, 0)
+		require.NotNil(t, telSolo)
+		assert.Equal(t, "executed_stall", telSolo.ProbeTrigger)
+
+		vMix, telMix, err := EvaluateLoopGuardWithBinding(ctx, run, "research", exactHist, []openai.ToolCall{repCall, freshFetch}, cfg, s1, SystemOneControlConfig{LoopGuardMode: "enforce"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionIntercept, vMix.Action)
+		assert.Contains(t, vMix.NoticeByCall, 0)
+		assert.NotContains(t, vMix.NoticeByCall, 1)
+		require.NotNil(t, telMix)
+		assert.Equal(t, "intercept", telMix.AppliedAction)
+	})
 }
