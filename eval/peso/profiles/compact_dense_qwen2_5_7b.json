@@ -1,0 +1,62 @@
+{
+  "profile_id": "compact_dense_qwen2_5_7b",
+  "schema_version": "1.0",
+  "status": "guaranteed",
+  "description": "Compact dense Qwen2.5-7B-Instruct profile (single-device local evaluation path).",
+  "model_type": "qwen2",
+  "architectures": ["Qwen2ForCausalLM"],
+  "hf_model_id": "Qwen/Qwen2.5-7B-Instruct",
+  "layer_prefix_candidates": ["model.layers"],
+  "layer_count_key": "num_hidden_layers",
+  "default_rank": 8,
+  "default_alpha": 16,
+  "stages": {
+    "initial": {
+      "description": "Full-attention Q/K/V/O projections across all decoder layers.",
+      "layer_filter": "all",
+      "suffixes": [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj"
+      ]
+    },
+    "expanded": {
+      "description": "Attention plus dense SwiGLU MLP projections across all decoder layers.",
+      "inherits": "initial",
+      "layer_filter": "all",
+      "suffixes": [
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj"
+      ]
+    }
+  },
+  "required_exclusions": [
+    "experts",
+    "router",
+    "shared_expert_gate",
+    "embed_tokens",
+    "lm_head",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "norm",
+    "ngram_embedding",
+    "ple",
+    "mtp",
+    "nextn",
+    "vision_tower",
+    "visual",
+    "multi_modal_projector"
+  ],
+  "gguf_arch": "qwen2",
+  "gguf_tensor_map": {
+    "self_attn.q_proj": "blk.{i}.attn_q.weight",
+    "self_attn.k_proj": "blk.{i}.attn_k.weight",
+    "self_attn.v_proj": "blk.{i}.attn_v.weight",
+    "self_attn.o_proj": "blk.{i}.attn_output.weight",
+    "mlp.gate_proj": "blk.{i}.ffn_gate.weight",
+    "mlp.up_proj": "blk.{i}.ffn_up.weight",
+    "mlp.down_proj": "blk.{i}.ffn_down.weight"
+  }
+}

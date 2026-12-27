@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"bob/internal/agentapi"
 	"bob/internal/bootstrap"
+	"bob/internal/knowledge"
 	"bob/internal/llm"
 	"bob/internal/prompt"
 	"bob/internal/sandbox"
@@ -44,6 +46,92 @@ type Options struct {
 	Sandbox          *SandboxSpec
 	Quiet            bool
 	Timeout          time.Duration
+	EvalSkillVersion string
+	EvalSkillHash    string
+}
+
+type evalSkillManifestEntry struct {
+	VersionID                            string `json:"version_id"`
+	ItemID                               string `json:"item_id"`
+	Revision                             int    `json:"revision"`
+	Name                                 string `json:"name"`
+	ContentHash                          string `json:"content_hash"`
+	ExposureMode                         string `json:"exposure_mode"`
+	CanonicalSkillFreeSystemPrompt       string `json:"canonical_skill_free_system_prompt"`
+	CanonicalSkillFreeSystemPromptSHA256 string `json:"canonical_skill_free_system_prompt_sha256"`
+}
+
+type evalSkillContextManifest struct {
+	SkillVersions []string               `json:"skill_versions"`
+	EvalSkill     evalSkillManifestEntry `json:"eval_skill"`
+}
+
+func resolveEvalSkill(ctx context.Context, rt *bootstrap.Runtime, versionID, expectedHash string) (*prompt.CLIEvalSkill, error) {
+	versionID = strings.TrimSpace(versionID)
+	expectedHash = strings.TrimSpace(expectedHash)
+	itemID, rev, err := knowledge.ParseVersionID(versionID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --eval-skill-version: %w", err)
+	}
+	if !strings.HasPrefix(itemID, knowledge.PrefixSkill) {
+		return nil, fmt.Errorf("invalid --eval-skill-version %q: item ID must start with %q", versionID, knowledge.PrefixSkill)
+	}
+	if rt.StoreProvider == nil {
+		return nil, errors.New("knowledge store provider is unavailable")
+	}
+	kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true)
+	if err != nil || kStore == nil {
+		return nil, fmt.Errorf("failed to open cli knowledge store: %w", err)
+	}
+	item, err := kStore.GetItem(ctx, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("skill item %q not found: %w", itemID, err)
+	}
+	ver, err := kStore.GetSkillVersion(ctx, versionID)
+	if err != nil {
+		return nil, fmt.Errorf("skill version %q not found: %w", versionID, err)
+	}
+	if item.Kind != knowledge.KindSkill {
+		return nil, fmt.Errorf("item %q has kind %q, expected %q", item.ID, item.Kind, knowledge.KindSkill)
+	}
+	if item.Status != knowledge.ItemStatusActive {
+		return nil, fmt.Errorf("skill item %q status is %q, expected %q", item.ID, item.Status, knowledge.ItemStatusActive)
+	}
+	if item.ChatID != "cli" || item.UserID != "local" {
+		return nil, fmt.Errorf("skill item %q scope (%s/%s) is not cli/local", item.ID, item.ChatID, item.UserID)
+	}
+	if item.ActiveVersionID != ver.ID {
+		return nil, fmt.Errorf("skill version %q is not active version %q", ver.ID, item.ActiveVersionID)
+	}
+	if ver.ID != versionID || ver.ItemID != item.ID || ver.Revision != rev {
+		return nil, fmt.Errorf("skill version metadata mismatch for %q", versionID)
+	}
+	if ver.Status != knowledge.VersionStatusApproved {
+		return nil, fmt.Errorf("skill version %q status is %q, expected %q", ver.ID, ver.Status, knowledge.VersionStatusApproved)
+	}
+	if ver.Provenance.ChatID != "cli" || ver.Provenance.UserID != "local" {
+		return nil, fmt.Errorf("skill version %q provenance scope (%s/%s) is not cli/local", ver.ID, ver.Provenance.ChatID, ver.Provenance.UserID)
+	}
+	if strings.TrimSpace(ver.InstructionsMarkdown) == "" {
+		return nil, fmt.Errorf("skill version %q has empty instructions_markdown", ver.ID)
+	}
+	computedHash := knowledge.ComputeContentHash(ver.InstructionsMarkdown)
+	storedHash := strings.ToLower(strings.TrimSpace(ver.Provenance.ContentHash))
+	if storedHash == "" || computedHash != storedHash {
+		return nil, fmt.Errorf("skill version %q content_hash mismatch: computed=%s stored=%s", ver.ID, computedHash, storedHash)
+	}
+	if expectedHash != "" && !strings.EqualFold(computedHash, expectedHash) {
+		return nil, fmt.Errorf("skill version %q content_hash %s does not match --eval-skill-hash %s", ver.ID, computedHash, expectedHash)
+	}
+	return &prompt.CLIEvalSkill{
+		VersionID:            ver.ID,
+		ItemID:               item.ID,
+		Revision:             ver.Revision,
+		Name:                 ver.Name,
+		Description:          ver.Description,
+		ContentHash:          computedHash,
+		InstructionsMarkdown: ver.InstructionsMarkdown,
+	}, nil
 }
 
 func handleContextError(ctx context.Context, err error, timeout time.Duration, stderr io.Writer) (int, bool) {
@@ -312,16 +400,53 @@ func Run(ctx context.Context, rt *bootstrap.Runtime, opts Options, stdout, stder
 		}
 	}
 
+	var evalSkill *prompt.CLIEvalSkill
+	if strings.TrimSpace(opts.EvalSkillVersion) != "" {
+		var skillErr error
+		evalSkill, skillErr = resolveEvalSkill(ctx, rt, opts.EvalSkillVersion, opts.EvalSkillHash)
+		if skillErr != nil {
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", skillErr)
+			return 1
+		}
+	}
+
 	now := time.Now()
 	zone, _ := now.Zone()
-	sysPrompt := prompt.RenderCLI(prompt.CLIPromptContext{
+	promptCtx := prompt.CLIPromptContext{
 		Now:       now,
 		TZ:        zone,
 		OS:        runtime.GOOS,
 		Tools:     toolDefs,
 		Sandbox:   sbInfo,
 		Knowledge: kInfo,
-	})
+		EvalSkill: evalSkill,
+	}
+	sysPrompt := prompt.RenderCLI(promptCtx)
+
+	if evalSkill != nil {
+		skillFreePrompt := prompt.RenderCLIWithoutEvalSkill(promptCtx)
+		skillFreeHash := knowledge.ComputeContentHash(skillFreePrompt)
+		manifest := evalSkillContextManifest{
+			SkillVersions: []string{evalSkill.VersionID},
+			EvalSkill: evalSkillManifestEntry{
+				VersionID:                            evalSkill.VersionID,
+				ItemID:                               evalSkill.ItemID,
+				Revision:                             evalSkill.Revision,
+				Name:                                 evalSkill.Name,
+				ContentHash:                          evalSkill.ContentHash,
+				ExposureMode:                         "eval_skill_injected",
+				CanonicalSkillFreeSystemPrompt:       skillFreePrompt,
+				CanonicalSkillFreeSystemPromptSHA256: skillFreeHash,
+			},
+		}
+		manifestBytes, marshalErr := json.Marshal(manifest)
+		if marshalErr != nil {
+			_, _ = fmt.Fprintf(stderr, "Error marshaling eval skill context manifest: %v\n", marshalErr)
+			return 1
+		}
+		runDesc.Metadata["context_manifest"] = string(manifestBytes)
+		runDesc.Metadata["active_skills"] = evalSkill.VersionID
+	}
 
 	turn := agentapi.Turn{
 		Run:          runDesc,

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +26,7 @@ import (
 	"bob/internal/cli"
 	"bob/internal/commands"
 	"bob/internal/config"
+	"bob/internal/knowledge"
 	"bob/internal/llm"
 	"bob/internal/memory"
 	"bob/internal/sandbox"
@@ -52,6 +54,14 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 type runtimeFactoryFunc func(cfg *config.Config, opts bootstrap.Options) (*bootstrap.Runtime, error)
+
+func isValidHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -85,8 +95,10 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		retryFailedVal    bool
 		skillVal          bool
 		memoryVal         bool
-		checkModelsVal    bool
-		smokeVal          bool
+		checkModelsVal      bool
+		smokeVal            bool
+		evalSkillVersionVal string
+		evalSkillHashVal    string
 	)
 
 	fs := flag.NewFlagSet("bob", flag.ContinueOnError)
@@ -121,6 +133,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	fs.BoolVar(&memoryVal, "memory", false, "Manage local CLI memories in dm_cli.db (list|show|approve|reject|forget)")
 	fs.BoolVar(&checkModelsVal, "check-models", false, "Probe configured model endpoints (tier0, tier1, tier2) and print sanitized diagnostics")
 	fs.BoolVar(&smokeVal, "smoke", false, "With --check-models, run a minimal synthetic completion and structured tool-call check")
+	fs.StringVar(&evalSkillVersionVal, "eval-skill-version", "", "Approved active skill version ID (skill_<id>@<revision>) to inject deterministically for evaluation")
+	fs.StringVar(&evalSkillHashVal, "eval-skill-hash", "", "Optional expected 64-char hex SHA-256 content hash for --eval-skill-version")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -180,6 +194,10 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 			visited["check-models"] = true
 		case "smoke":
 			visited["smoke"] = true
+		case "eval-skill-version":
+			visited["eval-skill-version"] = true
+		case "eval-skill-hash":
+			visited["eval-skill-hash"] = true
 		}
 	})
 
@@ -189,6 +207,28 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		_, _ = fmt.Fprintln(stderr, "Error: --smoke requires --check-models")
 		return 2
 	}
+	if visited["eval-skill-hash"] && !visited["eval-skill-version"] {
+		_, _ = fmt.Fprintln(stderr, "Error: --eval-skill-hash requires --eval-skill-version")
+		return 2
+	}
+	hasEvalSkill := visited["eval-skill-version"] || visited["eval-skill-hash"]
+	if hasEvalSkill {
+		if checkModelsMode || (visited["sleep"] && sleepVal) || (visited["skill"] && skillVal) ||
+			(visited["memory"] && memoryVal) || visited["init-config"] || (visited["purge-caches"] && purgeCachesVal) {
+			_, _ = fmt.Fprintln(stderr, "Error: --eval-skill-version is mutually exclusive with --check-models, --sleep, --skill, --memory, --init-config, and --purge-caches")
+			return 2
+		}
+		itemID, _, parseErr := knowledge.ParseVersionID(strings.TrimSpace(evalSkillVersionVal))
+		if parseErr != nil || !strings.HasPrefix(itemID, knowledge.PrefixSkill) {
+			_, _ = fmt.Fprintf(stderr, "Error: invalid --eval-skill-version %q (expected skill_<id>@<revision>)\n", evalSkillVersionVal)
+			return 2
+		}
+		if visited["eval-skill-hash"] && !isValidHexSHA256(strings.TrimSpace(evalSkillHashVal)) {
+			_, _ = fmt.Fprintf(stderr, "Error: invalid --eval-skill-hash %q (expected 64-char hex SHA-256)\n", evalSkillHashVal)
+			return 2
+		}
+	}
+
 	if checkModelsMode {
 		if (visited["purge-caches"] && purgeCachesVal) || visited["init-config"] ||
 			(visited["sleep"] && sleepVal) || (visited["skill"] && skillVal) || (visited["memory"] && memoryVal) ||
@@ -528,6 +568,8 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 	opts.CLIExplicitTier2 = visited["tier"] && normTier == config.Tier2
 	opts.MaxIterations = maxIterVal
 	opts.Timeout = timeoutVal
+	opts.EvalSkillVersion = strings.TrimSpace(evalSkillVersionVal)
+	opts.EvalSkillHash = strings.TrimSpace(evalSkillHashVal)
 
 	if promptVal == "-" {
 		if stdin == nil {

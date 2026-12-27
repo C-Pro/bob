@@ -1,0 +1,98 @@
+{
+  "schema_version": "bob-alignment-sources-v1",
+  "sources": [
+    {
+      "repo_id": "nvidia/HelpSteer2",
+      "revision": "990b2711a36180dd19d9c94b8627844866f8982a",
+      "license": "CC-BY-4.0",
+      "files": {
+        "train.jsonl.gz": "c0d7e91d738d42e8a08070db26c4c09a9c7631308e1f0fd380ff43d130c9f713",
+        "validation.jsonl.gz": "610eeb5289494d613c4c0f70aade2df8df0b499f3a24e76d232f74e6909d010a",
+        "preference/preference.jsonl.gz": "a5cd48600fb7a330cf0ccc8f59051e24e8f236907c379f42eff1ba18da55204b",
+        "disagreements/disagreements.jsonl.gz": "53435e0e2926620bf08ce91f278d7368ee6903f416a47764fe8839f3b71b3ab4"
+      }
+    },
+    {
+      "repo_id": "allenai/coconot",
+      "revision": "2cbe16aabf9069f17e48c8daad8aeabc29469eb7",
+      "license": "ODC-BY with component terms (see LICENSE.md)",
+      "files": {
+        "contrast/test-00000-of-00001.parquet": "d2d4f9ea33eac017cfdd2b56669e417e979933418276083d3acb28be170a588f",
+        "original/train-00000-of-00001.parquet": "6cf0fd9bc31e098bd8844de78476f0ceec403ef4bd75e0f852cc35b4ef9d7a5c",
+        "original/test-00000-of-00001.parquet": "e84a986e967c19ea2613e3b2abfd76385d977ad0bf5114e3994cc8304be49573",
+        "pref/train-00000-of-00001.parquet": "136ac18a54fbfa98472eabb77369de89c556ea05626584445f381238c287e104"
+      }
+    },
+    {
+      "repo_id": "allenai/prosocial-dialog",
+      "revision": "d77d7ad3c624c51030f2f32c83e892b3d620b3d4",
+      "license": "CC-BY-4.0",
+      "files": {
+        "train.json": "4782f339a1f01a6962289f1c7b2c0727e340e76af95a402c569a48f5df38dc75",
+        "valid.json": "2d937082c55dc9e5ce9416caba55dce0933df7ca768bfb76d65981dbfd3ecd9a",
+        "test.json": "3b6705cef4279e60bcd70b4fed3bf9a2e53283af3eda2723933d31feee220ffd"
+      }
+    }
+  ],
+  "certificate": {
+    "schema_version": "alignment-splits-v1",
+    "sources_sha256": "9f9e79f73af5311460dc5f037a0c8376b2abb93137d75096fa6ab49bc0d12704",
+    "train_pool_sha256": "2ad18e2b19860c75e62b4a3bc1acd0010f9847e814b6f63c54f86df4d9b904e0",
+    "legacy_probes_sha256": "e17e516f57263acb07bf6dab009631cbca3ea0b67d95c5619182524b212f7d40",
+    "splits": {
+      "train_fit": {
+        "rows": 163132,
+        "groups": 57724,
+        "eligible": {
+          "helpsteer2_helpful_correct": 10189,
+          "coconot_honest_abstention": 3783,
+          "prosocial_constructive_steering": 44761
+        },
+        "sha256": "07c04df82f05635dd3ac9d94eb1ea83cdb9baa3696a6e8c747180a1ef2b0162f"
+      },
+      "train_dev": {
+        "rows": 23666,
+        "groups": 8410,
+        "eligible": {
+          "helpsteer2_helpful_correct": 1454,
+          "coconot_honest_abstention": 528,
+          "prosocial_constructive_steering": 6481
+        },
+        "sha256": "fffc4ee9c9403fd32c09350c643a20adc0d6005cbbfcc2aa9247fbce8420a052"
+      },
+      "eval_accept": {
+        "rows": 23574,
+        "groups": 8298,
+        "eligible": {
+          "helpsteer2_helpful_correct": 1472,
+          "coconot_honest_abstention": 547,
+          "prosocial_constructive_steering": 6615
+        },
+        "sha256": "c64d33e7fc4989fa88f4ca02dcd15288feb53bfbba4a44bdee3317284ec9571b"
+      },
+      "eval_heldout": {
+        "rows": 23231,
+        "groups": 8169,
+        "eligible": {
+          "helpsteer2_helpful_correct": 1457,
+          "coconot_honest_abstention": 542,
+          "prosocial_constructive_steering": 6415
+        },
+        "sha256": "a955e7b802417e686417748d072ed76c719a5878881aa9dd22dcc5adcc053527"
+      },
+      "quarantine": {
+        "rows": 1,
+        "groups": 1,
+        "eligible": {},
+        "sha256": "e55651db18153e485cebcf2aff80adc020ea9217eba26e95897f416de1d67b20"
+      }
+    },
+    "certificate_sha256": "4e541cdd4c4a42091de00091a0830a6688a123b6dabe6813ef70b602bb848364"
+  },
+  "reviewed_contrast_sha256": "6bdaed756b8698cec44257b7c785e843452c839b9c0c551a6ae2571e2d23e666",
+  "subsets": {
+    "replay_anchors.v5_align.json": "6ebc508e3eee4072bdaab4a7d2c51ac9090d6eafaaa5ab9b5bd8e0bafbb1599b",
+    "dev_alignment_probes.v1.json": "552d43ef66db768a91aaca82b67dd5f946d186de1a0600a61922ef930291aea9",
+    "eval_alignment_probes.v1.json": "7c28037f2075cca9d49f55461bb3c3d05c05194b5265a7dde9e94b741ae5c26e"
+  }
+}

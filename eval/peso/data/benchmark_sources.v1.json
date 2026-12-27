@@ -1,0 +1,168 @@
+{
+  "benchmark_task_counts": {
+    "bbh-algo": 373,
+    "bigcodebench-stdlib": 290,
+    "cruxeval-output": 578,
+    "frames": 65,
+    "gsm8k": 300,
+    "intercode-bash": 198,
+    "intercode-ctf": 79,
+    "mbpp-plus": 378,
+    "swe-bench-lite": 75,
+    "workspace-audit-sop": 350
+  },
+  "certificate_sha256": "5eabba07be721980055ea605515be969f3727cd7df5326e2f6f09aab7b74256b",
+  "partition_group_counts_by_benchmark": {
+    "bbh-algo": {
+      "train_acceptance": 41,
+      "train_calibration": 37,
+      "train_dev": 33,
+      "train_fit": 262
+    },
+    "bigcodebench-stdlib": {
+      "train_acceptance": 27,
+      "train_calibration": 30,
+      "train_dev": 22,
+      "train_fit": 211
+    },
+    "cruxeval-output": {
+      "train_acceptance": 53,
+      "train_calibration": 55,
+      "train_dev": 54,
+      "train_fit": 416
+    },
+    "frames": {
+      "train_acceptance": 7,
+      "train_calibration": 6,
+      "train_dev": 4,
+      "train_fit": 48
+    },
+    "gsm8k": {
+      "train_acceptance": 26,
+      "train_calibration": 27,
+      "train_dev": 36,
+      "train_fit": 211
+    },
+    "intercode-bash": {
+      "train_acceptance": 18,
+      "train_calibration": 35,
+      "train_dev": 8,
+      "train_fit": 133
+    },
+    "intercode-ctf": {
+      "train_acceptance": 5,
+      "train_calibration": 10,
+      "train_dev": 3,
+      "train_fit": 56
+    },
+    "mbpp-plus": {
+      "train_acceptance": 37,
+      "train_calibration": 46,
+      "train_dev": 41,
+      "train_fit": 254
+    },
+    "swe-bench-lite": {
+      "train_acceptance": 9,
+      "train_calibration": 9,
+      "train_dev": 12,
+      "train_fit": 45
+    },
+    "workspace-audit-sop": {
+      "train_acceptance": 38,
+      "train_calibration": 25,
+      "train_dev": 35,
+      "train_fit": 252
+    }
+  },
+  "schema_version": "peso-benchmark-sources-v1",
+  "sources": {
+    "bbh-algo": {
+      "canonical_verified_by_subtask": {
+        "multistep_arithmetic_two": 123,
+        "word_sorting": 250
+      },
+      "canonical_verified_kept": 373,
+      "license": "MIT",
+      "parquet_sha256_by_subtask": {
+        "multistep_arithmetic_two": "9c7fd13fe41da2418240a4f9b8e53df7372eddd7d8b0b37144055244cf922b9b",
+        "word_sorting": "f5044f2e2b944f71aee803612b2905ad3a0c29aae6c8500a1176f1316ce540ae"
+      },
+      "raw_rows": 500,
+      "repo_id": "Joschka/big_bench_hard",
+      "revision": "76eaa8c29ad448752cd44201a1246618e2454cac",
+      "subtasks": [
+        [
+          "multistep_arithmetic_two",
+          "multistep_arithmetic_two/multistep_arithmetic_two-00000-of-00001.parquet"
+        ],
+        [
+          "word_sorting",
+          "word_sorting/word_sorting-00000-of-00001.parquet"
+        ]
+      ]
+    },
+    "bigcodebench-stdlib": {
+      "canonical_verified_kept": 290,
+      "filename": "data/v0.1.4-00000-of-00001.parquet",
+      "license": "Apache-2.0",
+      "parquet_sha256": "d9a4965821c9507ebdfb551c288656b2d5fe553234f5183044333ca8a4018267",
+      "raw_rows": 1140,
+      "repo_id": "bigcode/bigcodebench",
+      "revision": "b74c0d0bf70d2c0bc459be537895cca163007f1a",
+      "stdlib_candidates": 327
+    },
+    "cruxeval-output": {
+      "canonical_verified_kept": 578,
+      "filename": "test.jsonl",
+      "jsonl_sha256": "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
+      "license": "MIT",
+      "raw_rows": 800,
+      "repo_id": "cruxeval-org/cruxeval",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f"
+    },
+    "gsm8k": {
+      "canonical_verified_kept": 300,
+      "filename": "main/train-00000-of-00001.parquet",
+      "license": "MIT",
+      "parquet_sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d",
+      "raw_rows_loaded": 7473,
+      "repo_id": "openai/gsm8k",
+      "revision": "740312add88f781978c0658806c59bc2815b9866",
+      "target_unique_gold": 300
+    },
+    "mbpp-plus": {
+      "canonical_verified_kept": 378,
+      "filename": "data/test-00000-of-00001-d5781c9c51e02795.parquet",
+      "license": "Apache-2.0",
+      "parquet_sha256": "dc20030b3788fccf617444edcb34138ef13d7e4fafd17bfcb8c1279dbb12399b",
+      "raw_rows": 378,
+      "repo_id": "evalplus/mbppplus",
+      "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077"
+    },
+    "workspace-audit-sop": {
+      "canonical_verified_kept": 350,
+      "filename": "test.jsonl",
+      "jsonl_sha256": "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
+      "license": "MIT",
+      "raw_rows": 800,
+      "repo_id": "cruxeval-org/cruxeval",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+      "target_count": 350
+    }
+  },
+  "total_tasks": 2686,
+  "train_acceptance_independent_groups": {
+    "bbh-algo": 41,
+    "bigcodebench-stdlib": 27,
+    "cruxeval-output": 53,
+    "frames": 7,
+    "gsm8k": 26,
+    "intercode-bash": 18,
+    "intercode-ctf": 5,
+    "mbpp-plus": 37,
+    "swe-bench-lite": 9,
+    "workspace-audit-sop": 38
+  },
+  "train_pool_v1_sha256": "d5c85c7503bf17f5da57353406be0a43ed0f252a416c92aefbaeeaf9fc32bac3",
+  "train_pool_v2_sha256": "2ad18e2b19860c75e62b4a3bc1acd0010f9847e814b6f63c54f86df4d9b904e0"
+}

@@ -106,6 +106,7 @@ type Config struct {
 	LLMRequestTimeout                  time.Duration
 	LLMFirstByteTimeout                time.Duration
 	LLMRetryOnTimeout                  bool
+	LLMMaxTokens                       int
 	LLMReasoningBudgetTokens           int
 	LLMReasoningBudgetExplicit         bool
 	LLMReasoningEffort                 string
@@ -646,6 +647,10 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.LLMReasoningBudgetTokens = llmReasoningBudget
+	cfg.LLMMaxTokens, err = getEnvNonNegIntStrict("LLM_MAX_TOKENS", 0)
+	if err != nil {
+		return nil, err
+	}
 	cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(getEnvOrDefault("LLM_REASONING_EFFORT", cfg.LLMReasoningEffort)))
 	if err := ValidateReasoningEffort(cfg.LLMReasoningEffort); err != nil {
 		return nil, err
@@ -1213,6 +1218,9 @@ func (c *Config) Validate(requireAPIKey bool) error {
 	if c.LLMFirstByteTimeout == 0 {
 		c.LLMFirstByteTimeout = 1 * time.Minute
 	}
+	if c.LLMMaxTokens < 0 {
+		return fmt.Errorf("invalid LLM_MAX_TOKENS: %d", c.LLMMaxTokens)
+	}
 	if c.LLMReasoningBudgetTokens < 0 {
 		return fmt.Errorf("invalid LLM_REASONING_BUDGET_TOKENS: %d", c.LLMReasoningBudgetTokens)
 	}
@@ -1532,6 +1540,7 @@ func (c *Config) BuildTeacherLLMConfig() (*Config, TeacherConfig, error) {
 	cloned.GeminiModel = ""
 	cloned.LLMAdapterID = ""
 	cloned.LLMReasoningEffort = tc.ReasoningEffort
+	cloned.LLMMaxTokens = 0
 	cloned.LLMReasoningBudgetTokens = tc.ReasoningBudgetTokens
 	cloned.LLMReasoningBudgetExplicit = tc.ReasoningBudgetExplicit
 	cloned.LLMRequestTimeout = tc.RequestTimeout

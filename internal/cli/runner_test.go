@@ -804,3 +804,191 @@ func TestRun_TierRoutingExplicitAuthorization(t *testing.T) {
 	assert.Equal(t, int32(1), atomic.LoadInt32(&primaryCalls))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&teacherCalls))
 }
+
+func seedTestSkill(t *testing.T, rt *bootstrap.Runtime, itemID, chatID, userID string, itemStatus knowledge.ItemStatus, verStatus knowledge.VersionStatus, body string, activate bool) *knowledge.SkillVersion {
+	t.Helper()
+	ctx := context.Background()
+	kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true)
+	require.NoError(t, err)
+	item := &knowledge.KnowledgeItem{
+		ChatID: chatID,
+		UserID: userID,
+		Kind:   knowledge.KindSkill,
+	}
+	ver := &knowledge.SkillVersion{
+		Name:                 "bash_eval_skill_" + itemID,
+		Description:          "Test skill description",
+		InstructionsMarkdown: body,
+		Provenance: knowledge.Provenance{
+			ChatID:    chatID,
+			UserID:    userID,
+			CreatedAt: time.Now().Unix(),
+		},
+	}
+	createdItem, createdVer, err := kStore.ProposeSkill(ctx, item, ver)
+	require.NoError(t, err)
+	if verStatus == knowledge.VersionStatusApproved {
+		require.NoError(t, kStore.ApproveVersion(ctx, createdVer.ID, userID))
+	}
+	if itemStatus == knowledge.ItemStatusDisabled {
+		require.NoError(t, kStore.DisableSkill(ctx, createdItem.ID, userID))
+	}
+	if !activate && verStatus == knowledge.VersionStatusApproved && itemStatus == knowledge.ItemStatusActive {
+		// Detach active_version_id to simulate a non-active historical revision.
+		_, err = kStore.DB().ExecContext(ctx, `UPDATE knowledge_items SET active_version_id = ? WHERE id = ?`, knowledge.FormatVersionID(createdItem.ID, 99), createdItem.ID)
+		require.NoError(t, err)
+	}
+	return createdVer
+}
+
+func TestRun_EvalSkillInjectionAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("approved active CLI skill injects body and records manifest", func(t *testing.T) {
+		var capturedSystem string
+		var capturedUser string
+		rt, srv := setupTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+			var req openai.ChatCompletionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for _, m := range req.Messages {
+				switch m.Role {
+				case openai.ChatMessageRoleSystem:
+					capturedSystem = m.Content
+				case openai.ChatMessageRoleUser:
+					capturedUser = m.Content
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+		})
+		defer srv.Close()
+		defer func() { _ = rt.Close() }()
+
+		body := "ALWAYS run md5sum carefully."
+		ver := seedTestSkill(t, rt, "skill_eval_ok", "cli", "local", knowledge.ItemStatusActive, knowledge.VersionStatusApproved, body, true)
+		expectedHash := knowledge.ComputeContentHash(body)
+
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, rt, Options{
+			Prompt:           "solve task",
+			Quiet:            true,
+			EvalSkillVersion: ver.ID,
+			EvalSkillHash:    expectedHash,
+		}, &stdout, &stderr)
+		require.Equal(t, 0, code, stderr.String())
+		assert.Contains(t, capturedSystem, "Active Skill Instructions (bash_eval_skill_skill_eval_ok ["+ver.ID+"]):")
+		assert.Contains(t, capturedSystem, body)
+		assert.Equal(t, "solve task", capturedUser)
+
+		kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true)
+		require.NoError(t, err)
+		var payloadRaw string
+		err = kStore.DB().QueryRowContext(ctx,
+			`SELECT payload FROM agent_trajectory_events WHERE event_type = 'turn_start' ORDER BY created_at DESC LIMIT 1`,
+		).Scan(&payloadRaw)
+		require.NoError(t, err)
+		var sp struct {
+			ActiveSkills    []string                 `json:"active_skills"`
+			ContextManifest evalSkillContextManifest `json:"context_manifest"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(payloadRaw), &sp))
+		assert.Contains(t, sp.ActiveSkills, ver.ID)
+		assert.Equal(t, ver.ID, sp.ContextManifest.EvalSkill.VersionID)
+		assert.Equal(t, expectedHash, sp.ContextManifest.EvalSkill.ContentHash)
+		assert.Equal(t, "eval_skill_injected", sp.ContextManifest.EvalSkill.ExposureMode)
+		assert.NotEmpty(t, sp.ContextManifest.EvalSkill.CanonicalSkillFreeSystemPrompt)
+		assert.NotContains(t, sp.ContextManifest.EvalSkill.CanonicalSkillFreeSystemPrompt, body)
+		assert.NotContains(t, sp.ContextManifest.EvalSkill.CanonicalSkillFreeSystemPrompt, ver.ItemID)
+		assert.NotContains(t, sp.ContextManifest.EvalSkill.CanonicalSkillFreeSystemPrompt, ver.Name)
+	})
+
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T, rt *bootstrap.Runtime) (string, string)
+		errMatch string
+	}{
+		{
+			name: "missing skill",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				return "skill_missing@1", ""
+			},
+			errMatch: "not found",
+		},
+		{
+			name: "proposed draft rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_prop", "cli", "local", knowledge.ItemStatusActive, knowledge.VersionStatusProposed, "draft", true)
+				return ver.ID, ""
+			},
+			errMatch: "expected \"active\"",
+		},
+		{
+			name: "tampered content hash rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_tamper", "cli", "local", knowledge.ItemStatusActive, knowledge.VersionStatusApproved, "clean body", true)
+				kStore, err := rt.StoreProvider.GetKnowledgeStore(ctx, "cli", true)
+				require.NoError(t, err)
+				_, err = kStore.DB().ExecContext(ctx, `UPDATE skill_versions SET content_hash = ? WHERE id = ?`, strings.Repeat("f", 64), ver.ID)
+				require.NoError(t, err)
+				return ver.ID, ""
+			},
+			errMatch: "content_hash mismatch",
+		},
+		{
+			name: "disabled item rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_dis", "cli", "local", knowledge.ItemStatusDisabled, knowledge.VersionStatusApproved, "disabled", false)
+				return ver.ID, ""
+			},
+			errMatch: "expected \"active\"",
+		},
+		{
+			name: "non-active revision rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_old", "cli", "local", knowledge.ItemStatusActive, knowledge.VersionStatusApproved, "old", false)
+				return ver.ID, ""
+			},
+			errMatch: "not active version",
+		},
+		{
+			name: "wrong scope rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_dm", "dm_other", "user_2", knowledge.ItemStatusActive, knowledge.VersionStatusApproved, "private", true)
+				return ver.ID, ""
+			},
+			errMatch: "not cli/local",
+		},
+		{
+			name: "expected hash mismatch rejected",
+			setup: func(t *testing.T, rt *bootstrap.Runtime) (string, string) {
+				ver := seedTestSkill(t, rt, "skill_hm", "cli", "local", knowledge.ItemStatusActive, knowledge.VersionStatusApproved, "real body", true)
+				return ver.ID, strings.Repeat("0", 64)
+			},
+			errMatch: "does not match --eval-skill-hash",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var llmCalls int32
+			rt, srv := setupTestRuntime(t, func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&llmCalls, 1)
+				w.WriteHeader(http.StatusOK)
+			})
+			defer srv.Close()
+			defer func() { _ = rt.Close() }()
+
+			verID, expectedHash := tc.setup(t, rt)
+			var stdout, stderr bytes.Buffer
+			code := Run(ctx, rt, Options{
+				Prompt:           "solve task",
+				Quiet:            true,
+				EvalSkillVersion: verID,
+				EvalSkillHash:    expectedHash,
+			}, &stdout, &stderr)
+			assert.Equal(t, 1, code)
+			assert.Contains(t, stderr.String(), tc.errMatch)
+			assert.Equal(t, int32(0), atomic.LoadInt32(&llmCalls))
+		})
+	}
+}

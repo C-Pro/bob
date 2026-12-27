@@ -118,6 +118,7 @@ type geminiTransport struct {
 	base                    http.RoundTripper
 	mu                      sync.RWMutex
 	signatures              map[string]string
+	maxTokens               int
 	reasoningBudgetTokens   int
 	reasoningBudgetExplicit bool
 	reasoningEffort         string
@@ -169,7 +170,13 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				skipReasoning := shouldSkipReasoningBudget(req.Context())
 				effortChanged := !skipReasoning && g.injectReasoningEffort(bodyMap)
 				budgetChanged := !skipReasoning && g.injectReasoningBudget(bodyMap)
-				if sigChanged || effortChanged || budgetChanged {
+				_, hasMax := bodyMap["max_tokens"]
+				_, hasCompletionMax := bodyMap["max_completion_tokens"]
+				capChanged := g.maxTokens > 0 && bodyMap != nil && !hasMax && !hasCompletionMax
+				if capChanged {
+					bodyMap["max_tokens"] = g.maxTokens
+				}
+				if capChanged || sigChanged || effortChanged || budgetChanged {
 					if newBytes, err := json.Marshal(bodyMap); err == nil {
 						bodyBytes = newBytes
 					}
@@ -482,6 +489,9 @@ func NewClient(cfg *config.Config, httpClient *http.Client) *Client {
 
 	geminiCompat := isGeminiEndpoint(effectiveBaseURL) || isGeminiModelName(defaultModel)
 	gt := newGeminiTransport(transportToWrap, reasoningBudgetTokens, reasoningBudgetExplicit, reasoningEffort, defaultModel, geminiCompat)
+	if cfg != nil {
+		gt.maxTokens = cfg.LLMMaxTokens
+	}
 
 	var geminiWrappedClient *http.Client
 	var baseCheckRedirect func(req *http.Request, via []*http.Request) error

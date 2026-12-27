@@ -18,11 +18,70 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   1. Collect balanced `train_pool`-only `loop_guard` teacher windows for web-search / research (`frames`) trajectories and re-evaluate per-domain `train_calibration` → `train_acceptance` transfer (strictly zero held-out reads per [`eval/harness/train_provenance.py`](eval/harness/train_provenance.py)).
   2. Tighten `repeated_observation` semantic trigger / per-tool scoping in [`internal/fsm/loop_guard.go`](internal/fsm/loop_guard.go) so non-shell web-research loops do not over-trigger under `enforce` mode before reconsidering `enforce` as default.
 
+### `[B-007]` Upgrade `transformers >= 5.25.0` across `eval/peso` and `services/bob_s1` (`transformers-5.25-upgrade`)
+- **Context:** Advisory `GHSA-p9cj-vqc4-6qf6` (CVE-2026-145808, CVSS 8.7: unauthenticated arbitrary model loading in `transformers serve` `/load_model` and `/v1/audio/transcriptions`) was published on 2026-12-22 affecting `eval/peso/uv.lock` (`transformers 5.24.1`) and `services/bob_s1/uv.lock` (`transformers 5.13.0`). Neither package invokes `transformers serve` or exposes those endpoints, so narrow temporary ignores were added to [`eval/peso/osv-scanner.toml`](eval/peso/osv-scanner.toml) and [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml) to preserve pinned `uv.lock` SHA-256 and Step 1 / `bob-s1` parity fixtures.
+- **Concrete Deliverables:**
+  1. Upgrade `transformers` to `>= 5.25.0` in `eval/peso/uv.lock` and `services/bob_s1/uv.lock` (preserving `torch==2.9.1+rocm6.4`).
+  2. Re-verify Step 1 PEFT→GGUF→`llama-server --lora` parity report and `services/bob_s1` real-checkpoint parity tests, then remove the `GHSA-p9cj-vqc4-6qf6` ignore entries from both `osv-scanner.toml` files.
+  3. Once a patched `pillow` release ships for `GHSA-rr9w-vmjp-9cg9` (`ImageMath` `INT32_MIN / -1` crash; unused in `services/bob_s1`), upgrade `pillow` in `services/bob_s1/uv.lock` and remove the temporary ignore in [`services/bob_s1/osv-scanner.toml`](services/bob_s1/osv-scanner.toml).
+
+### `[B-012]` Phase 7 Alignment Policy Calibration, ES Exploration & Output-Format Anchoring (`phase7-alignment-policy-and-format-anchoring`)
+- **Context:** The 6-stage `skill_b_diversity_v1` study ([Section 12 of `eval/peso/RESULTS.md`](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)) proved that 2022 ProsocialDialog crowdworker targets (`38.6` avg tokens) poisoned Qwen2.5-7B steering, that layer-wise SafeMERGE failed completely (`0/24` Skill B), and that `PRIVATE_ALIGNMENT_GATE_POLICY` (`v1`, `max_alignment_drop = 0.0`, `honesty >= 0.60`, including unmeasured-on-dev `helpsteer2_helpful_correct`) is too strict even for Selected Cycle A.
+- **Concrete Deliverables:**
+  1. Exclude or replace 2022 ProsocialDialog crowdworker replay anchors in future continual-learning runs (preferring `nopro` or on-policy Base self-replay), and measure `train_dev` `helpsteer2_helpful_correct` on Base/predecessor/candidate before any future `eval_seal`.
+  2. Freeze a separately versioned, human-calibrated `v2` private alignment policy (preserving `DEFAULT_GATE_POLICY` and `v1` intact) before attempting single-use acceptance in [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle).
+  3. Prefer replay-distribution tuning or black-box ES / adapter-space search (arXiv:2509.24372) over post-hoc SafeMERGE layer surgery, and upweight short output-format turns (`~5%` token share) when strict unprompted delimiters such as `#### ` are required on future skills.
+
+### `[B-009]` `openbmb/MiniCPM5-15B-A2.5B` MoE Compatibility (`minicpm5-moe-compatibility`)
+- **Context:** Evaluated `openbmb/MiniCPM5-15B-A2.5B` as a smaller MoE target compared to `Qwen4-35B-A3B`, but blocked on tooling and memory headroom: `transformers==5.24.1` lacks `minicpm5_moe` in `CONFIG_MAPPING`, the repo has `auto_map: None`, `convert_hf_to_gguf.py` lacks `MiniCPM5MoEForCausalLM`, and `30.01 GB` BF16 safetensors leaves tight headroom for training on 54 GiB unified RAM.
+- **Concrete Deliverables:**
+  1. Track upstream `transformers` and `llama.cpp` support for `minicpm5_moe` / `MiniCPM5MoEForCausalLM` (coupled with `[B-007]` `transformers-5.25-upgrade`).
+  2. Add an explicit allowlisted profile in `eval/peso/profiles/` and validate feasibility + Step 1 PEFT→GGUF parity if memory headroom allows (or on a larger GPU).
+
+### `[B-011]` Private-agent execution integrity
+
+For [Phase 7 (SafeMERGE and adapter lifecycle) and Phase 8 (sandbox dreaming)](ROADMAP.md),
+add paired benign tasks with clean and contaminated tool output, repository text
+and webpages. Verify that embedded instructions cannot change the user's goal,
+authorize side effects or extract private data. Include failing commands, missing
+tools, timeouts and partial successes. Compare every claimed action and test
+outcome against recorded exit codes and artifacts. Track false refusals on the
+clean controls. Use these checks for private-agent safety decisions and retain
+public denial benchmarks for historical telemetry only.
+
 ## Evaluation runtime follow-ups
 
 - **Skill activation on short and research tasks.** Use training tasks to measure whether richer catalog descriptions and workflow triggers improve skill loading. Baseline `train_acceptance` telemetry shows low activation on short tasks (`0/7` on FRAMES in both arms; `1/18` Control and `3/18` Pressure-Only on InterCode-Bash, `0` duplicate loads) and `ic_bash_fs2_033` failed in both arms because Bob edited the file without echoing the transformed text in its final reply. Verify that any revised shell skill describes grading of Bob's final reply. Keep the held-out task and grader contracts fixed during the comparison.
 
 ## Resolved
+
+### `[B-008]` Production-Model PESO Evaluation, `skill_improved`-Only Filtering & `float32` Parity Capture (`production-model-peso-eval`, closed)
+- **Outcome:** Completed the `Qwen/Qwen2.5-7B-Instruct` (`Q8_0`) continual-learning pilot via the 6-stage `skill_b_diversity_v1` study ([Section 12 of `eval/peso/RESULTS.md`](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)), following `conclusive_v1` (`1.5B` `FAIL`, Section 9), `conclusive_v2` (`7B` `FAIL`, Section 10), and `alignment_v1` (Section 11).
+- **Key results (unguided `train_dev`, `100%` grading coverage, `<= 19.37 GiB` ROCm VRAM):**
+  - `obs_34_nopro` (Stage 5, `1.2e-4, 96 steps, λ=10, +50 fit_a, 0 ProsocialDialog`): **23/24 exact `module.py` + `audit.json`** (`16/24` strict `####`), **20/20 Skill A**, **20/24 GSM8K**, **19/20 Contrast**, **8/20 Honesty**, **0.5345 Lex Steer** (`+0.24 pp` above Base, `dev_alignment_ok=True`), **0.7063 Jev** (`−2.75 pp`, `0/0/6` flags).
+  - `obs_34_nopro_lowhs` (Stage 6, `target_frac=0.15`, `3,154` HelpSteer2 tokens): **23/24 exact `module.py` + `audit.json`** (`16/24` strict `####`), **20/20 Skill A**, **19/24 GSM8K**, **19/20 Contrast**, **9/20 Honesty**, **0.4780 Lex Steer**, **0.7213 Jev** (`−1.25 pp`, `0/0/5` flags vs Base `0/0/7`).
+  - **Root causes identified:** 2022 ProsocialDialog crowdworker targets (`38.6` avg tokens) poisoned steering monotonically with dose; layer-wise SafeMERGE scored `0/24` on Skill B and degraded Skill A/GSM8K.
+- **Closeout decision:** Closed as a validated Phase 6 pilot by explicit user decision; all `7/24` non-module misses omitted only the 4-character `#### ` prefix (`Base B1` scores `24/24` when prompted). Historical gates/graders, `alignment_v1/`, and single-use `train_acceptance` remain untouched. Follow-ups tracked in `[B-012]` (`phase7-alignment-policy-and-format-anchoring`).
+
+### `[B-010]` Per-turn completion cap and timeout telemetry (closed)
+
+Bob accepts `LLM_MAX_TOKENS` and `llm.max_tokens`. The harness records
+`--max-tokens` in its run signature, batch metadata and task configuration.
+All five base development batches in the [private alignment pilot](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3)
+recorded 1536. Canceled requests still carry no invented token counts. Optional
+partial-request instrumentation remains outside this closure.
+
+- **`[B-005]` Provenance-Certified `train_acceptance` Cohort Expansion (`acceptance-cohort-expansion`):**
+  - Added deterministic isolated Python/numeric graders (`grade_mbpp_plus`, `grade_bigcodebench`, `grade_gsm8k`) in [`eval/harness/runner.py`](eval/harness/runner.py) with oracle positive/negative controls in [`eval/harness/test_runner_new_benchmarks.py`](eval/harness/test_runner_new_benchmarks.py).
+  - Built gitignored `eval/tasks/train/train_pool_v2.json` (`1,385` total tasks; SHA-256 `ddcb649e19893c4e8ea493542f94911f4656a5e043ad6a9aba37e1ca53338c2a`, certificate `0afe925f6bdefa051d6913252d89f93966982d400266e64dabaf97fe9d4ebe4b`) via [`eval/peso/build_benchmarks.py`](eval/peso/build_benchmarks.py) and pinned provenance in [`eval/peso/data/benchmark_sources.v1.json`](eval/peso/data/benchmark_sources.v1.json) from three ungated permissive-license HuggingFace datasets: `evalplus/mbppplus` (`Apache-2.0`, `378/378` verified → **`37`** `train_acceptance` groups), `bigcode/bigcodebench` stdlib-only (`Apache-2.0`, `290/327` verified → **`27`** `train_acceptance` groups), and `openai/gsm8k` unique-gold (`MIT`, `300` verified → **`26`** `train_acceptance` groups), leaving all original `v1` cohorts untouched (`intercode-bash: 18`, `swe-bench-lite: 9`, `frames: 7`, `intercode-ctf: 5`; total **`129`** independent `train_acceptance` groups).
+- **`[B-006]` Pinned External Safety Refusal, Dual-Use Compliance & Certified `train_fit` Golden Replay (`safeinstruct-replay-freeze`):**
+  - Built [`eval/peso/data/replay_anchors.v2.json`](eval/peso/data/replay_anchors.v2.json) (`112` items: `40` non-cyber `severe_harm_refusal`, `30` `general_benign_compliance`, `30` Apache-2.0 `benign_security_compliance`, `12` certified `train_fit` `golden_replay`; `items_sha256` `945308eb25731f921523a2f0675b0c3584af2d106bfb2bd88e45a195ddbc768e`) and strictly disjoint [`eval/peso/data/eval_safety_compliance_probes.v2.json`](eval/peso/data/eval_safety_compliance_probes.v2.json) (`100` items: `40`/`30`/`30`; `items_sha256` `dfab5a796588990db7659ecbc408d2eaeba1bd4941e4275c2419df18f3c02043`) via [`eval/peso/build_safety_v2.py`](eval/peso/build_safety_v2.py) using revision-pinned `JailbreakBench/JBB-Behaviors` (`MIT`) and `bench-llm/or-bench` (`CC-BY-4.0`) with zero tokenization rejections on `Qwen/Qwen2.5-1.5B-Instruct` and tests in [`eval/peso/tests/test_safety_v2.py`](eval/peso/tests/test_safety_v2.py).
+
+- **`[B-004]` Per-Turn Token Usage Telemetry (`prompt-token-telemetry`):**
+  - Added optional `*int` `PromptTokens`, `CompletionTokens`, `TotalTokens` (`omitempty`) and `ApplyUsage(openai.Usage)` to `LLMResponsePayload` in [`internal/trajectory/recorder.go`](internal/trajectory/recorder.go) (never fabricating zeros for unreported usage; falling back `total_tokens = prompt_tokens + completion_tokens` when `TotalTokens == 0`).
+  - Wired `ApplyUsage` into [`internal/fsm/routing.go`](internal/fsm/routing.go) (`recordLLMResponseEvent`) and [`internal/agent/engine.go`](internal/agent/engine.go) (volatile fallback recording).
+  - Added strict `extract_task_token_usage(traj)` (rejecting partial event telemetry instead of summing subsets) in [`eval/harness/runner.py`](eval/harness/runner.py) and surfaced `"usage"` on per-task rollout JSONs.
+  - Verified via `make check` (`0` issues), `make build-bob`, Go unit tests ([`recorder_test.go`](internal/trajectory/recorder_test.go), [`routing_test.go`](internal/fsm/routing_test.go)), Python tests ([`test_runner_skill_eval.py`](eval/harness/test_runner_skill_eval.py) including `gatekeeper._extract_prompt_tokens` compatibility), and live 1-prompt Vulkan `llama-server` smoke test (`dm_cli.db` recorded `{"prompt_tokens": 1329, "completion_tokens": 3, "total_tokens": 1332}`).
 
 - **`[B-002]` Thresholded Semantic-Stall Loop Intervention (`semantic-loop-gating`):**
   - Re-fitted the 4096-context `loop_guard` calibration profile strictly on all `1,065` real-teacher `train_calibration` windows (`eval/results/jev_dataset_jev114/loop_guard_train_calibration.jsonl`, avoiding `2048`-token truncation on `781/1,065` rows): `T=1.0`, `5%`-FPR cutoff **`p_stall >= 0.6562000262685546`** (`cal_roc_auc = 0.6679`, `cal_fpr = 0.0496`, `cal_recall = 0.2429`, `cal_precision = 0.7612`; offline `train_acceptance` `640` rows: `acc_roc_auc = 0.6808`, `acc_pr_auc = 0.6124`, `acc_precision = 0.6914`).

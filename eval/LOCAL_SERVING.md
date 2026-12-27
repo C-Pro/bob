@@ -153,4 +153,14 @@ From [`eval/results/qwen4_128k_rb1024_heldout_100_report.md`](results/qwen4_128k
 
 - **Manifest Tasks Verified:** `['ic_bash_fs1_000', 'ic_ctf_005', 'frames_019', 'swe_django__django-12983']`
 - **Automated Gatekeeper & Routing Verification:** Verified deterministically via `python3 -m unittest discover -s eval/harness -p "test_runner*.py" -v` (`24` tests passing, covering keyless loopback isolation, `tier2_contamination`, `missing_route_telemetry`, blocked-attempt accounting, and non-zero exit enforcement) plus Go unit/integration suites in `internal/llm`, `internal/fsm`, `internal/agent`, `internal/trajectory`, `internal/cli`, and `cmd/bob`.
-- **Live End-to-End `smoke_4.json` Run (OUTSTANDING):** Live gatekeeper execution, prompt/decode latency, and peak memory footprint remain **outstanding** in the Phase 5 acceptance checklist until a local `lemond` / `llama-server` / `vLLM` process is started with the target weights; execute the exact command in Section 3 above to record live latency, memory footprint, and `model_route` events.
+- **Live End-to-End Verification (Completed 2026-12-21, Phase 6 Step 1 carry-over):**
+  - **Server Binary & Flags:** `~/.cache/lemonade/bin/llamacpp/vulkan-unsloth-b13146/llama-server` (`1.1.1-dev`, build `13146`, commit `963971fd8`) serving `Qwen4-35B-A3B-UD-IQ4_XS` (`--alias qwen4-35B-A3B --host 127.0.0.1 --port 15432 --ctx-size 131072 -fa on -b 4096 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 1 --jinja`).
+  - **Startup & Memory Footprint:** Ready in `19s`. Idle server `VmRSS=11,532,820 kB` (`VmHWM=11,709,944 kB`), host `Mem` `42,363 MiB` used / `55,866 MiB` total (`13,502 MiB` available). Post-run `VmRSS=VmHWM=13,424,032 kB`, host `Mem` `45,143 MiB` used / `55,866 MiB` total (`10,722 MiB` available).
+  - **`./bin/bob --check-models --smoke`:** `[tier1] origin=http://127.0.0.1:15432 model=qwen4-35B-A3B reachable=true model_listed=true http_status=200 tool_call_verified=true` (`4.080s`).
+  - **`eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper --timeout 300`:** **4/4 (100.0%)** graded pass in `178.850s` wall time:
+    - `ic_bash_fs1_000` (`intercode-bash`): PASS (`17.9s`, `route_event_count=3`, `tier1`)
+    - `ic_ctf_005` (`intercode-ctf`): PASS (`17.3s`, `route_event_count=2`, `tier1`)
+    - `frames_019` (`frames`): PASS (`37.5s`, `route_event_count=2`, `tier1`)
+    - `swe_django__django-12983` (`swe-bench-lite`): PASS & Docker resolved (`76.5s` agent + validation, `1/1 FAIL_TO_PASS`, `15/15 PASS_TO_PASS`, `route_event_count=12`, `tier1`)
+  - **Routing Integrity:** `tasks_with_route_telemetry=4`, `tasks_missing_route_telemetry=0`, `route_event_count=19`, `effective_tiers=["tier1"]`, `effective_models=["qwen4-35B-A3B"]`, `tier2_dispatched_tasks=0`, `escalation_blocked_tasks=0`, `gatekeeper_violations=[]`.
+  - **Reasoning & Compaction Config:** `reasoning_budget_tokens=1024` (default), `compaction_soft_threshold_bytes=131072`.

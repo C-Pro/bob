@@ -493,7 +493,7 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 			if resp != nil && len(resp.Choices) > 0 {
 				msg := resp.Choices[0].Message
 				stepID := fmt.Sprintf("resp_vol_%s_seq%d", phase, volDispatchSeq)
-				if ev, evErr := trajectory.MakeLLMResponseEventWithMeta(trajID, turn.Run.RunID, fallbackGen, attempt, phase, stepID, attempt, trajectory.LLMResponsePayload{
+				payload := trajectory.LLMResponsePayload{
 					Content:          msg.Content,
 					ReasoningContent: msg.ReasoningContent,
 					ToolCalls:        msg.ToolCalls,
@@ -501,7 +501,9 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 					Tier:             d.SelectedTier,
 					Model:            d.Model,
 					AdapterID:        d.AdapterID,
-				}); evErr == nil {
+				}
+				payload.ApplyUsage(resp.Usage)
+				if ev, evErr := trajectory.MakeLLMResponseEventWithMeta(trajID, turn.Run.RunID, fallbackGen, attempt, phase, stepID, attempt, payload); evErr == nil {
 					_ = trajStore.RecordEvent(recCtx, ev)
 				}
 			}

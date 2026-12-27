@@ -1,0 +1,24 @@
+# osv-scanner configuration for offline eval/peso continual learning pipeline
+# Scope: pinned torch==2.9.1 required for ROCm 6.4 (gfx1103) local parity.
+# Note: uv's universal lockfile resolves the same torch==2.9.1 pin across cpu/cuda/rocm extras.
+# Review/remove once ROCm >= 6.5 with torch >= 2.10.0 / 2.13.0 is validated on this host.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-139"
+reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on ROCm >= 6.5 / torch >= 2.10+); pt2 Loading Handler is unused"
+
+[[IgnoredVulns]]
+id = "GHSA-63cw-57p8-fm3p"
+reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on torch >= 2.10.0); eval/peso loads only trusted local safetensors/verified checkpoints"
+
+[[IgnoredVulns]]
+id = "GHSA-qfhq-4f3w-5fph"
+reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on torch >= 2.10.0); torch.lstm_cell is unused"
+
+[[IgnoredVulns]]
+id = "GHSA-rrmf-rvhw-rf47"
+reason = "torch 2.9.1 pinned for ROCm 6.4 gfx1103 parity (review on torch >= 2.13.0); torch.jit.script is unused"
+
+[[IgnoredVulns]]
+id = "GHSA-p9cj-vqc4-6qf6"
+reason = "transformers 5.24.1 pinned for Step 1/Step 7 parity_report.json and uv.lock SHA-256 reproducibility; eval/peso never invokes transformers serve or exposes /load_model (upgrade tracked in BACKLOG.md [B-007])"

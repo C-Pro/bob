@@ -42,11 +42,12 @@
 - **Track: Roadmap Phase 2 (Non-Parametric "Sleep" — GEPA Skill Evolution & Memory Consolidation)** (`non-parametric-sleep_20261202`) - [Plan](archive/non-parametric-sleep_20261202/plan.md) | [Spec](archive/non-parametric-sleep_20261202/spec.md)
 - **Track: Hardened S3 Backup Encryption at Rest (`BOBB` v2, Encrypted Manifest & Opaque Keys)** (`s3-backup-encryption_20261217`) - [Plan](archive/s3-backup-encryption_20261217/plan.md) | [Spec](archive/s3-backup-encryption_20261217/spec.md)
 - **Track: Model Config Separation & External Decision Model API (`EMBEDDING_*`, `SYSTEM1_PROTOCOL=jev`)** (`model-config-separation-and-decision-api_20261219`) - [Plan](archive/model-config-separation-and-decision-api_20261219/plan.md) | [Spec](archive/model-config-separation-and-decision-api_20261219/spec.md)
+- **Track: Roadmap Phase 5 — Local Open-Weights Actor Backend & Tiered Model Router** (`local-actor-tiered-router_20261220`) - [Plan](archive/local-actor-tiered-router_20261220/plan.md) | [Spec](archive/local-actor-tiered-router_20261220/spec.md)
 
 ## Active Tracks
 
 ---
 
-- [x] **Track: Roadmap Phase 5 — Local Open-Weights Actor Backend & Tiered Model Router** (`local-actor-tiered-router_20261220`) - [Plan](tracks/local-actor-tiered-router_20261220/plan.md) | [Spec](tracks/local-actor-tiered-router_20261220/spec.md)
+- [x] **Track: Roadmap Phase 6 — Offline Shared-Path PESO & Knowledge Seeding Pipeline** (`offline-peso-knowledge-seeding_20261221`) - [Plan](tracks/offline-peso-knowledge-seeding_20261221/plan.md) | [Spec](tracks/offline-peso-knowledge-seeding_20261221/spec.md) | [Results](../eval/peso/RESULTS.md) *(completed: `[B-004]`–`[B-006]` and `[B-008]` closed; `conclusive_v1` (`1.5B`) and `conclusive_v2` (`7B`) sealed `FAIL` as baselines; `skill_b_diversity_v1` (Section 12) validated `0/24 → 23/24` exact `audit.json`, `20/20` Skill A, `19–20/24` GSM8K, and Base-comparable steering (`0.5345` lex / `0.7213` Jev) with `train_acceptance` preserved untouched; `[B-009]` and `[B-012]` queued for follow-ups)*
 - [~] **Track: Phase 4 — Unified 0.8B Multimodal Decision & Embedding Model (`bob-s1`, dev codename `Jev`)**
 *Link: [./tracks/jev-multimodal-decision-embedder_20261114/](./tracks/jev-multimodal-decision-embedder_20261114/) (Steps 1–2 complete; Steps 3–5 shipped in `bob-s1-go-integration_20261119`; Step 6 `llama.cpp` fork deferred per `bob-s1-go-integration_20261119/spec.md`)*
