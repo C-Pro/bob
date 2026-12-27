@@ -170,7 +170,7 @@ type Config struct {
 	SandboxDrivers                     []string
 	SandboxDockerSocket                string
 	SandboxAllowedImages               []string
-	SandboxRegistryAuthFile            string
+	SandboxRegistryAuth                string
 	SandboxAllowedNetworkModes         []string
 	SandboxMaxLifetime                 time.Duration
 	SandboxDefaultExecTimeout          time.Duration
@@ -1106,7 +1106,7 @@ func LoadFromEnv() (*Config, error) {
 	cfg.SandboxDrivers = getEnvSliceOrDefault("SANDBOX_DRIVERS", cfg.SandboxDrivers)
 	cfg.SandboxDockerSocket = getEnvOrDefault("SANDBOX_DOCKER_SOCKET", cfg.SandboxDockerSocket)
 	cfg.SandboxAllowedImages = getEnvSliceOrDefault("SANDBOX_ALLOWED_IMAGES", cfg.SandboxAllowedImages)
-	cfg.SandboxRegistryAuthFile = getEnvOrDefault("SANDBOX_REGISTRY_AUTH_FILE", cfg.SandboxRegistryAuthFile)
+	cfg.SandboxRegistryAuth = getEnvOrDefault("SANDBOX_REGISTRY_AUTH", cfg.SandboxRegistryAuth)
 	cfg.SandboxAllowedNetworkModes = getEnvSliceOrDefault("SANDBOX_ALLOWED_NETWORK_MODES", cfg.SandboxAllowedNetworkModes)
 	cfg.SandboxMaxLifetime = getEnvDurationOrDefault("SANDBOX_MAX_LIFETIME", cfg.SandboxMaxLifetime)
 	cfg.SandboxDefaultExecTimeout = getEnvDurationOrDefault("SANDBOX_DEFAULT_EXEC_TIMEOUT", cfg.SandboxDefaultExecTimeout)
@@ -1177,7 +1177,7 @@ func (c *Config) SandboxConfig() sandbox.Config {
 		Drivers:             c.SandboxDrivers,
 		DockerSocket:        c.SandboxDockerSocket,
 		AllowedImages:       c.SandboxAllowedImages,
-		RegistryAuthFile:    c.SandboxRegistryAuthFile,
+		RegistryAuth:        c.SandboxRegistryAuth,
 		AllowedNetworkModes: c.SandboxAllowedNetworkModes,
 		MaxLifetime:         c.SandboxMaxLifetime,
 		DefaultExecTimeout:  c.SandboxDefaultExecTimeout,

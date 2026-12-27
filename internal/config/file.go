@@ -145,7 +145,7 @@ type fileConfig struct {
 		DockerSocket        *string        `yaml:"docker_socket"`
 		DockerImage         *string        `yaml:"docker_image"`
 		AllowedImages       *[]string      `yaml:"allowed_images"`
-		RegistryAuthFile    *string        `yaml:"registry_auth_file"`
+		RegistryAuth        *string        `yaml:"registry_auth"`
 		AllowedNetworkModes *[]string      `yaml:"allowed_network_modes"`
 		DefaultExecTimeout  *time.Duration `yaml:"default_exec_timeout"`
 		MaxExecTimeout      *time.Duration `yaml:"max_exec_timeout"`
@@ -486,8 +486,8 @@ func LoadFromFile(path string) (*Config, error) {
 	if fc.Sandbox.AllowedImages != nil {
 		cfg.SandboxAllowedImages = append([]string(nil), (*fc.Sandbox.AllowedImages)...)
 	}
-	if fc.Sandbox.RegistryAuthFile != nil {
-		cfg.SandboxRegistryAuthFile = *fc.Sandbox.RegistryAuthFile
+	if fc.Sandbox.RegistryAuth != nil {
+		cfg.SandboxRegistryAuth = *fc.Sandbox.RegistryAuth
 	}
 	if fc.Sandbox.AllowedNetworkModes != nil {
 		cfg.SandboxAllowedNetworkModes = append([]string(nil), (*fc.Sandbox.AllowedNetworkModes)...)

@@ -28,7 +28,8 @@ import (
 type Driver struct {
 	socketPath          string
 	allowedImages       []string
-	registryAuthFile    string
+	registryAuth        string
+	metadataTokenURL    string
 	cpuLimit            float64
 	memoryLimitMB       int
 	tasksMax            int
@@ -51,7 +52,7 @@ type Driver struct {
 type Config struct {
 	SocketPath         string
 	AllowedImages      []string
-	RegistryAuthFile   string
+	RegistryAuth       string
 	CPULimit           float64
 	MemoryLimitMB      int
 	TasksMax           int
@@ -103,7 +104,7 @@ func NewDriver(cfg Config) *Driver {
 	return &Driver{
 		socketPath:         socket,
 		allowedImages:      cfg.AllowedImages,
-		registryAuthFile:   strings.TrimSpace(cfg.RegistryAuthFile),
+		registryAuth:       strings.TrimSpace(cfg.RegistryAuth),
 		cpuLimit:           cpu,
 		memoryLimitMB:      mem,
 		tasksMax:           tasks,
@@ -966,7 +967,7 @@ func (d *Driver) pullImage(ctx context.Context, image string) error {
 	if err != nil {
 		return fmt.Errorf("failed to build image pull request: %w", err)
 	}
-	authHeader, err := registryAuthHeader(d.registryAuthFile, image)
+	authHeader, err := registryAuthHeader(pullCtx, d.registryAuth, d.metadataTokenURL, image)
 	if err != nil {
 		return err
 	}

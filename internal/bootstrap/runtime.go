@@ -140,7 +140,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 		dockerDriver := docker.NewDriver(docker.Config{
 			SocketPath:        sbxCfg.DockerSocket,
 			AllowedImages:     sbxCfg.AllowedImages,
-			RegistryAuthFile:  sbxCfg.RegistryAuthFile,
+			RegistryAuth:      sbxCfg.RegistryAuth,
 			CPULimit:          sbxCfg.CPULimit,
 			MemoryLimitMB:     sbxCfg.MemoryLimitMB,
 			TasksMax:          sbxCfg.TasksMax,

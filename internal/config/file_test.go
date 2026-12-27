@@ -155,7 +155,7 @@ sandbox:
   allowed_images:
     - "ubuntu:latest"
     - "alpine:latest"
-  registry_auth_file: "/secrets/registry.json"
+  registry_auth: '{"auths":{"gcr.io":{"username":"u","password":"p"}}}'
   allowed_network_modes:
     - "none"
     - "restricted"
@@ -194,7 +194,7 @@ fsm:
 	assert.Equal(t, "custom-embed", cfg.EmbeddingModel)
 	assert.Equal(t, "fp32", cfg.EmbeddingPrecision)
 
-	assert.Equal(t, "/secrets/registry.json", cfg.SandboxRegistryAuthFile)
+	assert.Equal(t, `{"auths":{"gcr.io":{"username":"u","password":"p"}}}`, cfg.SandboxRegistryAuth)
 
 	// Web settings
 	assert.Equal(t, "tav-key", cfg.TavilyAPIKey)

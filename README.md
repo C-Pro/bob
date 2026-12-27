@@ -213,7 +213,7 @@ Bob supports running bash commands and editing files in isolated sandboxes:
 | `SANDBOX_DOCKER_SOCKET` | `/var/run/docker.sock` | Path to Docker daemon Unix socket (for `docker` driver) |
 | `SANDBOX_HOST_DATA_DIR` | `""` | Host path corresponding to `DATA_DIR` when running Bob inside Docker |
 | `SANDBOX_ALLOWED_IMAGES` | `alpine:latest,golang:alpine,python:3.11-slim,node:20-slim` | Comma-separated list of container images allowed for execution |
-| `SANDBOX_REGISTRY_AUTH_FILE` | `""` | Docker `config.json`-style file (`{"auths":{"<registry host>":{"auth":"base64(user:pass)"}}}`) used to authenticate pulls of missing images from private registries. For Artifact Registry/GCR use user `_json_key` with a service-account key (`roles/artifactregistry.reader`). Credential helpers are not supported. Keep the file mode `0600` |
+| `SANDBOX_REGISTRY_AUTH` | `""` | Optional inline Docker `config.json`-style JSON (`{"auths":{"<registry host>":{"auth":"base64(user:pass)"}}}`) used to authenticate pulls of missing images from private registries. For GCP Artifact Registry / GCR (`*.pkg.dev`, `gcr.io`, `*.gcr.io`), when no matching entry is configured, Bob automatically falls back to the GCE instance metadata server token (using the VM service account's `roles/artifactregistry.reader` permission) |
 | `SANDBOX_ALLOWED_NETWORK_MODES` | `none,restricted` | Allowed network modes (`none`, `restricted`, `full`) |
 | `SANDBOX_MAX_LIFETIME` | `30m` | Inactivity lifetime before an idle sandbox is destroyed |
 | `SANDBOX_DEFAULT_EXEC_TIMEOUT` | `1m` | Default timeout for command execution |

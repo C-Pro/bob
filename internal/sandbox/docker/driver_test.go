@@ -2032,11 +2032,11 @@ func TestDockerDriver_AutoPullSendsRegistryAuth(t *testing.T) {
 
 	const image = "asia-southeast2-docker.pkg.dev/proj/repo/img:tag"
 	var createCalls int
-	var authHeader string
+	authHeaderCh := make(chan string, 1)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
-		authHeader = r.Header.Get("X-Registry-Auth")
+		authHeaderCh <- r.Header.Get("X-Registry-Auth")
 		assert.Equal(t, image, r.URL.Query().Get("fromImage"))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"done"}` + "\n"))
@@ -2065,14 +2065,13 @@ func TestDockerDriver_AutoPullSendsRegistryAuth(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	defer func() { _ = server.Close() }()
 
-	authFile := filepath.Join(tempDir, "registry.json")
 	enc := base64.StdEncoding.EncodeToString([]byte("_json_key:keydata"))
-	require.NoError(t, os.WriteFile(authFile, []byte(`{"auths":{"asia-southeast2-docker.pkg.dev":{"auth":"`+enc+`"}}}`), 0o600))
+	authJSON := `{"auths":{"asia-southeast2-docker.pkg.dev":{"auth":"` + enc + `"}}}`
 
 	driver := NewDriver(Config{
-		SocketPath:       sockPath,
-		AllowedImages:    []string{image},
-		RegistryAuthFile: authFile,
+		SocketPath:    sockPath,
+		AllowedImages: []string{image},
+		RegistryAuth:  authJSON,
 	})
 
 	userWorkspace := filepath.Join(tempDir, "ws")
@@ -2084,6 +2083,13 @@ func TestDockerDriver_AutoPullSendsRegistryAuth(t *testing.T) {
 		Status:      sandbox.StatusRunning,
 	}
 	require.NoError(t, driver.Create(context.Background(), sbx, userWorkspace))
+
+	var authHeader string
+	select {
+	case authHeader = <-authHeaderCh:
+	default:
+		t.Fatal("expected X-Registry-Auth header to be sent on image pull")
+	}
 	require.NotEmpty(t, authHeader)
 
 	cfg := decodeHeader(t, authHeader)
@@ -2093,9 +2099,57 @@ func TestDockerDriver_AutoPullSendsRegistryAuth(t *testing.T) {
 	require.NoError(t, driver.Destroy(context.Background(), sbx))
 }
 
-func TestDockerDriver_AutoPullFailsOnBadRegistryAuthFile(t *testing.T) {
-	d := NewDriver(Config{RegistryAuthFile: filepath.Join(t.TempDir(), "missing.json")})
+func TestDockerDriver_AutoPullFailsOnBadRegistryAuth(t *testing.T) {
+	d := NewDriver(Config{RegistryAuth: `{not json s3cret`})
 	err := d.pullImage(context.Background(), "gcr.io/x/y:1")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "registry auth file")
+	assert.Contains(t, err.Error(), "SANDBOX_REGISTRY_AUTH")
+	assert.NotContains(t, err.Error(), "s3cret")
+}
+
+func TestDockerDriver_AutoPullUsesGCEMetadata(t *testing.T) {
+	tempDir := t.TempDir()
+	sockPath := filepath.Join(tempDir, "mock_docker_gce.sock")
+
+	listener, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Google", r.Header.Get("Metadata-Flavor"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"ya29.gce-mock"}`))
+	}))
+	defer metaSrv.Close()
+
+	const image = "asia-southeast2-docker.pkg.dev/proj/repo/img:tag"
+	authHeaderCh := make(chan string, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		authHeaderCh <- r.Header.Get("X-Registry-Auth")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"done"}` + "\n"))
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	d := NewDriver(Config{SocketPath: sockPath, AllowedImages: []string{image}})
+	d.metadataTokenURL = metaSrv.URL
+
+	require.NoError(t, d.pullImage(context.Background(), image))
+
+	var authHeader string
+	select {
+	case authHeader = <-authHeaderCh:
+	default:
+		t.Fatal("expected X-Registry-Auth header from GCE metadata server")
+	}
+	cfg := decodeHeader(t, authHeader)
+	assert.Equal(t, "oauth2accesstoken", cfg.Username)
+	assert.Equal(t, "ya29.gce-mock", cfg.Password)
+	assert.Equal(t, "asia-southeast2-docker.pkg.dev", cfg.ServerAddress)
 }
