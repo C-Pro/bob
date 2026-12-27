@@ -1299,6 +1299,7 @@ func TestDockerDriver_RealDocker_NetworkRestricted_ConcurrentExec(t *testing.T) 
 		AllowedImages: []string{"alpine:latest"},
 		CPULimit:      1.0,
 		MemoryLimitMB: 256,
+		TasksMax:      256,
 		DataDir:       t.TempDir(),
 	})
 
@@ -1354,7 +1355,7 @@ func TestDockerDriver_RealDocker_NetworkRestricted_ConcurrentExec(t *testing.T) 
 				return
 			}
 			if res.ExitCode != 0 {
-				errCh <- fmt.Errorf("unexpected exit code %d: %s", res.ExitCode, res.Stderr)
+				errCh <- fmt.Errorf("unexpected exit code %d: stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
 				return
 			}
 			if !strings.Contains(res.Stdout, "concurrent-exec-ok") {

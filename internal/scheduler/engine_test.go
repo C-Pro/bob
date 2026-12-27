@@ -57,15 +57,17 @@ func TestEngine_DueScheduleExecution(t *testing.T) {
 	engine := NewEngine(prov, invoker)
 	engine.PollOnce(ctx)
 
-	// Wait for goroutine execution to finish
-	time.Sleep(50 * time.Millisecond)
+	// Wait for background goroutine execution and SQLite status update to finish
+	var fresh *Schedule
+	require.Eventually(t, func() bool {
+		if !executed.Load() {
+			return false
+		}
+		var err error
+		fresh, err = st.GetSchedule(ctx, "s_due_1")
+		return err == nil && fresh.RunCount == 1 && fresh.LastStatus == "SUCCESS"
+	}, 5*time.Second, 20*time.Millisecond, "due schedule execution did not complete in time")
 
-	assert.True(t, executed.Load(), "due schedule must be executed by invoker")
-
-	fresh, err := st.GetSchedule(ctx, "s_due_1")
-	require.NoError(t, err)
-	assert.Equal(t, 1, fresh.RunCount)
-	assert.Equal(t, "SUCCESS", fresh.LastStatus)
 	assert.True(t, fresh.NextRunAt > now, "next_run_at must advance to future")
 }
 
