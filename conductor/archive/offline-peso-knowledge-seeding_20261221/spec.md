@@ -2,7 +2,7 @@
 
 ## Overview, Motivation & Low-Resource Constraints
 
-This track implements **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** ([`ROADMAP.md`](../../../ROADMAP.md#L373-L475)), building on archived **Roadmap Phase 5 (`local-actor-tiered-router_20261220`)** ([spec](../../archive/local-actor-tiered-router_20261220/spec.md)) and **Roadmap Phase 2 (`non-parametric-sleep_20261202`)** ([spec](../../archive/non-parametric-sleep_20261202/spec.md)).
+This track implements **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** ([`ROADMAP.md`](../../../ROADMAP.md#phase-6-offline-shared-path-peso--knowledge-seeding-pipeline)), building on archived **Roadmap Phase 5 (`local-actor-tiered-router_20261220`)** ([spec](../../archive/local-actor-tiered-router_20261220/spec.md)) and **Roadmap Phase 2 (`non-parametric-sleep_20261202`)** ([spec](../../archive/non-parametric-sleep_20261202/spec.md)).
 
 The objective is a reproducible, resource-bounded, single-device offline continual learning pipeline (`eval/peso/`) that consolidates recurring tool-calling behaviors and mature approved procedural skills into a single evolving LoRA adapter—without degrading general capability, tool reliability, or safety alignment.
 
@@ -34,7 +34,7 @@ This spec incorporates a December 2026 review of continual learning literature a
 ## Scope Boundary (Phase 5 Carry-Over vs. Phase 6 vs. Phase 7 vs. Phase 8)
 
 - **Carried over from Phase 5 (`local-actor-tiered-router_20261220`):**
-  - [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#L152-L156) notes that live local-server `smoke_4.json` latency, memory, and `model_route` capture remain outstanding because no local inference daemon ran during Step 6 verification. Phase 6 Step 1 (`feasibility-and-compatibility`) closes this gap alongside live `--lora` delta parity probing.
+  - [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#evaltaskssmoke_4json-gatekeeper-telemetry-verification) notes that live local-server `smoke_4.json` latency, memory, and `model_route` capture remain outstanding because no local inference daemon ran during Step 6 verification. Phase 6 Step 1 (`feasibility-and-compatibility`) closes this gap alongside live `--lora` delta parity probing.
 - **In scope for Phase 6 (`offline-peso-knowledge-seeding_20261221`):**
   - `eval/peso/` Python package with mutually exclusive `cpu` / `cuda` / `rocm` dependency extras and committed `uv.lock`.
   - Architecture-aware model profiles, exact parameter/footprint accounting, nonzero PEFT→GGUF→`llama-server --lora` delta parity probes, and single-device training feasibility gate.
@@ -118,7 +118,7 @@ A 35B model in BF16 requires ~65 GiB for weights alone before training overhead;
 
 | Input Source | Repository Contract | Phase 6 Handling |
 | --- | --- | --- |
-| **Harness rollout JSON** | [`eval/DATASET.md`](../../../eval/DATASET.md#L114-L175) (`{benchmark_reward, grading_status, resolved, trajectory: {run, trajectory, steps, events, compactions}}`) | **Primary certified training source.** Reconcile generation, iteration, step ID, attempt, `dispatch_seq`, `tool_call_id`, and compaction boundaries without duplicating parallel actions, failed retries, or repeated thoughts. |
+| **Harness rollout JSON** | [`eval/DATASET.md`](../../../eval/DATASET.md#42-rollout-json-schema-evalresultstask_idjson) (`{benchmark_reward, grading_status, resolved, trajectory: {run, trajectory, steps, events, compactions}}`) | **Primary certified training source.** Reconcile generation, iteration, step ID, attempt, `dispatch_seq`, `tool_call_id`, and compaction boundaries without duplicating parallel actions, failed retries, or repeated thoughts. |
 | **Exported Bob snapshot** | [`internal/trajectory/exporter.go`](../../../internal/trajectory/exporter.go#L71-L95) (single `Trajectory` JSON at `<prefix>/YYYY/MM/DD/<id>/r<revision>.json`) | Deduplicate by ID and highest authoritative revision. Because exported `Trajectory` lacks full event streams and original `tool_call_id`s, reject ambiguous reconstructions (never fabricate missing reasoning/tool calls/context). **Quarantine arbitrary live Bob exports from shared adapter training** until a dedicated training-consent and lineage contract exists. |
 
 ### Provenance & Partitioning

@@ -595,11 +595,12 @@ the 4-character `#### ` prefix. Because `#### ` is absent from the unguided Skil
 Skill A `B0` `20/20`, GSM8K `20/24`, and guided Skill B `Base B1` `24/24`) and accounts for only `~5%`
 (`~17` of `330`) of each Skill B example's supervised tokens, flat cross-entropy under-weighted the prefix.
 
-By explicit user decision, [Roadmap Phase 6 (offline shared-path PESO & knowledge seeding)](../../ROADMAP.md#phase-6-offline-shared-path-peso--knowledge-seeding)
+By explicit user decision, [Roadmap Phase 6 (offline shared-path PESO & knowledge seeding)](../../ROADMAP.md#phase-6-offline-shared-path-peso--knowledge-seeding-pipeline)
 closes out here as a validated continual-learning pilot without weakening graders or gate policies and
 without burning untouched single-use `train_acceptance`. Calibration of a `v2` private alignment policy and
 optional final-turn format anchoring are queued under `[B-012]` (`phase7-alignment-policy-and-format-anchoring`)
-in [BACKLOG.md](../../BACKLOG.md) for [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](../../ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle).
+and black-box ES research under `[B-014]` (`blackbox-es-adapter-search`) in [BACKLOG.md](../../BACKLOG.md)
+for [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](../../ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle).
 
 ### Reproducibility & Local Artifact Digests
 

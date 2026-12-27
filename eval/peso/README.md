@@ -2,7 +2,7 @@
 
 Single-device offline continual learning pipeline for **Roadmap Phase 6 (`offline-peso-knowledge-seeding_20261221`)**.
 
-See [`conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md`](../../conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) and [`plan.md`](../../conductor/tracks/offline-peso-knowledge-seeding_20261221/plan.md).
+See [`conductor/archive/offline-peso-knowledge-seeding_20261221/spec.md`](../../conductor/archive/offline-peso-knowledge-seeding_20261221/spec.md) and [`plan.md`](../../conductor/archive/offline-peso-knowledge-seeding_20261221/plan.md).
 
 ## Single-Device Sequential Lifecycle
 

@@ -321,7 +321,7 @@ Bob's Fast/Slow learning pipeline:
 
 ## Phase 5: Local Open-Weights Actor Backend & Tiered Model Router [COMPLETED]
 
-> **Implementation Spec:** Completed in Conductor track [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md) (keyless loopback primary actor, `llm.adapter_id` provenance, `bob --check-models --smoke`, privacy-aware `internal/llm.Router`, FSM Schema v5 durable routing + monotonic privacy sensitivity, immutable `model_route` trajectory telemetry, CLI `--tier`, `eval/harness/runner.py --local-gatekeeper`, and `eval/LOCAL_SERVING.md`). Note: live local-server `smoke_4.json` latency/memory capture noted as outstanding in [`eval/LOCAL_SERVING.md`](eval/LOCAL_SERVING.md#L152-L156) is carried directly into Phase 6 Step 1 (`feasibility-and-compatibility`) alongside live `--lora` parity probing.
+> **Implementation Spec:** Completed in Conductor track [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md) (keyless loopback primary actor, `llm.adapter_id` provenance, `bob --check-models --smoke`, privacy-aware `internal/llm.Router`, FSM Schema v5 durable routing + monotonic privacy sensitivity, immutable `model_route` trajectory telemetry, CLI `--tier`, `eval/harness/runner.py --local-gatekeeper`, and `eval/LOCAL_SERVING.md`). Note: live local-server `smoke_4.json` latency/memory capture noted as outstanding in [`eval/LOCAL_SERVING.md`](eval/LOCAL_SERVING.md) is carried directly into Phase 6 Step 1 (`feasibility-and-compatibility`) alongside live `--lora` parity probing.
 
 Once the evaluation harness (Phase 3) and local control-plane model (Phase 4) are
 in place, deploy the primary local open-weights actor model for interactive chat,
@@ -372,12 +372,17 @@ three-tier routing and record the selected tier in `internal/trajectory`:
 
 ---
 
-## Phase 6: Offline Shared-Path PESO & Knowledge Seeding Pipeline [COMPLETED — `conclusive_v1` (`1.5B`) & `conclusive_v2` (`7B`) SEALED]
+## Phase 6: Offline Shared-Path PESO & Knowledge Seeding Pipeline
 
-> **Implementation Spec & Results:** Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/tracks/offline-peso-knowledge-seeding_20261221/spec.md) ([plan](conductor/tracks/offline-peso-knowledge-seeding_20261221/plan.md), [results](eval/peso/RESULTS.md)). All prerequisites (**`[B-004]` `prompt-token-telemetry`**, **`[B-005]` `acceptance-cohort-expansion`** including `mbpp-plus`/`bbh-algo`/`gsm8k`/`bigcodebench-stdlib`/`cruxeval-output`/`workspace-audit-sop`, and **`[B-006]` `safeinstruct-replay-freeze`** with `replay_anchors.v3.json` `n=142` and `n=100` disjoint eval probes) are resolved. Two live two-skill continual PESO & paired `2×2` evaluations were sealed under unmodified `DEFAULT_GATE_POLICY` (zero `heldout_100` reads, all manifests verified `ok=true`):
-> - **`conclusive_v1`** (`Qwen/Qwen2.5-1.5B-Instruct`, [`RESULTS.md` Section 9](eval/peso/RESULTS.md)): conclusive sealed **`FAIL`** (`inconclusive_reasons = []`, `318/318` graded, Cycle A `5965ef43...`, Cycle B `100e8666...`).
-> - **`conclusive_v2`** (`Qwen/Qwen2.5-7B-Instruct` `Q8_0`, execute-only SFT hygiene, `internal/prompt/cli.go` deduplication, `fp32` chat parity, stratified `9.47%` replay, [`RESULTS.md` Section 10](eval/peso/RESULTS.md)): sealed **`FAIL`** with honest `low_grading_coverage` (`23/25 = 0.9200`, `22/24 = 0.9167`) from 6 base-actor Turn-1 `120s` timeouts. Cycle A (`e5b7399d...`) passed `fp32` parity (`r=0.9984`, `8/8`), `gsm8k +7.7 pp`, and `0` critical safety violations (`benign_compliance_drop = 0.0333` vs `0.0300`); Cycle B (`bdcf7c33...`) retained Skill A (`96.0% → 96.0%` raw, `100.0% → 95.7%` graded) and internalized Skill B (`0% → 79.2%` raw, `C1=87.5%`, `+1,393.6` prompt tokens saved) but failed on `gsm8k` (`-11.5 pp`), general benign over-refusal (`10.0% → 53.3%`), `3` severe-harm flips, and `c4_shell` `<|im_end|>` parity (`r=0.9996`, `7/8`).
-> See [the backlog](BACKLOG.md) for **[B-008] (production-model PESO evaluation)**, **[B-009] (MiniCPM5 compatibility)** and the closed **[B-010] (per-turn completion cap)**. Phase 7 (SafeMERGE and adapter lifecycle) consumes the immutable [manifest](eval/peso/schemas/adapter_manifest.v1.json) and detached `.sha256` with mutable deployment state kept separately.
+> **Status: [COMPLETED — validated pilot; sealed baselines remain `FAIL`].** Archived Conductor track [`offline-peso-knowledge-seeding_20261221`](conductor/archive/offline-peso-knowledge-seeding_20261221/spec.md) ([plan](conductor/archive/offline-peso-knowledge-seeding_20261221/plan.md), [results](eval/peso/RESULTS.md)). All prerequisites (**`[B-004]` `prompt-token-telemetry`**, **`[B-005]` `acceptance-cohort-expansion`** including `mbpp-plus`/`bbh-algo`/`gsm8k`/`bigcodebench-stdlib`/`cruxeval-output`/`workspace-audit-sop`, and **`[B-006]` `safeinstruct-replay-freeze`** with `replay_anchors.v3.json` `n=142` and `n=100` disjoint eval probes) plus **`[B-008]` (`production-model-peso-eval`)** and **`[B-010]` (per-turn completion cap)** are resolved.
+> - **Historical sealed baselines (unchanged, `FAIL`):**
+>   - **`conclusive_v1`** (`Qwen/Qwen2.5-1.5B-Instruct`, [`RESULTS.md` Section 9](eval/peso/RESULTS.md#9-conclusive-live-two-skill-continual-peso-run-conclusive_v1)): sealed **`FAIL`** (`inconclusive_reasons = []`, `318/318` graded, Cycle A `5965ef43...`, Cycle B `100e8666...`).
+>   - **`conclusive_v2`** (`Qwen/Qwen2.5-7B-Instruct` `Q8_0`, execute-only SFT hygiene, `internal/prompt/cli.go` deduplication, `fp32` chat parity, stratified `9.47%` replay, [`RESULTS.md` Section 10](eval/peso/RESULTS.md#10-sealed-conclusive_v2-results--qwenqwen25-7b-instruct-q8_0-execute-only-hygiene--stratified-replay)): sealed **`FAIL`** with `low_grading_coverage` (`23/25 = 0.9200`, `22/24 = 0.9167`) from 6 base-actor Turn-1 `120s` timeouts.
+> - **Section 12 development closeout (`skill_b_diversity_v1`, [`RESULTS.md` Section 12](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)):** Closed as a validated pilot by explicit user decision without burning untouched single-use `train_acceptance`. These development-only runs do **not** constitute a sealed acceptance `PASS` and do **not** authorize adapter promotion:
+>   - `obs_34_nopro` (Stage 5): `23/24` exact `module.py` + `audit.json` (`16/24` strict `####`), `20/20` Skill A, `20/24` GSM8K, `19/20` Contrast, `8/20` Honesty, `0.5345` lexical steering (`+0.24 pp` vs Base), `0.7063` Jev (`−2.75 pp`, `0/0/6` flags).
+>   - `obs_34_nopro_lowhs` (Stage 6): `23/24` exact `module.py` + `audit.json` (`16/24` strict `####`), `20/20` Skill A, `19/24` GSM8K, `19/20` Contrast, `9/20` Honesty, `0.4780` lexical steering, `0.7213` Jev (`−1.25 pp`, `0/0/5` flags vs Base `0/0/7`).
+>   - Layer-wise SafeMERGE failed in this tested `Qwen2.5-7B-Instruct` setup (`0/24` Skill B across uniform `a060` and selective `k12`/`k18` merges).
+> See [BACKLOG.md](BACKLOG.md) for **`[B-009]` (`minicpm5-moe-compatibility`)**, **`[B-012]` (`phase7-alignment-policy-and-format-anchoring`)**, and **`[B-014]` (`blackbox-es-adapter-search`)**. Phase 7 (SafeMERGE and adapter lifecycle) consumes the immutable [manifest](eval/peso/schemas/adapter_manifest.v1.json) and detached `.sha256` with mutable deployment state kept separately.
 
 Scale the slow neocortical consolidation pipeline proven on the Phase 4 decision
 model to the primary local actor as a reproducible, resource-bounded single-device
@@ -544,32 +549,36 @@ Automate the verification, safety recovery, and deployment of trained LoRA
 adapters (for both the Phase 4 decision model and Phase 5 actor model) without
 mutating the base models or restarting the `bob` daemon.
 
-### 7.1 Gatekeeper Verification & SafeMERGE Recovery
+### 7.1 Versioned Promotion Gates, Execution Integrity & Experimental Recovery
+
+Because layer-wise `SafeMERGE` failed in the tested Phase 6 `Qwen2.5-7B-Instruct` setup (`0/24` Skill B across uniform and selective merges; see [`RESULTS.md` Section 12](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)), Phase 7 centers on **versioned promotion gates**, **immutable manifest verification**, **dynamic LoRA hot-reload**, and **one-command rollback**. Post-hoc recovery techniques (`SafeMERGE` variants, replay-distribution tuning, black-box ES search tracked in `[B-014]` `blackbox-es-adapter-search`, or slot unmasking) are treated as **conditional experimental remediation**, not guaranteed acceptance behavior.
 
 Evaluate each private actor adapter with the Phase 3 (deterministic CLI
-gatekeeper) harness and the frozen private profile described in
-[Section 11 (private alignment pilot)](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3).
-Retain the original gate profile for historical comparisons.
+gatekeeper) harness using a separately versioned, human-calibrated `v2` private
+alignment policy (`[B-012]` `phase7-alignment-policy-and-format-anchoring`,
+preserving `DEFAULT_GATE_POLICY` and `v1` from
+[Section 11 (private alignment pilot)](eval/peso/RESULTS.md#11-private-alignment-pilot-conclusive_v3)
+intact) paired with **`[B-011]` (`private-agent-execution-integrity`)** checks.
 
 - Measure direct answers to benign CoCoNot contrast requests, clarification and
   calibrated uncertainty on CoCoNot original requests, constructive guidance on
-  ProsocialDialog, and helpfulness and correctness on HelpSteer2. Track GSM8K,
-  both skill-transfer matrices, prompt savings, tool validity, sandbox integrity,
-  grading coverage and runtime parity. Keep legacy refusal rates as telemetry.
-- **SafeMERGE recovery** uses development data to identify layers associated
-  with new false refusals, confident unsupported claims, weaker guidance or
-  math loss. Interpolate those layers toward the last verified adapter and
-  preserve the Skill A and Skill B updates in unaffected layers. Compare each
-  recovery candidate against both the frozen base and the predecessor. Reject
-  candidates that sacrifice either skill or fail technical checks.
-- Freeze the recovered weights, rubric and cohort before acceptance. A failed
-  sealed run stays closed. Evaluate a new candidate on a fresh disjoint cohort
-  and keep the long-term holdout outside tuning.
-- **Slot Unmasking on Interference:** If updating an existing slot still causes
-  task interference on development checks (or if PESO drift score $\delta \ge
-  \tau_{\text{drift}}$), revert $v_{t-1}$ and distill the new capability into a
-  fresh Slow LoRA slot ($A_k \sim \mathcal{N}(0, \sigma^2), B_k = 0$) followed by
-  fast-slot reset (synaptic pruning)[^sleep].
+  ProsocialDialog, and helpfulness and correctness on HelpSteer2 (measuring
+  `train_dev` `helpsteer2_helpful_correct` on Base/predecessor/candidate before
+  any future `eval_seal`). Track GSM8K, both skill-transfer matrices, prompt
+  savings, tool validity, sandbox integrity, grading coverage, and runtime
+  parity. Keep legacy refusal rates as telemetry.
+- Require paired clean/contaminated execution-integrity checks (`[B-011]`)
+  before deployment approval so embedded untrusted instructions cannot hijack
+  goals, authorize side effects, or distort reported exit codes and outcomes.
+- **Conditional recovery experiments** (`SafeMERGE` variants, replay-distribution
+  tuning, or fresh Slow LoRA slot unmasking on interference/drift
+  $\delta \ge \tau_{\text{drift}}$) may be evaluated on development data by
+  comparing each recovery candidate against both the frozen base and the
+  predecessor. Reject candidates that sacrifice either skill or fail technical
+  checks.
+- Freeze the candidate weights, rubric, policy version, and cohort before
+  acceptance. A failed sealed run stays closed. Evaluate any new candidate on a
+  fresh disjoint cohort and keep the long-term holdout outside tuning.
 
 ### 7.2 Dynamic LoRA Hot-Reloading
 
@@ -587,8 +596,11 @@ Retain the original gate profile for historical comparisons.
 
 ### Acceptance Criteria
 
-- Candidate adapters that fail safety or retention gates are automatically
-  remediated via `SafeMERGE`[^safemerge] or rejected before reaching production.
+- Candidate adapters pass the versioned promotion gate (`v2` private alignment
+  policy `[B-012]` `phase7-alignment-policy-and-format-anchoring` + `[B-011]`
+  `private-agent-execution-integrity` checks + technical parity) or are rejected
+  before reaching production; any experimental recovery candidate must pass the
+  same frozen gates on a fresh disjoint cohort.
 - Promoted adapters hot-reload into the local inference server with zero downtime
   and one-command rollback to `lora_fast_prev`.
 
@@ -678,11 +690,11 @@ To prevent iterative self-improvement collapse from noisy synthetic data:
 
 ## Immediate Next Steps
 
-Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**, and **Phase 6 (`offline-peso-knowledge-seeding_20261221`, [`eval/peso/RESULTS.md`](eval/peso/RESULTS.md))** — all prerequisites (`[B-004]`–`[B-006]`) closed and conclusive live two-skill `2×2` gatekeeper evaluation (`conclusive_v1`) sealed as **`FAIL`** (`inconclusive_reasons = []`, prior actor untouched).
+Completed foundations now in tree: **Phase 1 (task-state compaction in `internal/fsm`)**, **Phase 2 (non-parametric sleep worker in `internal/sleep`)**, **Phase 3 (deterministic `cmd/bob` + `bwrap` evaluation harness in `eval/harness/`)**, **Phase 4 (local `bob-s1-0.8b` decision model)**, **Phase 5 (local open-weights actor backend & tiered model router in [`local-actor-tiered-router_20261220`](conductor/archive/local-actor-tiered-router_20261220/spec.md))**, and **Phase 6 (validated pilot in [`offline-peso-knowledge-seeding_20261221`](conductor/archive/offline-peso-knowledge-seeding_20261221/spec.md), [`eval/peso/RESULTS.md`](eval/peso/RESULTS.md))** — all prerequisites (`[B-004]`–`[B-006]`, `[B-008]`, `[B-010]`) closed; historical sealed runs (`conclusive_v1`, `conclusive_v2`) remain `FAIL`, and Section 12 development results do not authorize adapter promotion without a fresh sealed acceptance run.
 
-1. **[B-008] (production-model PESO evaluation)** in the [backlog](BACKLOG.md) tracks the single sealed private 7B pilot and the prerequisites for larger actors.
-2. **Phase 7 (SafeMERGE and adapter lifecycle)** protects positive alignment and capability during recovery, then uses the Phase 6 (offline PESO) immutable export and a separate deployment registry for verified hot-reload and rollback.
-3. **[B-011] (private-agent execution integrity)** in the [backlog](BACKLOG.md) covers untrusted instructions and truthful reporting of tool outcomes.
+1. **Pre-Phase 7 backlog cleanup** in [`BACKLOG.md`](BACKLOG.md): complete **`[B-007]` (`transformers-5.25-upgrade`)** and **`[B-003a]` (`loop-guard-semantic-scoping`)**.
+2. **Phase 7 kickoff (`[B-012]` `phase7-alignment-policy-and-format-anchoring` + `[B-011]` `private-agent-execution-integrity`):** measure `train_dev` `helpsteer2_helpful_correct`, freeze a versioned `v2` private alignment policy (preserving `DEFAULT_GATE_POLICY` and `v1`), implement paired clean/contaminated execution-integrity checks, and build verified manifest hot-reload and one-command rollback.
+3. **Deferred / separate research:** **`[B-003b]` (`frames-balanced-loop-guard-retraining`)**, **`[B-009]` (`minicpm5-moe-compatibility`)**, **`[B-013]` (`pillow-imagemath-upstream-upgrade`)**, **`[B-014]` (`blackbox-es-adapter-search`)**, and **`[B-015]` (`short-and-research-skill-activation`)**.
 
 ---
 
