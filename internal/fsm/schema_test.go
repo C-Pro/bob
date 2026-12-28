@@ -96,6 +96,7 @@ func TestEnsureDBSchema(t *testing.T) {
 		hasIsDM, hasWaitCycles, hasVersion, hasSourceMessageSeq := false, false, false, false
 		hasFrontendID, hasScopeID, hasModel, hasExecutionKind := false, false, false, false
 		hasPromotedContextJSON := false
+		hasDeploymentID, hasManifestSHA256, hasRoutingGeneration := false, false, false
 		for rows.Next() {
 			var cid int
 			var name, colType string
@@ -129,6 +130,15 @@ func TestEnsureDBSchema(t *testing.T) {
 			if name == "promoted_context_json" {
 				hasPromotedContextJSON = true
 			}
+			if name == "deployment_id" {
+				hasDeploymentID = true
+			}
+			if name == "manifest_sha256" {
+				hasManifestSHA256 = true
+			}
+			if name == "routing_generation" {
+				hasRoutingGeneration = true
+			}
 		}
 		assert.True(t, hasIsDM)
 		assert.True(t, hasWaitCycles)
@@ -139,6 +149,9 @@ func TestEnsureDBSchema(t *testing.T) {
 		assert.True(t, hasModel)
 		assert.True(t, hasExecutionKind)
 		assert.True(t, hasPromotedContextJSON)
+		assert.True(t, hasDeploymentID)
+		assert.True(t, hasManifestSHA256)
+		assert.True(t, hasRoutingGeneration)
 	})
 
 	t.Run("migrates populated version-3 database to version 4 preserving runs and steps", func(t *testing.T) {
@@ -213,7 +226,7 @@ func TestEnsureDBSchema(t *testing.T) {
 
 		v, err := GetSchemaVersion(ctx, db)
 		require.NoError(t, err)
-		assert.Equal(t, 5, v)
+		assert.Equal(t, SchemaVersion, v)
 
 		store := NewStore(db)
 		run, err := store.GetRun(ctx, "run_v3_1")

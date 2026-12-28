@@ -84,25 +84,25 @@ Tracks **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
 ## Milestone 7D (`atomic-router-and-operator-ipc`): Atomic Router, Run Pinning, Crash Journal & Unix-Socket IPC
 
-- [ ] **7D.1 — Immutable `PrimaryBinding` Snapshot (`internal/llm/router.go`, `internal/bootstrap/runtime.go`)**
-  - [ ] Replace static primary model/adapter fields on `*llm.Router` with `atomic.Pointer[PrimaryBinding]` (`Client`, `BaseModel`, `RequestModel`, `AdapterID`, `ManifestSHA256`, `DeploymentID`, `Generation`) + lease refcounting
-  - [ ] Use resolved binding's `RequestModel` authoritatively on the wire (fixing nonempty `req.Model` / static `cfg.OpenAIModel` overrides in `CreateRoutedChatCompletion`, `bootstrap/runtime.go`, and volatile loops) while keeping logical `BaseModel` for `Qwen4*` reasoning-budget detection
-  - [ ] Preserve Tier 2 teacher privacy, escalation, compaction, and adapter-ID isolation
-  - [ ] Concurrency tests under `-race` proving atomic switches with zero mixed-binding dispatches
-- [ ] **7D.2 — Run-Level Leasing & Extended Trajectory Provenance (`internal/fsm/routing.go`, `internal/trajectory/models.go`)**
-  - [ ] Acquire deployment lease at run start; persist `(deployment_id, manifest_sha256, generation)` in durable FSM state and reuse across retries, tool loops, compaction, synthesis, and primary fallback
-  - [ ] Emit `deployment_id`, `manifest_sha256`, `generation`, and wire model on `model_route` events from the captured dispatch decision (including failed attempts)
-  - [ ] Handle post-S3-restore missing local deployments by explicitly suspending/failing affected runs (never silently reassigning)
-- [ ] **7D.3 — Durable Operation Journal & Startup Reconciliation (`internal/adapters/lifecycle.go`)**
-  - [ ] Implement journaled state machine: `requested -> verified -> prepared -> activating -> committed` (`compensating -> aborted`, `degraded`) with daemon-level exclusive lock and `--expected-generation` CAS
-  - [ ] Reconcile registry vs observed server state on startup before FSM recovery, background workers, or gateway traffic; fail closed to `degraded` on ambiguity (never silent base fallback or Tier 2 escalation)
-  - [ ] Crash-injection tests simulating process death after every DB commit and external mutation (including HTTP timeout after backend already applied change) against fake backends
-- [ ] **7D.4 — Owner-Only Unix-Socket IPC & `cmd/bob` CLI (`internal/adapters/ipc.go`, `cmd/agent/main.go`, `cmd/bob/main.go`)**
-  - [ ] Serve opt-in HTTP-over-Unix-socket at `$XDG_RUNTIME_DIR/bob/adapters.sock` (`0700` dir, `SO_PEERCRED` UID check on every connection, bounded bodies/timeouts, strict method & unknown-field validation, disabled proxies, sanitized errors, operation ID polling)
-  - [ ] Verify socket, parent dir, registry, staging store, and backend credentials are excluded from all sandbox mounts
-  - [ ] Add `bob adapters status|verify|promote|rollback|history` subcommands dispatched before standalone runtime construction; verify zero mutation surface via Besedka chat commands, LLM tools, or `bob -p`
-  - [ ] Integration tests against fake backends verifying promote, status, history, rollback, UID rejection, and client-disconnect safety
-- [ ] Exit condition: Full concurrent switching, run pinning, crash-recovery, and IPC tests pass under `make check` (`-race`) against fake backends
+- [x] **7D.1 — Immutable `PrimaryBinding` Snapshot (`internal/llm/router.go`, `internal/bootstrap/runtime.go`)**
+  - [x] Replace static primary model/adapter fields on `*llm.Router` with `atomic.Pointer[PrimaryBinding]` (`Client`, `BaseModel`, `RequestModel`, `AdapterID`, `ManifestSHA256`, `DeploymentID`, `Generation`) + lease refcounting
+  - [x] Use resolved binding's `RequestModel` authoritatively on the wire (fixing nonempty `req.Model` / static `cfg.OpenAIModel` overrides in `CreateRoutedChatCompletion`, `bootstrap/runtime.go`, and volatile loops) while keeping logical `BaseModel` for `Qwen4*` reasoning-budget detection
+  - [x] Preserve Tier 2 teacher privacy, escalation, compaction, and adapter-ID isolation
+  - [x] Concurrency tests under `-race` proving atomic switches with zero mixed-binding dispatches
+- [x] **7D.2 — Run-Level Leasing & Extended Trajectory Provenance (`internal/fsm/routing.go`, `internal/trajectory/models.go`)**
+  - [x] Acquire deployment lease at run start; persist `(deployment_id, manifest_sha256, generation)` in durable FSM state and reuse across retries, tool loops, compaction, synthesis, and primary fallback
+  - [x] Emit `deployment_id`, `manifest_sha256`, `generation`, and wire model on `model_route` events from the captured dispatch decision (including failed attempts)
+  - [x] Handle post-S3-restore missing local deployments by explicitly suspending/failing affected runs (never silently reassigning)
+- [x] **7D.3 — Durable Operation Journal & Startup Reconciliation (`internal/adapters/lifecycle.go`)**
+  - [x] Implement journaled state machine: `requested -> verified -> prepared -> activating -> committed` (`compensating -> aborted`, `degraded`) with daemon-level exclusive lock and `--expected-generation` CAS
+  - [x] Reconcile registry vs observed server state on startup before FSM recovery, background workers, or gateway traffic; fail closed to `degraded` on ambiguity (never silent base fallback or Tier 2 escalation)
+  - [x] Crash-injection tests simulating process death after every DB commit and external mutation (including HTTP timeout after backend already applied change) against fake backends
+- [x] **7D.4 — Owner-Only Unix-Socket IPC & `cmd/bob` CLI (`internal/adapters/ipc.go`, `cmd/agent/main.go`, `cmd/bob/main.go`)**
+  - [x] Serve opt-in HTTP-over-Unix-socket at `$XDG_RUNTIME_DIR/bob/adapters.sock` (`0700` dir, `SO_PEERCRED` UID check on every connection, bounded bodies/timeouts, strict method & unknown-field validation, disabled proxies, sanitized errors, operation ID polling)
+  - [x] Verify socket, parent dir, registry, staging store, and backend credentials are excluded from all sandbox mounts
+  - [x] Add `bob adapters status|verify|promote|rollback|history` subcommands dispatched before standalone runtime construction; verify zero mutation surface via Besedka chat commands, LLM tools, or `bob -p`
+  - [x] Integration tests against fake backends verifying promote, status, history, rollback, UID rejection, and client-disconnect safety
+- [x] Exit condition: Full concurrent switching, run pinning, crash-recovery, and IPC tests pass under `make check` (`-race`) against fake backends
 
 ---
 

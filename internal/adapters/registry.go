@@ -57,6 +57,7 @@ type DeploymentRecord struct {
 	IsBase         bool
 	BackendKind    string
 	ServerIdentity string
+	Endpoint       string
 	PhysicalSlot   string
 	RequestModel   string
 	BaseModel      string
@@ -213,6 +214,7 @@ func ensureRegistrySchema(ctx context.Context, db *sql.DB) error {
 		is_base INTEGER NOT NULL DEFAULT 0,
 		backend_kind TEXT NOT NULL,
 		server_identity TEXT NOT NULL,
+		endpoint TEXT NOT NULL DEFAULT '',
 		physical_slot TEXT NOT NULL DEFAULT '',
 		request_model TEXT NOT NULL,
 		base_model TEXT NOT NULL,
@@ -280,7 +282,34 @@ func ensureRegistrySchema(ctx context.Context, db *sql.DB) error {
 		INSERT OR IGNORE INTO adapters_schema_version (version, applied_at)
 		VALUES (?, ?)
 	`, RegistrySchemaVersion, time.Now().Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	// Idempotent column migration for existing v1 registries lacking endpoint.
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(deployments)`)
+	if err != nil {
+		return err
+	}
+	hasEndpoint := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); scanErr == nil && name == "endpoint" {
+			hasEndpoint = true
+		}
+	}
+	_ = rows.Close()
+	if !hasEndpoint {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE deployments ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpsertArtifact inserts or validates an immutable artifact record.
@@ -354,15 +383,16 @@ func (r *Registry) UpsertDeployment(ctx context.Context, dep DeploymentRecord) e
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO deployments (
 			deployment_id, artifact_sha256, is_base, backend_kind, server_identity,
-			physical_slot, request_model, base_model, readiness, quarantined, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			endpoint, physical_slot, request_model, base_model, readiness, quarantined, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(deployment_id) DO UPDATE SET
 			readiness = excluded.readiness,
 			server_identity = excluded.server_identity,
+			endpoint = excluded.endpoint,
 			physical_slot = excluded.physical_slot,
 			updated_at = excluded.updated_at
 	`, dep.DeploymentID, artSHA, isBase, dep.BackendKind, dep.ServerIdentity,
-		dep.PhysicalSlot, dep.RequestModel, dep.BaseModel, dep.Readiness, quar, created, updated)
+		dep.Endpoint, dep.PhysicalSlot, dep.RequestModel, dep.BaseModel, dep.Readiness, quar, created, updated)
 	return err
 }
 
@@ -376,11 +406,11 @@ func (r *Registry) GetDeployment(ctx context.Context, deploymentID string) (*Dep
 	)
 	err := r.db.QueryRowContext(ctx, `
 		SELECT deployment_id, artifact_sha256, is_base, backend_kind, server_identity,
-			physical_slot, request_model, base_model, readiness, quarantined, created_at, updated_at
+			endpoint, physical_slot, request_model, base_model, readiness, quarantined, created_at, updated_at
 		FROM deployments WHERE deployment_id = ?
 	`, deploymentID).Scan(
 		&dep.DeploymentID, &artSHA, &isBase, &dep.BackendKind, &dep.ServerIdentity,
-		&dep.PhysicalSlot, &dep.RequestModel, &dep.BaseModel, &dep.Readiness, &quar,
+		&dep.Endpoint, &dep.PhysicalSlot, &dep.RequestModel, &dep.BaseModel, &dep.Readiness, &quar,
 		&dep.CreatedAt, &dep.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -849,6 +879,143 @@ func (r *Registry) ListAuditLog(ctx context.Context, target string, limit int) (
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// GetOperation retrieves a single operation record by ID.
+func (r *Registry) GetOperation(ctx context.Context, opID string) (*OperationRecord, error) {
+	var op OperationRecord
+	err := r.db.QueryRowContext(ctx, `
+		SELECT operation_id, target, op_type, expected_generation, old_deployment_id,
+			new_deployment_id, state, error_text, created_at, updated_at
+		FROM operations WHERE operation_id = ?
+	`, opID).Scan(&op.OperationID, &op.Target, &op.OpType, &op.ExpectedGeneration,
+		&op.OldDeploymentID, &op.NewDeploymentID, &op.State, &op.ErrorText, &op.CreatedAt, &op.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+// GetArtifact retrieves an immutable artifact record by manifest SHA-256.
+func (r *Registry) GetArtifact(ctx context.Context, manifestSHA string) (*ArtifactRecord, error) {
+	var art ArtifactRecord
+	err := r.db.QueryRowContext(ctx, `
+		SELECT manifest_sha256, adapter_id, backend, gate_policy_version,
+			gate_policy_digest, outcome, staged_path, created_at
+		FROM artifacts WHERE manifest_sha256 = ?
+	`, manifestSHA).Scan(&art.ManifestSHA256, &art.AdapterID, &art.Backend, &art.GatePolicyVersion,
+		&art.GatePolicyDigest, &art.Outcome, &art.StagedPath, &art.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &art, nil
+}
+
+// MarkTargetDegraded sets routing_state.degraded=1 with a sanitized reason and records an audit event.
+func (r *Registry) MarkTargetDegraded(ctx context.Context, target, reason string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().Unix()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE routing_state SET degraded = 1, degraded_reason = ?, updated_at = ? WHERE target = ?
+	`, reason, now, target)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO audit_log (target, operation_id, event_type, deployment_id, details, created_at)
+		VALUES (?, '', 'target_degraded', '', ?, ?)
+	`, target, reason, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RecordPreparedBinding persists backend-selected mutable binding metadata on a candidate
+// deployment before activation, refusing to mutate active or rollback deployments.
+func (r *Registry) RecordPreparedBinding(ctx context.Context, deploymentID, serverIdentity, endpoint, physicalSlot, requestModel, readiness string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM routing_state
+		WHERE active_deployment_id = ? OR prev_verified_deployment_id = ?
+	`, deploymentID, deploymentID).Scan(&activeCount); err != nil {
+		return err
+	}
+	if activeCount > 0 {
+		return fmt.Errorf("refusing to mutate prepared binding on active or rollback deployment %q", deploymentID)
+	}
+	now := time.Now().Unix()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE deployments
+		SET server_identity = ?, endpoint = ?, physical_slot = ?, request_model = ?, readiness = ?, updated_at = ?
+		WHERE deployment_id = ?
+	`, serverIdentity, endpoint, physicalSlot, requestModel, readiness, now, deploymentID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// GetDeploymentGeneration returns the committed routing generation for deploymentID (1 for initial bare base, 0 if unknown).
+func (r *Registry) GetDeploymentGeneration(ctx context.Context, deploymentID string) (uint64, error) {
+	var expectedGen uint64
+	err := r.db.QueryRowContext(ctx, `
+		SELECT expected_generation FROM operations
+		WHERE new_deployment_id = ? AND state = 'committed'
+		ORDER BY updated_at DESC, rowid DESC LIMIT 1
+	`, deploymentID).Scan(&expectedGen)
+	if err == nil {
+		return expectedGen + 1, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	var isBase int
+	if bErr := r.db.QueryRowContext(ctx, `SELECT is_base FROM deployments WHERE deployment_id = ?`, deploymentID).Scan(&isBase); bErr == nil && isBase != 0 {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// UpdateDeploymentReadiness updates mutable readiness metadata on a deployment.
+func (r *Registry) UpdateDeploymentReadiness(ctx context.Context, deploymentID, readiness string) error {
+	now := time.Now().Unix()
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE deployments SET readiness = ?, updated_at = ? WHERE deployment_id = ?
+	`, readiness, now, deploymentID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ProtectedArtifactSHAs returns every manifest SHA-256 protected from garbage collection:

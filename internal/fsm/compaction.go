@@ -767,13 +767,18 @@ func runCompactionLLMQuery(ctx context.Context, client LLMClient, systemPrompt s
 
 	callCompaction := func(callCtx context.Context, attempt int, r openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 		if routed, ok := client.(llm.RoutedClient); ok {
+			pinnedDeployment := ""
+			if input.Run != nil {
+				pinnedDeployment = input.Run.DeploymentID
+			}
 			resp, dec, err := routed.CreateRoutedChatCompletion(callCtx, r, llm.RouteRequest{
-				RequestedTier: llm.TierPrimary,
-				ActiveTier:    llm.TierPrimary,
-				TargetTier:    llm.TierPrimary,
-				Phase:         "compaction",
-				Reason:        "compaction_pinned_tier1",
-				IsCompaction:  true,
+				RequestedTier:      llm.TierPrimary,
+				ActiveTier:         llm.TierPrimary,
+				TargetTier:         llm.TierPrimary,
+				Phase:              "compaction",
+				Reason:             "compaction_pinned_tier1",
+				IsCompaction:       true,
+				PinnedDeploymentID: pinnedDeployment,
 			})
 			if input.OnRoute != nil {
 				input.OnRoute(attempt, dec)

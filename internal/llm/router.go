@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"bob/internal/config"
@@ -41,7 +44,89 @@ var (
 	ErrTeacherUnavailable = errors.New("tier2 teacher backend is unavailable")
 	// ErrExhaustedRetryableProvider indicates a provider failed after exhausting retryable transport/provider retries.
 	ErrExhaustedRetryableProvider = errors.New("provider exhausted retryable errors")
+	// ErrPrimaryDegraded indicates the primary routing target is fail-closed degraded and blocks new/affected primary traffic.
+	ErrPrimaryDegraded = errors.New("primary adapter routing is degraded")
+	// ErrDeploymentUnavailable indicates a run's pinned deployment is not locally available on this host.
+	ErrDeploymentUnavailable = errors.New("pinned deployment is unavailable")
 )
+
+const unmanagedLeaseKey = "__unmanaged__"
+
+// PrimaryBinding is an immutable snapshot of the active (or retained) primary serving target.
+type PrimaryBinding struct {
+	Client         *Client
+	BaseModel      string
+	RequestModel   string
+	AdapterID      string
+	ManifestSHA256 string
+	DeploymentID   string
+	Generation     uint64
+	Degraded       bool
+	DegradedReason string
+}
+
+func (b *PrimaryBinding) wireModel() string {
+	if b == nil {
+		return ""
+	}
+	if m := strings.TrimSpace(b.RequestModel); m != "" {
+		return m
+	}
+	return strings.TrimSpace(b.BaseModel)
+}
+
+func (b *PrimaryBinding) leaseKey() string {
+	if b == nil || b.DeploymentID == "" {
+		return unmanagedLeaseKey
+	}
+	return b.DeploymentID
+}
+
+// PrimaryLease pins a single dispatch or run to an immutable PrimaryBinding snapshot.
+type PrimaryLease struct {
+	router   *Router
+	binding  *PrimaryBinding
+	key      string
+	released atomic.Bool
+}
+
+// Binding returns the immutable PrimaryBinding held by this lease.
+func (l *PrimaryLease) Binding() *PrimaryBinding {
+	if l == nil {
+		return nil
+	}
+	return l.binding
+}
+
+// Release releases the lease idempotently.
+func (l *PrimaryLease) Release() {
+	if l == nil || l.router == nil {
+		return
+	}
+	if !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	l.router.releaseLeaseKey(l.key)
+}
+
+type primaryLeaseContextKey struct{}
+
+// WithPrimaryLease pins a PrimaryLease into ctx for downstream router dispatches.
+func WithPrimaryLease(ctx context.Context, lease *PrimaryLease) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, primaryLeaseContextKey{}, lease)
+}
+
+// PrimaryLeaseFromContext returns the pinned PrimaryLease from ctx, if any.
+func PrimaryLeaseFromContext(ctx context.Context) *PrimaryLease {
+	if ctx == nil {
+		return nil
+	}
+	lease, _ := ctx.Value(primaryLeaseContextKey{}).(*PrimaryLease)
+	return lease
+}
 
 // RouteRequest captures typed routing intent, runtime state, and privacy context for one dispatch.
 type RouteRequest struct {
@@ -56,6 +141,7 @@ type RouteRequest struct {
 	CLIExplicitTier2        bool
 	AuthorizedTeacherOrigin string
 	IsCompaction            bool
+	PinnedDeploymentID      string
 }
 
 // RouteDecision captures the auditable outcome of a single routing evaluation and dispatch.
@@ -65,6 +151,9 @@ type RouteDecision struct {
 	SelectedTier    string
 	Model           string
 	AdapterID       string
+	DeploymentID    string
+	ManifestSHA256  string
+	Generation      uint64
 	TeacherOrigin   string
 	Reason          string
 	Outcome         string
@@ -95,16 +184,23 @@ type VolatileRouteHooks struct {
 // Router wraps primary (Tier 1) and optional teacher (Tier 2) LLM clients without embedding *Client,
 // enforcing override precedence and strict privacy gating on every logical dispatch.
 type Router struct {
-	primary          *Client
-	teacher          *Client
-	primaryModel     string
-	primaryAdapterID string
-	primaryOrigin    string
-	teacherModel     string
-	teacherOrigin    string
-	mode             string
-	allowPrivate     bool
-	escalateOnStall  bool
+	primaryBinding   atomic.Pointer[PrimaryBinding]
+	degraded         atomic.Bool
+	degradedReason   string
+	leaseMu          sync.Mutex
+	leaseCond        *sync.Cond
+	activeLeases     map[string]int64
+	retainedBindings map[string]*PrimaryBinding
+	admissionPaused  bool
+	admissionCh      chan struct{}
+
+	teacher         *Client
+	primaryOrigin   string
+	teacherModel    string
+	teacherOrigin   string
+	mode            string
+	allowPrivate    bool
+	escalateOnStall bool
 }
 
 // NewRouter builds a Router from explicit primary and optional teacher clients.
@@ -190,18 +286,25 @@ func NewRouter(cfg *config.Config, primary *Client, teacher *Client) (*Router, e
 		}
 	}
 
-	return &Router{
-		primary:          primary,
+	r := &Router{
+		activeLeases:     make(map[string]int64),
+		retainedBindings: make(map[string]*PrimaryBinding),
 		teacher:          teacher,
-		primaryModel:     primaryModel,
-		primaryAdapterID: primaryAdapterID,
 		primaryOrigin:    primaryOrigin,
 		teacherModel:     teacherModel,
 		teacherOrigin:    teacherOrigin,
 		mode:             mode,
 		allowPrivate:     allowPrivate,
 		escalateOnStall:  escalateOnStall,
-	}, nil
+	}
+	r.leaseCond = sync.NewCond(&r.leaseMu)
+	r.primaryBinding.Store(&PrimaryBinding{
+		Client:       primary,
+		BaseModel:    primaryModel,
+		RequestModel: primaryModel,
+		AdapterID:    primaryAdapterID,
+	})
+	return r, nil
 }
 
 // NewRouterFromConfig builds a Router using cfg and constructs an isolated teacher client when configured.
@@ -235,18 +338,302 @@ func (r *Router) EscalateOnStall() bool {
 	return r != nil && r.escalateOnStall
 }
 
-func (r *Router) PrimaryModel() string {
+// CurrentPrimaryBinding returns the currently active immutable PrimaryBinding snapshot.
+func (r *Router) CurrentPrimaryBinding() *PrimaryBinding {
 	if r == nil {
+		return nil
+	}
+	return r.primaryBinding.Load()
+}
+
+// SwapPrimaryBinding atomically publishes next as the active primary binding, retaining both
+// the previous and new bindings when they carry non-empty DeploymentIDs.
+func (r *Router) SwapPrimaryBinding(next *PrimaryBinding) *PrimaryBinding {
+	if r == nil || next == nil {
+		return nil
+	}
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	prev := r.primaryBinding.Load()
+	if prev != nil && prev.DeploymentID != "" {
+		r.retainedBindings[prev.DeploymentID] = prev
+	}
+	if next.DeploymentID != "" {
+		r.retainedBindings[next.DeploymentID] = next
+	}
+	r.degraded.Store(next.Degraded)
+	if next.Degraded {
+		r.degradedReason = strings.TrimSpace(next.DegradedReason)
+	} else {
+		r.degradedReason = ""
+	}
+	r.primaryBinding.Store(next)
+	return prev
+}
+
+// SetPrimaryDegraded atomically latches target-level degraded state blocking active, retained, and already-leased primary traffic.
+func (r *Router) SetPrimaryDegraded(reason string) {
+	if r == nil {
+		return
+	}
+	clean := strings.TrimSpace(reason)
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	cur := r.primaryBinding.Load()
+	var next PrimaryBinding
+	if cur != nil {
+		next = *cur
+	}
+	next.Degraded = true
+	next.DegradedReason = clean
+	r.degraded.Store(true)
+	r.degradedReason = clean
+	r.primaryBinding.Store(&next)
+}
+
+// IsPrimaryDegraded reports whether the router is currently latched into fail-closed degraded mode.
+func (r *Router) IsPrimaryDegraded() bool {
+	return r != nil && r.degraded.Load()
+}
+
+// RegisterRetainedBinding registers a non-active deployment binding so pinned runs can resolve it.
+func (r *Router) RegisterRetainedBinding(b *PrimaryBinding) {
+	if r == nil || b == nil || b.DeploymentID == "" {
+		return
+	}
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	r.retainedBindings[b.DeploymentID] = b
+}
+
+// UnregisterRetainedBinding removes a retained binding only if it is not active and has zero leases.
+func (r *Router) UnregisterRetainedBinding(deploymentID string) bool {
+	if r == nil || deploymentID == "" {
+		return false
+	}
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	cur := r.primaryBinding.Load()
+	if cur != nil && cur.DeploymentID == deploymentID {
+		return false
+	}
+	if r.activeLeases[deploymentID] > 0 {
+		return false
+	}
+	delete(r.retainedBindings, deploymentID)
+	return true
+}
+
+func (r *Router) resolvePrimaryBindingLocked(pinnedDeploymentID string) (*PrimaryBinding, error) {
+	if r.degraded.Load() {
+		return nil, ErrPrimaryDegraded
+	}
+	active := r.primaryBinding.Load()
+	if pinnedDeploymentID == "" {
+		if active == nil || active.Client == nil || active.Degraded {
+			return nil, ErrPrimaryDegraded
+		}
+		return active, nil
+	}
+	if active != nil && active.DeploymentID == pinnedDeploymentID {
+		if active.Degraded {
+			return nil, ErrPrimaryDegraded
+		}
+		if active.Client == nil {
+			return nil, fmt.Errorf("%w: %s", ErrDeploymentUnavailable, pinnedDeploymentID)
+		}
+		return active, nil
+	}
+	ret, ok := r.retainedBindings[pinnedDeploymentID]
+	if !ok || ret == nil || ret.Client == nil {
+		return nil, fmt.Errorf("%w: %s", ErrDeploymentUnavailable, pinnedDeploymentID)
+	}
+	if ret.Degraded {
+		return nil, ErrPrimaryDegraded
+	}
+	return ret, nil
+}
+
+func (r *Router) resolvePrimaryBinding(pinnedDeploymentID string) (*PrimaryBinding, error) {
+	if r == nil || r.degraded.Load() {
+		return nil, ErrPrimaryDegraded
+	}
+	if pinnedDeploymentID == "" {
+		active := r.primaryBinding.Load()
+		if active == nil || active.Client == nil || active.Degraded {
+			return nil, ErrPrimaryDegraded
+		}
+		return active, nil
+	}
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	return r.resolvePrimaryBindingLocked(pinnedDeploymentID)
+}
+
+func (r *Router) releaseLeaseKey(key string) {
+	r.leaseMu.Lock()
+	if r.activeLeases[key] <= 1 {
+		delete(r.activeLeases, key)
+	} else {
+		r.activeLeases[key]--
+	}
+	r.leaseCond.Broadcast()
+	r.leaseMu.Unlock()
+}
+
+// AcquirePrimaryLease acquires a refcounted lease on the active binding (when pinnedDeploymentID is empty)
+// or on the exact pinned deployment (returning ErrDeploymentUnavailable if absent).
+func (r *Router) AcquirePrimaryLease(ctx context.Context, pinnedDeploymentID string) (*PrimaryLease, error) {
+	if r == nil {
+		return nil, ErrPrimaryDegraded
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		r.leaseMu.Lock()
+		if r.admissionPaused {
+			ch := r.admissionCh
+			r.leaseMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		b, err := r.resolvePrimaryBindingLocked(pinnedDeploymentID)
+		if err != nil {
+			r.leaseMu.Unlock()
+			return nil, err
+		}
+		key := b.leaseKey()
+		r.activeLeases[key]++
+		r.leaseMu.Unlock()
+		return &PrimaryLease{
+			router:  r,
+			binding: b,
+			key:     key,
+		}, nil
+	}
+}
+
+// PauseAdmission blocks new unpinned primary lease acquisitions until the returned resume func is called.
+func (r *Router) PauseAdmission() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.leaseMu.Lock()
+	if r.admissionPaused {
+		ch := r.admissionCh
+		r.leaseMu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				r.leaseMu.Lock()
+				if r.admissionPaused && r.admissionCh == ch {
+					r.admissionPaused = false
+					close(r.admissionCh)
+					r.admissionCh = nil
+				}
+				r.leaseMu.Unlock()
+			})
+		}
+	}
+	ch := make(chan struct{})
+	r.admissionPaused = true
+	r.admissionCh = ch
+	r.leaseMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.leaseMu.Lock()
+			if r.admissionPaused && r.admissionCh == ch {
+				r.admissionPaused = false
+				close(r.admissionCh)
+				r.admissionCh = nil
+			}
+			r.leaseMu.Unlock()
+		})
+	}
+}
+
+// WaitDrained blocks until active leases for deploymentID (or all leases when empty) reach zero or ctx is canceled.
+func (r *Router) WaitDrained(ctx context.Context, deploymentID string) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		r.leaseMu.Lock()
+		r.leaseCond.Broadcast()
+		r.leaseMu.Unlock()
+	})
+	defer stop()
+	defer close(done)
+
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if deploymentID == "" {
+			if len(r.activeLeases) == 0 {
+				return nil
+			}
+		} else {
+			if r.activeLeases[deploymentID] == 0 {
+				return nil
+			}
+		}
+		r.leaseCond.Wait()
+	}
+}
+
+// ActiveLeasedDeployments returns sorted non-empty deployment IDs holding at least one active lease.
+func (r *Router) ActiveLeasedDeployments() []string {
+	if r == nil {
+		return nil
+	}
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	out := make([]string, 0, len(r.activeLeases))
+	for k, v := range r.activeLeases {
+		if v > 0 && k != "" && k != unmanagedLeaseKey {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (r *Router) PrimaryModel() string {
+	b := r.CurrentPrimaryBinding()
+	if b == nil {
 		return ""
 	}
-	return r.primaryModel
+	return b.wireModel()
+}
+
+func (r *Router) PrimaryBaseModel() string {
+	b := r.CurrentPrimaryBinding()
+	if b == nil {
+		return ""
+	}
+	return b.BaseModel
 }
 
 func (r *Router) PrimaryAdapterID() string {
-	if r == nil {
+	b := r.CurrentPrimaryBinding()
+	if b == nil {
 		return ""
 	}
-	return r.primaryAdapterID
+	return b.AdapterID
 }
 
 func (r *Router) TeacherModel() string {
@@ -365,25 +752,11 @@ func (r *Router) EvaluateRoute(route RouteRequest) (RouteDecision, error) {
 				Blocked:       true,
 			}, fmt.Errorf("%w: compaction is pinned to tier1", ErrRouteDenied)
 		}
-		return RouteDecision{
-			FromTier:     active,
-			TargetTier:   TierPrimary,
-			SelectedTier: TierPrimary,
-			Model:        r.primaryModel,
-			AdapterID:    r.primaryAdapterID,
-			Reason:       "compaction_pinned_tier1",
-		}, nil
+		return r.evaluatePrimaryBinding(active, route.PinnedDeploymentID, "compaction_pinned_tier1")
 	}
 
 	if target == TierPrimary {
-		return RouteDecision{
-			FromTier:     active,
-			TargetTier:   TierPrimary,
-			SelectedTier: TierPrimary,
-			Model:        r.primaryModel,
-			AdapterID:    r.primaryAdapterID,
-			Reason:       reason,
-		}, nil
+		return r.evaluatePrimaryBinding(active, route.PinnedDeploymentID, reason)
 	}
 
 	if target != TierTeacher {
@@ -541,6 +914,38 @@ func (r *Router) EvaluateRoute(route RouteRequest) (RouteDecision, error) {
 	}, nil
 }
 
+func (r *Router) evaluatePrimaryBinding(fromTier, pinnedDeploymentID, reason string) (RouteDecision, error) {
+	resolved, err := r.resolvePrimaryBinding(pinnedDeploymentID)
+	if err != nil {
+		errClass := "primary_degraded"
+		errReason := "primary_degraded"
+		if errors.Is(err, ErrDeploymentUnavailable) {
+			errClass = "deployment_unavailable"
+			errReason = "deployment_unavailable"
+		}
+		return RouteDecision{
+			FromTier:     fromTier,
+			TargetTier:   TierPrimary,
+			Reason:       errReason,
+			Outcome:      RouteOutcomeUnavailable,
+			ErrorClass:   errClass,
+			Blocked:      true,
+			DeploymentID: pinnedDeploymentID,
+		}, err
+	}
+	return RouteDecision{
+		FromTier:       fromTier,
+		TargetTier:     TierPrimary,
+		SelectedTier:   TierPrimary,
+		Model:          resolved.wireModel(),
+		AdapterID:      resolved.AdapterID,
+		DeploymentID:   resolved.DeploymentID,
+		ManifestSHA256: resolved.ManifestSHA256,
+		Generation:     resolved.Generation,
+		Reason:         reason,
+	}, nil
+}
+
 func classifyProviderError(ctx context.Context, err error) (errorClass string, exhaustedRetryable bool) {
 	if err == nil {
 		return "", false
@@ -631,7 +1036,7 @@ func (r *Router) CreateRoutedChatCompletion(
 	req openai.ChatCompletionRequest,
 	route RouteRequest,
 ) (*openai.ChatCompletionResponse, RouteDecision, error) {
-	if r == nil || r.primary == nil {
+	if r == nil || r.CurrentPrimaryBinding() == nil {
 		return nil, RouteDecision{
 			TargetTier: normalizeTierToken(route.TargetTier),
 			Reason:     "router_uninitialized",
@@ -646,22 +1051,84 @@ func (r *Router) CreateRoutedChatCompletion(
 		return nil, decision, err
 	}
 
-	targetClient := r.primary
+	targetClient := r.teacher
+	dispatchCtx := ctx
 	if decision.SelectedTier == TierTeacher {
-		targetClient = r.teacher
 		decision.AttemptedRemote = true
 		req.Model = r.teacherModel
 		decision.Model = r.teacherModel
 		decision.AdapterID = ""
+		decision.DeploymentID = ""
+		decision.ManifestSHA256 = ""
+		decision.Generation = 0
 	} else {
-		if req.Model == "" {
-			req.Model = r.primaryModel
+		var lease *PrimaryLease
+		var b *PrimaryBinding
+		if pinnedLease := PrimaryLeaseFromContext(ctx); pinnedLease != nil {
+			b = pinnedLease.Binding()
+			if b == nil || b.Client == nil {
+				decision.Outcome = RouteOutcomeUnavailable
+				decision.ErrorClass = "deployment_unavailable"
+				decision.Reason = "deployment_unavailable"
+				decision.Blocked = true
+				return nil, decision, ErrDeploymentUnavailable
+			}
+			if route.PinnedDeploymentID != "" && b.DeploymentID != route.PinnedDeploymentID {
+				decision.Outcome = RouteOutcomeUnavailable
+				decision.ErrorClass = "deployment_unavailable"
+				decision.Reason = "deployment_unavailable"
+				decision.Blocked = true
+				return nil, decision, fmt.Errorf("%w: %s", ErrDeploymentUnavailable, route.PinnedDeploymentID)
+			}
+			if b.Degraded || r.degraded.Load() {
+				decision.Outcome = RouteOutcomeUnavailable
+				decision.ErrorClass = "primary_degraded"
+				decision.Reason = "primary_degraded"
+				decision.Blocked = true
+				decision.Model = b.wireModel()
+				decision.AdapterID = b.AdapterID
+				decision.DeploymentID = b.DeploymentID
+				decision.ManifestSHA256 = b.ManifestSHA256
+				decision.Generation = b.Generation
+				return nil, decision, ErrPrimaryDegraded
+			}
+		} else {
+			var leaseErr error
+			lease, leaseErr = r.AcquirePrimaryLease(ctx, route.PinnedDeploymentID)
+			if leaseErr != nil {
+				decision.Outcome = RouteOutcomeUnavailable
+				decision.Blocked = true
+				if errors.Is(leaseErr, ErrDeploymentUnavailable) {
+					decision.ErrorClass = "deployment_unavailable"
+					decision.Reason = "deployment_unavailable"
+				} else if errors.Is(leaseErr, ErrPrimaryDegraded) {
+					decision.ErrorClass = "primary_degraded"
+					decision.Reason = "primary_degraded"
+				} else {
+					decision.ErrorClass = "context_canceled"
+					decision.Reason = "admission_canceled"
+				}
+				return nil, decision, leaseErr
+			}
+			defer lease.Release()
+			b = lease.Binding()
+		}
+
+		wireModel := b.wireModel()
+		if b.DeploymentID != "" || b.RequestModel != b.BaseModel || req.Model == "" || req.Model == b.BaseModel {
+			req.Model = wireModel
 		}
 		decision.Model = req.Model
+		decision.AdapterID = b.AdapterID
+		decision.DeploymentID = b.DeploymentID
+		decision.ManifestSHA256 = b.ManifestSHA256
+		decision.Generation = b.Generation
+		targetClient = b.Client
+		dispatchCtx = WithLogicalBaseModel(ctx, b.BaseModel)
 	}
 
 	start := time.Now()
-	resp, callErr := targetClient.CreateChatCompletion(ctx, req)
+	resp, callErr := targetClient.CreateChatCompletion(dispatchCtx, req)
 	decision.LatencyMS = time.Since(start).Milliseconds()
 	if callErr != nil {
 		decision.Outcome = RouteOutcomeFailed
@@ -692,7 +1159,6 @@ func (r *Router) CreateChatCompletion(ctx context.Context, req openai.ChatComple
 // GenerateChatResponse implements agent.LLMClient, defaulting unrouted calls strictly to primary-only.
 func (r *Router) GenerateChatResponse(ctx context.Context, messages []openai.ChatCompletionMessage) (string, error) {
 	req := openai.ChatCompletionRequest{
-		Model:    r.PrimaryModel(),
 		Messages: messages,
 	}
 	resp, err := r.CreateChatCompletion(ctx, req)
@@ -738,11 +1204,24 @@ func (r *Router) GenerateRoutedChatResponseWithToolLoop(
 	copy(currentMessages, messages)
 
 	runRoute := route
+	if PrimaryLeaseFromContext(ctx) == nil &&
+		normalizeTierToken(route.RequestedTier) != TierTeacher &&
+		normalizeTierToken(route.TargetTier) != TierTeacher &&
+		normalizeTierToken(route.ActiveTier) != TierTeacher {
+		lease, leaseErr := r.AcquirePrimaryLease(ctx, route.PinnedDeploymentID)
+		if leaseErr != nil {
+			return "", leaseErr
+		}
+		defer lease.Release()
+		ctx = WithPrimaryLease(ctx, lease)
+		if b := lease.Binding(); b != nil && b.DeploymentID != "" {
+			runRoute.PinnedDeploymentID = b.DeploymentID
+		}
+	}
 	for iter := 0; iter < maxIterations; iter++ {
 		iterRoute := runRoute
 		iterRoute.Phase = "loop"
 		req := openai.ChatCompletionRequest{
-			Model:    r.PrimaryModel(),
 			Messages: currentMessages,
 			Tools:    tools,
 		}
@@ -821,7 +1300,6 @@ func (r *Router) GenerateRoutedChatResponseWithToolLoop(
 	synthRoute := runRoute
 	synthRoute.Phase = "synthesis"
 	finalReq := openai.ChatCompletionRequest{
-		Model:    r.PrimaryModel(),
 		Messages: currentMessages,
 		Tools:    nil,
 	}

@@ -73,8 +73,9 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 			iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
 			error_text, resume_at, version, source_message_seq,
 			requested_tier, active_tier, escalation_count, escalation_reason, privacy_sensitivity, authorized_teacher_origin,
+			deployment_id, manifest_sha256, routing_generation,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	var resumeAt sql.NullInt64
@@ -92,6 +93,7 @@ func (s *Store) CreateRun(ctx context.Context, run *FSMRun) error {
 		run.Iteration, run.MaxIterations, run.WaitCycles, run.ContextJSON, run.PromotedContextJSON, run.ResultJSON,
 		run.ErrorText, resumeAt, run.Version, sourceMsgSeq,
 		run.RequestedTier, run.ActiveTier, run.EscalationCount, run.EscalationReason, run.PrivacySensitivity, run.AuthorizedTeacherOrigin,
+		run.DeploymentID, run.ManifestSHA256, run.RoutingGeneration,
 		run.CreatedAt, run.UpdatedAt,
 	)
 	if err != nil {
@@ -111,6 +113,7 @@ const runSelectColumns = `id, chat_id, user_id, is_dm, frontend_id, scope_id, mo
        iteration, max_iterations, wait_cycles, context_json, promoted_context_json, result_json,
        error_text, resume_at, version, source_message_seq,
        requested_tier, active_tier, escalation_count, escalation_reason, privacy_sensitivity, authorized_teacher_origin,
+       deployment_id, manifest_sha256, routing_generation,
        created_at, updated_at`
 
 func scanRun(scanner rowScanner) (*FSMRun, error) {
@@ -122,6 +125,8 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	var sourceMsgSeq sql.NullInt64
 	var promotedContextJSON, resultJSON, errorText sql.NullString
 	var requestedTier, activeTier, escalationReason, privacySensitivity, authorizedTeacherOrigin sql.NullString
+	var deploymentID, manifestSHA256 sql.NullString
+	var routingGen uint64
 
 	err := scanner.Scan(
 		&run.ID, &run.ChatID, &run.UserID, &isDMInt,
@@ -130,6 +135,7 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 		&run.Iteration, &run.MaxIterations, &run.WaitCycles, &run.ContextJSON, &promotedContextJSON, &resultJSON,
 		&errorText, &resumeAt, &run.Version, &sourceMsgSeq,
 		&requestedTier, &activeTier, &run.EscalationCount, &escalationReason, &privacySensitivity, &authorizedTeacherOrigin,
+		&deploymentID, &manifestSHA256, &routingGen,
 		&run.CreatedAt, &run.UpdatedAt,
 	)
 	if err != nil {
@@ -176,6 +182,13 @@ func scanRun(scanner rowScanner) (*FSMRun, error) {
 	if authorizedTeacherOrigin.Valid {
 		run.AuthorizedTeacherOrigin = authorizedTeacherOrigin.String
 	}
+	if deploymentID.Valid {
+		run.DeploymentID = deploymentID.String
+	}
+	if manifestSHA256.Valid {
+		run.ManifestSHA256 = manifestSHA256.String
+	}
+	run.RoutingGeneration = routingGen
 	run.MarkContextSynced()
 
 	return &run, nil

@@ -95,6 +95,7 @@ func (r *ToolLoopRunner) buildRouteRequest(run *FSMRun, phase, targetTier, reaso
 		PrivacySensitivity:      privacy,
 		CLIExplicitTier2:        cliExplicit,
 		AuthorizedTeacherOrigin: run.AuthorizedTeacherOrigin,
+		PinnedDeploymentID:      run.DeploymentID,
 	}
 }
 
@@ -111,18 +112,21 @@ func recordModelRoute(ctx context.Context, store *Store, run *FSMRun, phase stri
 		targetTier = dec.SelectedTier
 	}
 	ev, err := trajectory.MakeModelRouteEvent(run.ID, run.ID, 1, run.Iteration, trajectory.ModelRoutePayload{
-		DispatchSeq:  seq,
-		Phase:        phase,
-		Attempt:      attempt,
-		FromTier:     fromTier,
-		TargetTier:   targetTier,
-		SelectedTier: dec.SelectedTier,
-		Model:        dec.Model,
-		AdapterID:    dec.AdapterID,
-		Reason:       dec.Reason,
-		Outcome:      dec.Outcome,
-		ErrorClass:   dec.ErrorClass,
-		LatencyMS:    dec.LatencyMS,
+		DispatchSeq:    seq,
+		Phase:          phase,
+		Attempt:        attempt,
+		FromTier:       fromTier,
+		TargetTier:     targetTier,
+		SelectedTier:   dec.SelectedTier,
+		Model:          dec.Model,
+		AdapterID:      dec.AdapterID,
+		DeploymentID:   dec.DeploymentID,
+		ManifestSHA256: dec.ManifestSHA256,
+		Generation:     dec.Generation,
+		Reason:         dec.Reason,
+		Outcome:        dec.Outcome,
+		ErrorClass:     dec.ErrorClass,
+		LatencyMS:      dec.LatencyMS,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to build model_route event: %w", err)

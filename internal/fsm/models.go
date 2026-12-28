@@ -106,6 +106,9 @@ type FSMRun struct {
 	EscalationReason        string                 `json:"escalation_reason,omitempty"`
 	PrivacySensitivity      string                 `json:"privacy_sensitivity,omitempty"`
 	AuthorizedTeacherOrigin string                 `json:"authorized_teacher_origin,omitempty"`
+	DeploymentID            string                 `json:"deployment_id,omitempty"`
+	ManifestSHA256          string                 `json:"manifest_sha256,omitempty"`
+	RoutingGeneration       uint64                 `json:"routing_generation,omitempty"`
 	CreatedAt               int64                  `json:"created_at"`
 	UpdatedAt               int64                  `json:"updated_at"`
 

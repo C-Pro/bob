@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -128,6 +129,12 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	if enableSandbox {
 		sbxCfg := cfg.SandboxConfig()
 		sbxCfg.Enabled = true
+		if cfg.DataDir != "" {
+			sbxCfg.ProtectedPaths = append(sbxCfg.ProtectedPaths, filepath.Join(cfg.DataDir, "adapters"))
+		}
+		if sockPath, sErr := cfg.EffectiveAdapterSocketPath(); sErr == nil && sockPath != "" {
+			sbxCfg.ProtectedPaths = append(sbxCfg.ProtectedPaths, sockPath, filepath.Dir(sockPath))
+		}
 
 		bwrapDriver := bwrap.NewDriverWithConfig(bwrap.Config{
 			CPULimit:          sbxCfg.CPULimit,

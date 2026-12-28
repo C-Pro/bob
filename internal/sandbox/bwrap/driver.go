@@ -310,10 +310,29 @@ func (d *Driver) buildArgs(sbx *sandbox.UserSandbox, cmd []string) ([]string, er
 		args = append(args, "--unshare-all")
 	}
 
+	// Collect complete protected set so every host mount source (system dirs, workspace, extra paths) is checked.
+	allProtected := append(sandbox.DefaultSensitivePaths(), sbx.ProtectedPaths...)
+	if d.dataDir != "" {
+		allProtected = append(allProtected, d.dataDir, filepath.Join(d.dataDir, "adapters"))
+	}
+
 	// Mount essential host system directories (read-only)
 	systemDirs := []string{"/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"}
 	for _, sysDir := range systemDirs {
 		if fi, err := os.Stat(sysDir); err == nil && fi.IsDir() {
+			realSys, rErr := filepath.EvalSymlinks(sysDir)
+			if rErr != nil {
+				realSys = sysDir
+			}
+			for _, p := range allProtected {
+				if p == "" {
+					continue
+				}
+				pCanon := sandbox.CanonicalizeProtected(p)
+				if sandbox.IsSubpath(realSys, pCanon) && (strings.HasSuffix(pCanon, "/adapters") || strings.HasSuffix(pCanon, "/bob") || strings.HasSuffix(pCanon, ".sock")) {
+					return nil, fmt.Errorf("system mount %q overlaps protected path %q", realSys, pCanon)
+				}
+			}
 			args = append(args, "--ro-bind", sysDir, sysDir)
 		}
 	}
@@ -371,6 +390,33 @@ func (d *Driver) buildArgs(sbx *sandbox.UserSandbox, cmd []string) ([]string, er
 		if err != nil || !fi.IsDir() {
 			return nil, fmt.Errorf("external workspace %q does not exist or is not a directory", absWorkspace)
 		}
+	}
+	if realWS, rErr := filepath.EvalSymlinks(absWorkspace); rErr == nil {
+		wsProtected := append(sandbox.DefaultSensitivePaths(), sbx.ProtectedPaths...)
+		if d.dataDir != "" {
+			wsProtected = append(wsProtected, filepath.Join(d.dataDir, "adapters"))
+		}
+		realDataDir := ""
+		if d.dataDir != "" {
+			realDataDir = sandbox.CanonicalizeProtected(d.dataDir)
+		}
+		for _, p := range wsProtected {
+			if p == "" {
+				continue
+			}
+			pCanon := sandbox.CanonicalizeProtected(p)
+			// manager.go appends the workspace itself to ProtectedPaths so extraPaths cannot overlap it.
+			if pCanon == realWS {
+				continue
+			}
+			if !sbx.WorkspaceExternal && realDataDir != "" && pCanon == realDataDir {
+				continue
+			}
+			if sandbox.IsSubpath(realWS, pCanon) || sandbox.IsSubpath(pCanon, realWS) {
+				return nil, fmt.Errorf("workspace %q overlaps protected path %q", realWS, pCanon)
+			}
+		}
+		absWorkspace = realWS
 	}
 
 	var wholeWorkspaceMount *sandbox.UserMount

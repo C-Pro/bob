@@ -314,6 +314,27 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 	fsmEngine := e.fsmEngine
 	e.fsmMu.RUnlock()
 
+	// Acquire the run-level PrimaryLease once at the outer agent boundary so FSM execution
+	// and any FSM-to-volatile fallback share the exact same immutable binding.
+	turnCtx := ctx
+	if routerClient, ok := e.llmClient.(*llm.Router); ok && routerClient != nil &&
+		llm.PrimaryLeaseFromContext(turnCtx) == nil &&
+		!strings.EqualFold(strings.TrimSpace(turn.Run.RequestedTier), llm.TierTeacher) {
+		outerLease, leaseErr := routerClient.AcquirePrimaryLease(turnCtx, "")
+		if leaseErr != nil {
+			if trajStore != nil {
+				termPayload := buildTerminalPayload(1, "primary_degraded", true, "")
+				if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, 1, termPayload); evErr == nil {
+					_ = trajStore.RecordEvent(ctx, termEv)
+				}
+				_ = trajStore.ReconcileTerminalRuns(ctx)
+			}
+			return agentapi.Result{}, leaseErr
+		}
+		defer outerLease.Release()
+		turnCtx = llm.WithPrimaryLease(turnCtx, outerLease)
+	}
+
 	// 1. Primary execution via FSM Engine (durable tool loop)
 	if fsmEngine != nil {
 		var fsmProgObs fsm.ProgressObserver
@@ -352,7 +373,7 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 			ProgressObserver:          fsmProgObs,
 		}
 
-		fsmRes, err := fsmEngine.RunToolLoop(ctx, fsmReq)
+		fsmRes, err := fsmEngine.RunToolLoop(turnCtx, fsmReq)
 		if err == nil && fsmRes != nil {
 			result = agentapi.Result{
 				RunID:       fsmRes.RunID,
@@ -396,10 +417,16 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 				}
 				return agentapi.Result{}, runErr
 			}
-			if errors.Is(err, llm.ErrRouteDenied) || errors.Is(err, llm.ErrTeacherUnavailable) {
-				slog.Warn("fsm tool loop blocked by routing policy, blocking volatile fallback", "session", turn.Run.Session.SessionID, "error", err)
+			if errors.Is(err, llm.ErrRouteDenied) || errors.Is(err, llm.ErrTeacherUnavailable) || errors.Is(err, llm.ErrPrimaryDegraded) || errors.Is(err, llm.ErrDeploymentUnavailable) {
+				slog.Warn("fsm tool loop blocked by routing policy or primary availability, blocking volatile fallback", "session", turn.Run.Session.SessionID, "error", err)
 				if trajStore != nil {
-					termPayload := buildTerminalPayload(1, "route_denied", true, "")
+					reason := "route_denied"
+					if errors.Is(err, llm.ErrPrimaryDegraded) {
+						reason = "primary_degraded"
+					} else if errors.Is(err, llm.ErrDeploymentUnavailable) {
+						reason = "deployment_unavailable"
+					}
+					termPayload := buildTerminalPayload(1, reason, true, "")
 					if termEv, evErr := trajectory.MakeTurnTerminalEvent(trajID, turn.Run.RunID, 1, termPayload); evErr == nil {
 						_ = trajStore.RecordEvent(ctx, termEv)
 					}
@@ -475,18 +502,21 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 				defer cancel()
 			}
 			if ev, evErr := trajectory.MakeModelRouteEvent(trajID, turn.Run.RunID, fallbackGen, attempt, trajectory.ModelRoutePayload{
-				DispatchSeq:  volDispatchSeq,
-				Phase:        phase,
-				Attempt:      attempt,
-				FromTier:     d.FromTier,
-				TargetTier:   d.TargetTier,
-				SelectedTier: d.SelectedTier,
-				Model:        d.Model,
-				AdapterID:    d.AdapterID,
-				Reason:       d.Reason,
-				Outcome:      d.Outcome,
-				ErrorClass:   d.ErrorClass,
-				LatencyMS:    d.LatencyMS,
+				DispatchSeq:    volDispatchSeq,
+				Phase:          phase,
+				Attempt:        attempt,
+				FromTier:       d.FromTier,
+				TargetTier:     d.TargetTier,
+				SelectedTier:   d.SelectedTier,
+				Model:          d.Model,
+				AdapterID:      d.AdapterID,
+				DeploymentID:   d.DeploymentID,
+				ManifestSHA256: d.ManifestSHA256,
+				Generation:     d.Generation,
+				Reason:         d.Reason,
+				Outcome:        d.Outcome,
+				ErrorClass:     d.ErrorClass,
+				LatencyMS:      d.LatencyMS,
 			}); evErr == nil {
 				_ = trajStore.RecordEvent(recCtx, ev)
 			}
@@ -557,6 +587,27 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 			}
 		}
 
+		volRoute := buildVolRoute()
+		volCtx := turnCtx
+		if routerClient != nil && llm.PrimaryLeaseFromContext(volCtx) == nil &&
+			!strings.EqualFold(volRoute.RequestedTier, llm.TierTeacher) &&
+			!strings.EqualFold(volRoute.TargetTier, llm.TierTeacher) {
+			lease, leaseErr := routerClient.AcquirePrimaryLease(volCtx, "")
+			if leaseErr != nil {
+				recordToollessFailure("primary_degraded")
+				return agentapi.Result{}, leaseErr
+			}
+			defer lease.Release()
+			volCtx = llm.WithPrimaryLease(volCtx, lease)
+			if b := lease.Binding(); b != nil && b.DeploymentID != "" {
+				volRoute.PinnedDeploymentID = b.DeploymentID
+			}
+		} else if outer := llm.PrimaryLeaseFromContext(volCtx); outer != nil {
+			if b := outer.Binding(); b != nil && b.DeploymentID != "" {
+				volRoute.PinnedDeploymentID = b.DeploymentID
+			}
+		}
+
 		if bindings.Tools != nil {
 			defs, defErr := bindings.Tools.Definitions(ctx)
 			if defErr != nil {
@@ -578,7 +629,7 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 				}
 				if routerClient != nil {
 					prevAttachCount := 0
-					reply, err = routerClient.GenerateRoutedChatResponseWithToolLoop(ctx, llmMsgs, openaiTools, recExecutor, maxIterations, buildVolRoute(), llm.VolatileRouteHooks{
+					reply, err = routerClient.GenerateRoutedChatResponseWithToolLoop(volCtx, llmMsgs, openaiTools, recExecutor, maxIterations, volRoute, llm.VolatileRouteHooks{
 						OnDecision: recordVolDecision,
 						OnToolExecuted: func(_ context.Context, toolName string, _ string, _ error) bool {
 							newCount := len(rawExec.Attachments())
@@ -596,11 +647,11 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 				}
 			} else {
 				if routerClient != nil {
-					resp, dec, callErr := routerClient.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
+					resp, dec, callErr := routerClient.CreateRoutedChatCompletion(volCtx, openai.ChatCompletionRequest{
 						Model:    model,
 						Messages: llmMsgs,
-					}, buildVolRoute())
-					recordVolDecision(ctx, "loop", 1, dec, resp, callErr)
+					}, volRoute)
+					recordVolDecision(volCtx, "loop", 1, dec, resp, callErr)
 					if callErr != nil {
 						err = callErr
 					} else if resp != nil && len(resp.Choices) > 0 {
@@ -616,11 +667,11 @@ func (e *Engine) Run(ctx context.Context, turn agentapi.Turn) (agentapi.Result, 
 			}
 		} else {
 			if routerClient != nil {
-				resp, dec, callErr := routerClient.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
+				resp, dec, callErr := routerClient.CreateRoutedChatCompletion(volCtx, openai.ChatCompletionRequest{
 					Model:    model,
 					Messages: llmMsgs,
-				}, buildVolRoute())
-				recordVolDecision(ctx, "loop", 1, dec, resp, callErr)
+				}, volRoute)
+				recordVolDecision(volCtx, "loop", 1, dec, resp, callErr)
 				if callErr != nil {
 					err = callErr
 				} else if resp != nil && len(resp.Choices) > 0 {

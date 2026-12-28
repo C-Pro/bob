@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"bob/internal/agentapi"
 	"bob/internal/config"
@@ -127,7 +129,7 @@ func TestSchemaV5_PartialMigrationAndMonotonicPrivacy(t *testing.T) {
 	require.NoError(t, EnsureDBSchema(ctx, db))
 	v, err := GetSchemaVersion(ctx, db)
 	require.NoError(t, err)
-	assert.Equal(t, 5, v)
+	assert.Equal(t, SchemaVersion, v)
 
 	store := NewStore(db)
 	legacy, err := store.GetRun(ctx, "legacy_run_1")
@@ -846,4 +848,209 @@ func TestRecordLLMResponseEvent_PersistsUsageOnlyWhenReported(t *testing.T) {
 	assert.NotContains(t, got["resp_loop_seq2"], "prompt_tokens")
 	assert.NotContains(t, got["resp_loop_seq2"], "completion_tokens")
 	assert.NotContains(t, got["resp_loop_seq2"], "total_tokens")
+}
+
+type stubToolInvoker struct {
+	fn func(ctx context.Context, name, args string) (string, error)
+}
+
+func (s *stubToolInvoker) Execute(ctx context.Context, name, args string) (string, error) {
+	return s.fn(ctx, name, args)
+}
+
+func TestEngine_DeploymentPinningAndMissingPostRestoreFailure(t *testing.T) {
+	ctx := context.Background()
+	db, store := openTestFSMDB(t)
+
+	var srvAModels, srvBModels []string
+	var mu sync.Mutex
+	swapDone := make(chan struct{})
+	firstCallSeen := make(chan struct{}, 1)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		mu.Lock()
+		srvAModels = append(srvAModels, m)
+		callCount := len(srvAModels)
+		mu.Unlock()
+		if callCount == 1 {
+			firstCallSeen <- struct{}{}
+			<-swapDone
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if callCount == 1 {
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{
+					Role: "assistant",
+					ToolCalls: []openai.ToolCall{{
+						ID: "call_1", Type: openai.ToolTypeFunction,
+						Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"test"}`},
+					}},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{
+				Role: "assistant", Content: "done-on-A",
+			}}},
+		})
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		mu.Lock()
+		srvBModels = append(srvBModels, m)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{
+				Role: "assistant", Content: "done-on-B",
+			}}},
+		})
+	}))
+	defer srvB.Close()
+
+	clientA := llm.NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srvA.URL + "/v1", OpenAIModel: "base"}, srvA.Client())
+	clientB := llm.NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srvB.URL + "/v1", OpenAIModel: "base"}, srvB.Client())
+	router, err := llm.NewRouter(&config.Config{OpenAIModel: "base", RouterMode: config.RouterModeOff}, clientA, nil)
+	require.NoError(t, err)
+	router.SwapPrimaryBinding(&llm.PrimaryBinding{
+		Client: clientA, BaseModel: "base", RequestModel: "lora_a", AdapterID: "ad-a", ManifestSHA256: "sha-a", DeploymentID: "dep-a", Generation: 1,
+	})
+
+	inv := &stubToolInvoker{fn: func(ctx context.Context, name, args string) (string, error) { return "search-ok", nil }}
+	eng := NewEngine(NewStaticStoreProvider(store), router, inv, WithDefaultModel("base"))
+
+	runResCh := make(chan *ToolLoopResult, 1)
+	runErrCh := make(chan error, 1)
+	go func() {
+		res, rErr := eng.RunToolLoop(ctx, ToolLoopRequest{
+			RunID: "run_pinned_1", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+			Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "hi"}},
+			Tools: []openai.Tool{{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "web_search"}}},
+			MaxIterations: 3,
+		})
+		runResCh <- res
+		runErrCh <- rErr
+	}()
+
+	<-firstCallSeen
+	// Swap active binding to dep-b mid-run.
+	router.SwapPrimaryBinding(&llm.PrimaryBinding{
+		Client: clientB, BaseModel: "base", RequestModel: "lora_b", AdapterID: "ad-b", ManifestSHA256: "sha-b", DeploymentID: "dep-b", Generation: 2,
+	})
+	close(swapDone)
+
+	require.NoError(t, <-runErrCh)
+	res1 := <-runResCh
+	assert.Equal(t, "done-on-A", res1.Content)
+
+	stored1, err := store.GetRun(ctx, "run_pinned_1")
+	require.NoError(t, err)
+	assert.Equal(t, "dep-a", stored1.DeploymentID)
+	assert.Equal(t, "sha-a", stored1.ManifestSHA256)
+	assert.Equal(t, uint64(1), stored1.RoutingGeneration)
+
+	// New run must use dep-b.
+	res2, err := eng.RunToolLoop(ctx, ToolLoopRequest{
+		RunID: "run_pinned_2", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "hi2"}},
+		MaxIterations: 2,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "done-on-B", res2.Content)
+
+	mu.Lock()
+	assert.Equal(t, []string{"lora_a", "lora_a"}, srvAModels)
+	assert.Equal(t, []string{"lora_b"}, srvBModels)
+	mu.Unlock()
+
+	// Verify model_route provenance emitted for run_pinned_1.
+	var payloadRaw string
+	err = db.QueryRowContext(ctx, `SELECT payload FROM agent_trajectory_events WHERE trajectory_id = 'run_pinned_1' AND event_type = 'model_route' LIMIT 1`).Scan(&payloadRaw)
+	require.NoError(t, err)
+	var mr trajectory.ModelRoutePayload
+	require.NoError(t, json.Unmarshal([]byte(payloadRaw), &mr))
+	assert.Equal(t, "dep-a", mr.DeploymentID)
+	assert.Equal(t, "sha-a", mr.ManifestSHA256)
+	assert.Equal(t, uint64(1), mr.Generation)
+	assert.Equal(t, "lora_a", mr.Model)
+
+	// Post-S3-restore run referencing a missing deployment must fail explicitly instead of silently reassigning.
+	restoredRun := &FSMRun{
+		ID: "run_missing_dep", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		Model: "lora_gone", FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		MaxIterations: 3, ContextJSON: `[{"role":"user","content":"resume"}]`,
+		RequestedTier: llm.TierAuto, ActiveTier: llm.TierPrimary, PrivacySensitivity: llm.SensitivityPrivate,
+		DeploymentID: "dep-absent-from-host", ManifestSHA256: "sha-gone", RoutingGeneration: 9,
+	}
+	require.NoError(t, store.CreateRun(ctx, restoredRun))
+	pinned, err := eng.ActivePinnedDeploymentIDs(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, pinned, "dep-absent-from-host")
+
+	require.NoError(t, eng.Recover(ctx))
+	require.Eventually(t, func() bool {
+		got, gErr := store.GetRun(ctx, "run_missing_dep")
+		return gErr == nil && got.Status == RunStatusFailed
+	}, 2*time.Second, 20*time.Millisecond)
+	failedRun, err := store.GetRun(ctx, "run_missing_dep")
+	require.NoError(t, err)
+	assert.Contains(t, failedRun.ErrorText, "unavailable on this host")
+	mu.Lock()
+	assert.Len(t, srvBModels, 1, "must never silently reassign missing deployment to active dep-b")
+	mu.Unlock()
+
+	// Matching DeploymentID with mismatched ManifestSHA256 must fail explicitly (tuple validation).
+	mismatchRun := &FSMRun{
+		ID: "run_mismatch_sha", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		Model: "lora_b", FSMType: FSMTypeToolLoop, Status: RunStatusRunning, CurrentState: StateLLMRequest,
+		MaxIterations: 3, ContextJSON: `[{"role":"user","content":"resume"}]`,
+		RequestedTier: llm.TierAuto, ActiveTier: llm.TierPrimary, PrivacySensitivity: llm.SensitivityPrivate,
+		DeploymentID: "dep-b", ManifestSHA256: "wrong-sha", RoutingGeneration: 2,
+	}
+	require.NoError(t, store.CreateRun(ctx, mismatchRun))
+	require.NoError(t, eng.Recover(ctx))
+	require.Eventually(t, func() bool {
+		got, gErr := store.GetRun(ctx, "run_mismatch_sha")
+		return gErr == nil && got.Status == RunStatusFailed
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Reactivated deployment after rollback (same deployment_id & manifest_sha256, newer generation)
+	// must remain valid for durable lease acquisition.
+	router.SwapPrimaryBinding(&llm.PrimaryBinding{
+		Client: clientB, BaseModel: "base", RequestModel: "lora_b", AdapterID: "ad-b", ManifestSHA256: "sha-b", DeploymentID: "dep-b", Generation: 4,
+	})
+	lease, wModel, err := eng.acquireDurableLease(ctx, &FSMRun{
+		ID: "run_pre_rollback", DeploymentID: "dep-b", ManifestSHA256: "sha-b", RoutingGeneration: 2,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	assert.Equal(t, "lora_b", wModel)
+	lease.Release()
+
+	// PollDueWaitingRuns under degraded primary must leave WAITING run undisturbed with ResumeAt intact.
+	past := time.Now().Unix() - 10
+	waitingRun := &FSMRun{
+		ID: "run_waiting_degraded", ChatID: "townhall", UserID: "alice", FrontendID: "besedka",
+		Model: "lora_b", FSMType: FSMTypeToolLoop, Status: RunStatusWaiting, CurrentState: StateWaiting,
+		ResumeAt: &past, MaxIterations: 3, ContextJSON: `[{"role":"user","content":"wait"}]`,
+		RequestedTier: llm.TierAuto, ActiveTier: llm.TierPrimary, PrivacySensitivity: llm.SensitivityPrivate,
+		DeploymentID: "dep-b", ManifestSHA256: "sha-b", RoutingGeneration: 2,
+	}
+	require.NoError(t, store.CreateRun(ctx, waitingRun))
+	router.SetPrimaryDegraded("degraded for test")
+	require.NoError(t, eng.PollDueWaitingRuns(ctx))
+	time.Sleep(100 * time.Millisecond)
+	stillWaiting, err := store.GetRun(ctx, "run_waiting_degraded")
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusWaiting, stillWaiting.Status)
+	require.NotNil(t, stillWaiting.ResumeAt)
+	assert.Equal(t, past, *stillWaiting.ResumeAt)
 }

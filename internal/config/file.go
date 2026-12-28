@@ -198,6 +198,10 @@ type fileConfig struct {
 		NotifyDM                        *bool          `yaml:"notify_dm"`
 		ChatTimeout                     *time.Duration `yaml:"chat_timeout"`
 	} `yaml:"sleep"`
+	Adapters struct {
+		IPCEnabled *bool   `yaml:"ipc_enabled"`
+		IPCSocket  *string `yaml:"ipc_socket"`
+	} `yaml:"adapters"`
 }
 
 // checkFileSecurity verifies that a file is regular, has safe permissions, and is owned by expectedUID.
@@ -696,8 +700,42 @@ func LoadFromFile(path string) (*Config, error) {
 			cfg.sleepChatTimeoutExplicitInvalid = true
 		}
 	}
+	if fc.Adapters.IPCEnabled != nil {
+		cfg.AdapterIPCEnabled = *fc.Adapters.IPCEnabled
+	}
+	if fc.Adapters.IPCSocket != nil {
+		cfg.AdapterIPCSocketPath = strings.TrimSpace(*fc.Adapters.IPCSocket)
+	}
 
 	return cfg, nil
+}
+
+// DefaultAdapterSocketPath returns $XDG_RUNTIME_DIR/bob/adapters.sock, refusing to fall back to /tmp.
+func DefaultAdapterSocketPath() (string, error) {
+	xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	if xdg == "" {
+		return "", errors.New("XDG_RUNTIME_DIR is unset; configure adapters.ipc_socket / ADAPTER_IPC_SOCKET explicitly")
+	}
+	if !filepath.IsAbs(xdg) {
+		return "", fmt.Errorf("XDG_RUNTIME_DIR %q must be an absolute path", xdg)
+	}
+	return filepath.Join(filepath.Clean(xdg), "bob", "adapters.sock"), nil
+}
+
+// EffectiveAdapterSocketPath returns the configured adapter IPC socket path or the default XDG runtime path.
+func (c *Config) EffectiveAdapterSocketPath() (string, error) {
+	if c != nil && strings.TrimSpace(c.AdapterIPCSocketPath) != "" {
+		p := strings.TrimSpace(c.AdapterIPCSocketPath)
+		expanded, err := ExpandPath(p)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(expanded) {
+			return "", fmt.Errorf("adapter IPC socket path %q must be absolute", p)
+		}
+		return filepath.Clean(expanded), nil
+	}
+	return DefaultAdapterSocketPath()
 }
 
 // ValidateCLI checks that configuration is valid for CLI execution mode.

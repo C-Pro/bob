@@ -793,6 +793,55 @@ func (e *Engine) finalizeStoredRun(store *Store, runID string) {
 	}
 }
 
+// acquireDurableLease acquires and strictly validates the immutable (deployment_id, manifest_sha256, generation)
+// tuple for a recovered or resumed durable run without mutating run state.
+func (e *Engine) acquireDurableLease(ctx context.Context, run *FSMRun) (*llm.PrimaryLease, string, error) {
+	router, ok := e.llmClient.(*llm.Router)
+	if !ok || router == nil || run == nil || run.DeploymentID == "" {
+		return nil, "", nil
+	}
+	lease, err := router.AcquirePrimaryLease(ctx, run.DeploymentID)
+	if err != nil {
+		return nil, "", err
+	}
+	b := lease.Binding()
+	// Immutable deployment identity is (deployment_id, manifest_sha256); routing_generation is
+	// admission provenance and may advance when an existing deployment is reactivated via rollback.
+	if b == nil || b.DeploymentID != run.DeploymentID || b.ManifestSHA256 != run.ManifestSHA256 {
+		lease.Release()
+		return nil, "", fmt.Errorf("%w: %s (tuple mismatch)", llm.ErrDeploymentUnavailable, run.DeploymentID)
+	}
+	return lease, b.RequestModel, nil
+}
+
+// ActivePinnedDeploymentIDs returns all distinct non-empty deployment IDs referenced by active or waiting runs.
+func (e *Engine) ActivePinnedDeploymentIDs(ctx context.Context) ([]string, error) {
+	if e == nil || e.storeProvider == nil {
+		return nil, nil
+	}
+	stores, err := e.storeProvider.ActiveStores(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active stores for pinned deployments: %w", err)
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, s := range stores {
+		runs, err := s.ListActiveRuns(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range runs {
+			if r.DeploymentID != "" {
+				if _, ok := seen[r.DeploymentID]; !ok {
+					seen[r.DeploymentID] = struct{}{}
+					out = append(out, r.DeploymentID)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
 // Recover scans all active stores for interrupted runs and resumes them.
 func (e *Engine) Recover(ctx context.Context) error {
 	stores, err := e.storeProvider.ActiveStores(ctx)
@@ -911,9 +960,6 @@ func (e *Engine) Recover(ctx context.Context) error {
 				}
 				runCtx = tools.WithChatSession(runCtx, restoredSess)
 
-				runToRecover.Status = RunStatusRunning
-				runToRecover.ResumeAt = nil
-
 				desc := e.resolveRunDescriptor(&runToRecover)
 				fe, feFound := e.getFrontend(desc.Session.FrontendID)
 				if !feFound && desc.Session.FrontendID != LegacyFrontendID {
@@ -924,6 +970,32 @@ func (e *Engine) Recover(ctx context.Context) error {
 					_ = s.UpdateRun(runCtx, &runToRecover)
 					return
 				}
+
+				execModel := desc.Model
+				if lease, wireModel, leaseErr := e.acquireDurableLease(runCtx, &runToRecover); leaseErr != nil {
+					if errors.Is(leaseErr, llm.ErrDeploymentUnavailable) {
+						slog.Error("pinned deployment unavailable or mismatched on recovery; refusing silent reassignment", "run_id", runToRecover.ID, "deployment_id", runToRecover.DeploymentID, "error", leaseErr)
+						runToRecover.Status = RunStatusFailed
+						runToRecover.CurrentState = StateFailed
+						runToRecover.ErrorText = fmt.Sprintf("pinned primary deployment %q is unavailable on this host; refusing silent reassignment", runToRecover.DeploymentID)
+						if updateErr := s.UpdateRun(runCtx, &runToRecover); updateErr != nil && !errors.Is(updateErr, ErrConcurrentUpdate) {
+							slog.Error("failed to mark run failed for missing pinned deployment", "run_id", runToRecover.ID, "error", updateErr)
+						}
+						e.deliverCompletion(runCtx, &runToRecover, desc, fe, s)
+						return
+					}
+					slog.Error("primary routing degraded on recovery; leaving run undisturbed", "run_id", runToRecover.ID, "deployment_id", runToRecover.DeploymentID, "error", leaseErr)
+					return
+				} else if lease != nil {
+					defer lease.Release()
+					runCtx = llm.WithPrimaryLease(runCtx, lease)
+					if wireModel != "" {
+						execModel = wireModel
+					}
+				}
+
+				runToRecover.Status = RunStatusRunning
+				runToRecover.ResumeAt = nil
 
 				var bindings agentapi.Bindings
 				if feFound {
@@ -994,7 +1066,7 @@ func (e *Engine) Recover(ctx context.Context) error {
 					toolset = NewProviderToolset(provider, inv, runToRecover.ChatID, runToRecover.IsDM)
 				}
 
-				if err := runner.Execute(runCtx, &runToRecover, s, toolset, desc.Model); err != nil {
+				if err := runner.Execute(runCtx, &runToRecover, s, toolset, execModel); err != nil {
 					slog.Error("error executing recovered run", "run_id", runToRecover.ID, "error", err)
 				}
 				if runToRecover.Status.IsTerminal() {
@@ -1092,9 +1164,6 @@ func (e *Engine) PollDueWaitingRuns(ctx context.Context) error {
 				}
 				runCtx = tools.WithChatSession(runCtx, restoredSess)
 
-				runToResume.Status = RunStatusRunning
-				runToResume.ResumeAt = nil
-
 				desc := e.resolveRunDescriptor(&runToResume)
 				fe, feFound := e.getFrontend(desc.Session.FrontendID)
 				if !feFound && desc.Session.FrontendID != LegacyFrontendID {
@@ -1105,6 +1174,32 @@ func (e *Engine) PollDueWaitingRuns(ctx context.Context) error {
 					_ = s.UpdateRun(runCtx, &runToResume)
 					return
 				}
+
+				execModel := desc.Model
+				if lease, wireModel, leaseErr := e.acquireDurableLease(runCtx, &runToResume); leaseErr != nil {
+					if errors.Is(leaseErr, llm.ErrDeploymentUnavailable) {
+						slog.Error("pinned deployment unavailable or mismatched on waiting resume; refusing silent reassignment", "run_id", runToResume.ID, "deployment_id", runToResume.DeploymentID, "error", leaseErr)
+						runToResume.Status = RunStatusFailed
+						runToResume.CurrentState = StateFailed
+						runToResume.ErrorText = fmt.Sprintf("pinned primary deployment %q is unavailable on this host; refusing silent reassignment", runToResume.DeploymentID)
+						if updateErr := s.UpdateRun(runCtx, &runToResume); updateErr != nil && !errors.Is(updateErr, ErrConcurrentUpdate) {
+							slog.Error("failed to mark waiting run failed for missing pinned deployment", "run_id", runToResume.ID, "error", updateErr)
+						}
+						e.deliverCompletion(runCtx, &runToResume, desc, fe, s)
+						return
+					}
+					slog.Error("primary routing degraded on waiting resume; keeping run WAITING", "run_id", runToResume.ID, "deployment_id", runToResume.DeploymentID, "error", leaseErr)
+					return
+				} else if lease != nil {
+					defer lease.Release()
+					runCtx = llm.WithPrimaryLease(runCtx, lease)
+					if wireModel != "" {
+						execModel = wireModel
+					}
+				}
+
+				runToResume.Status = RunStatusRunning
+				runToResume.ResumeAt = nil
 
 				var bindings agentapi.Bindings
 				if feFound {
@@ -1175,7 +1270,7 @@ func (e *Engine) PollDueWaitingRuns(ctx context.Context) error {
 					toolset = NewProviderToolset(provider, inv, runToResume.ChatID, runToResume.IsDM)
 				}
 
-				if err := runner.Execute(runCtx, &runToResume, s, toolset, desc.Model); err != nil {
+				if err := runner.Execute(runCtx, &runToResume, s, toolset, execModel); err != nil {
 					slog.Error("error executing resumed run", "run_id", runToResume.ID, "error", err)
 				}
 				if runToResume.Status.IsTerminal() {
@@ -1300,6 +1395,33 @@ func (e *Engine) RunToolLoop(ctx context.Context, req ToolLoopRequest) (result *
 		privacySensitivity = llm.SensitivityUnknown
 	}
 
+	var (
+		primaryLease      *llm.PrimaryLease
+		pinnedDepID       string
+		pinnedManifestSHA string
+		pinnedGen         uint64
+	)
+	if router, ok := e.llmClient.(*llm.Router); ok && router != nil && requestedTier != llm.TierTeacher {
+		if existing := llm.PrimaryLeaseFromContext(ctx); existing != nil {
+			primaryLease = existing
+		} else {
+			var leaseErr error
+			primaryLease, leaseErr = router.AcquirePrimaryLease(ctx, "")
+			if leaseErr != nil {
+				return nil, leaseErr
+			}
+			defer primaryLease.Release()
+		}
+		if b := primaryLease.Binding(); b != nil {
+			pinnedDepID = b.DeploymentID
+			pinnedManifestSHA = b.ManifestSHA256
+			pinnedGen = b.Generation
+			if b.DeploymentID != "" && b.RequestModel != "" {
+				model = b.RequestModel
+			}
+		}
+	}
+
 	run := &FSMRun{
 		ID:                      req.RunID,
 		ChatID:                  req.ChatID,
@@ -1320,6 +1442,9 @@ func (e *Engine) RunToolLoop(ctx context.Context, req ToolLoopRequest) (result *
 		ActiveTier:              activeTier,
 		PrivacySensitivity:      privacySensitivity,
 		AuthorizedTeacherOrigin: authorizedOrigin,
+		DeploymentID:            pinnedDepID,
+		ManifestSHA256:          pinnedManifestSHA,
+		RoutingGeneration:       pinnedGen,
 	}
 
 	if err := store.CreateRun(ctx, run); err != nil {
@@ -1328,6 +1453,9 @@ func (e *Engine) RunToolLoop(ctx context.Context, req ToolLoopRequest) (result *
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if primaryLease != nil {
+		runCtx = llm.WithPrimaryLease(runCtx, primaryLease)
+	}
 
 	defer func() {
 		if runCtx.Err() != nil && !run.Status.IsTerminal() {

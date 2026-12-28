@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"bob/internal/config"
 
@@ -512,4 +514,240 @@ func TestClassifyProviderError_TypedErrorsAndTLS(t *testing.T) {
 	cls, retry = classifyProviderError(ctx, &url.Error{Op: "Post", URL: "https://example.com", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}})
 	assert.Equal(t, "transport_error", cls)
 	assert.True(t, retry)
+}
+
+func TestRouter_AtomicPrimaryBindingAndLeaseRefcounting(t *testing.T) {
+	t.Run("concurrent swaps produce zero mixed-binding dispatches under race detector", func(t *testing.T) {
+		var clientAModels, clientBModels sync.Map
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			m, _ := body["model"].(string)
+			clientAModels.Store(m, true)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "A:" + m}}},
+			})
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			m, _ := body["model"].(string)
+			clientBModels.Store(m, true)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "B:" + m}}},
+			})
+		}))
+		defer srvB.Close()
+
+		clientA := NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srvA.URL + "/v1", OpenAIModel: "Qwen4-35B-A3B"}, srvA.Client())
+		clientB := NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srvB.URL + "/v1", OpenAIModel: "Qwen4-35B-A3B"}, srvB.Client())
+
+		r, err := NewRouter(&config.Config{OpenAIModel: "Qwen4-35B-A3B", RouterMode: config.RouterModeOff}, clientA, nil)
+		require.NoError(t, err)
+
+		bA := &PrimaryBinding{Client: clientA, BaseModel: "Qwen4-35B-A3B", RequestModel: "lora_a", AdapterID: "ad-a", ManifestSHA256: "aaaa", DeploymentID: "dep-a", Generation: 1}
+		bB := &PrimaryBinding{Client: clientB, BaseModel: "Qwen4-35B-A3B", RequestModel: "lora_b", AdapterID: "ad-b", ManifestSHA256: "bbbb", DeploymentID: "dep-b", Generation: 2}
+		r.SwapPrimaryBinding(bA)
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					if i%2 == 0 {
+						r.SwapPrimaryBinding(bB)
+					} else {
+						r.SwapPrimaryBinding(bA)
+					}
+				}
+			}
+		}()
+
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					resp, dec, callErr := r.CreateRoutedChatCompletion(context.Background(), openai.ChatCompletionRequest{
+						Model:    "stale-static-model",
+						Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "ping"}},
+					}, RouteRequest{RequestedTier: TierPrimary})
+					if callErr != nil {
+						t.Errorf("unexpected error: %v", callErr)
+						return
+					}
+					content := resp.Choices[0].Message.Content
+					switch dec.DeploymentID {
+					case "dep-a":
+						assert.Equal(t, "lora_a", dec.Model)
+						assert.Equal(t, "ad-a", dec.AdapterID)
+						assert.Equal(t, "aaaa", dec.ManifestSHA256)
+						assert.Equal(t, uint64(1), dec.Generation)
+						assert.Equal(t, "A:lora_a", content)
+					case "dep-b":
+						assert.Equal(t, "lora_b", dec.Model)
+						assert.Equal(t, "ad-b", dec.AdapterID)
+						assert.Equal(t, "bbbb", dec.ManifestSHA256)
+						assert.Equal(t, uint64(2), dec.Generation)
+						assert.Equal(t, "B:lora_b", content)
+					default:
+						t.Errorf("unexpected deployment id: %q", dec.DeploymentID)
+					}
+				}
+			}()
+		}
+		time.Sleep(15 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+
+		_, wrongA := clientAModels.Load("lora_b")
+		_, wrongB := clientBModels.Load("lora_a")
+		assert.False(t, wrongA)
+		assert.False(t, wrongB)
+	})
+
+	t.Run("logical Qwen4 base model preserves reasoning_budget_tokens when wire model is opaque adapter name", func(t *testing.T) {
+		var gotModel string
+		var gotBudget float64
+		var hasBudget bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotModel, _ = body["model"].(string)
+			gotBudget, hasBudget = body["reasoning_budget_tokens"].(float64)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "ok"}}},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srv.URL + "/v1", OpenAIModel: "generic-alias"}, srv.Client())
+		r, err := NewRouter(&config.Config{OpenAIModel: "generic-alias", RouterMode: config.RouterModeOff}, client, nil)
+		require.NoError(t, err)
+		r.SwapPrimaryBinding(&PrimaryBinding{
+			Client:       client,
+			BaseModel:    "Qwen4-35B-A3B",
+			RequestModel: "peso_lora_deadbeef",
+			AdapterID:    "peso-v2",
+			DeploymentID: "dep-qwen4",
+			Generation:   1,
+		})
+
+		_, dec, err := r.CreateRoutedChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Model:    "generic-alias",
+			Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "hi"}},
+		}, RouteRequest{RequestedTier: TierPrimary})
+		require.NoError(t, err)
+		assert.Equal(t, "peso_lora_deadbeef", gotModel)
+		assert.Equal(t, "peso_lora_deadbeef", dec.Model)
+		assert.True(t, hasBudget, "reasoning_budget_tokens must be injected for logical Qwen4 base model")
+		assert.Equal(t, float64(config.DefaultQwen4ReasoningBudgetTokens), gotBudget)
+	})
+
+	t.Run("degraded primary fails closed and PauseAdmission blocks new unpinned leases until resumed", func(t *testing.T) {
+		primary, teacher, cleanup := newTestRouterClients(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "ok"}}},
+			})
+		}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "teacher"}}},
+			})
+		})
+		defer cleanup()
+
+		r, err := NewRouter(&config.Config{
+			OpenAIModel: "qwen4-local",
+			TeacherModel: "qwen4-teacher",
+			RouterMode: config.RouterModeAuto,
+		}, primary, teacher)
+		require.NoError(t, err)
+		r.SwapPrimaryBinding(&PrimaryBinding{
+			Client: primary, BaseModel: "qwen4-local", RequestModel: "lora_v1", DeploymentID: "dep-1", Generation: 1,
+		})
+
+		lease, err := r.AcquirePrimaryLease(context.Background(), "")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"dep-1"}, r.ActiveLeasedDeployments())
+
+		resume := r.PauseAdmission()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer waitCancel()
+		_, err = r.AcquirePrimaryLease(waitCtx, "")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer drainCancel()
+		require.ErrorIs(t, r.WaitDrained(drainCtx, "dep-1"), context.DeadlineExceeded)
+
+		lease.Release()
+		lease.Release()
+		require.NoError(t, r.WaitDrained(context.Background(), "dep-1"))
+		resume()
+
+		_, err = r.AcquirePrimaryLease(context.Background(), "dep-missing")
+		require.ErrorIs(t, err, ErrDeploymentUnavailable)
+
+		r.SetPrimaryDegraded("server identity mismatch")
+		_, dec, err := r.CreateRoutedChatCompletion(context.Background(), openai.ChatCompletionRequest{
+			Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "hi"}},
+		}, RouteRequest{RequestedTier: TierAuto, FrontendID: "besedka", PrivacySensitivity: SensitivityPublic})
+		require.ErrorIs(t, err, ErrPrimaryDegraded)
+		assert.False(t, errors.Is(err, ErrExhaustedRetryableProvider))
+		assert.Equal(t, "primary_degraded", dec.ErrorClass)
+		assert.True(t, dec.Blocked)
+	})
+
+	t.Run("PauseAdmission blocks pinned acquisitions and degraded latch blocks retained and already-leased bindings", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Role: "assistant", Content: "ok"}}},
+			})
+		}))
+		defer srv.Close()
+		cli := NewClient(&config.Config{OpenAIAPIKey: "k", OpenAIBaseURL: srv.URL + "/v1", OpenAIModel: "base"}, srv.Client())
+		r, err := NewRouter(&config.Config{OpenAIModel: "base", RouterMode: config.RouterModeOff}, cli, nil)
+		require.NoError(t, err)
+
+		r.SwapPrimaryBinding(&PrimaryBinding{Client: cli, BaseModel: "base", RequestModel: "m1", DeploymentID: "dep-1", Generation: 1})
+		r.SwapPrimaryBinding(&PrimaryBinding{Client: cli, BaseModel: "base", RequestModel: "m2", DeploymentID: "dep-2", Generation: 2})
+
+		// Acquire lease on dep-1 before degradation.
+		heldLease, err := r.AcquirePrimaryLease(context.Background(), "dep-1")
+		require.NoError(t, err)
+		defer heldLease.Release()
+
+		// PauseAdmission must block pinned acquisitions too.
+		resume := r.PauseAdmission()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		_, err = r.AcquirePrimaryLease(waitCtx, "dep-1")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		resume()
+
+		// Degraded latch must block retained dep-1 AND already-held lease dispatch.
+		r.SetPrimaryDegraded("compensation failed")
+		assert.True(t, r.IsPrimaryDegraded())
+		_, err = r.AcquirePrimaryLease(context.Background(), "dep-1")
+		require.ErrorIs(t, err, ErrPrimaryDegraded)
+
+		leasedCtx := WithPrimaryLease(context.Background(), heldLease)
+		_, dec, err := r.CreateRoutedChatCompletion(leasedCtx, openai.ChatCompletionRequest{
+			Messages: []openai.ChatCompletionMessage{{Role: "user", Content: "hi"}},
+		}, RouteRequest{RequestedTier: TierPrimary, PinnedDeploymentID: "dep-1"})
+		require.ErrorIs(t, err, ErrPrimaryDegraded)
+		assert.Equal(t, "primary_degraded", dec.ErrorClass)
+	})
 }

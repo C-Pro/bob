@@ -284,7 +284,10 @@ func (m *Manager) RequestSandbox(ctx context.Context, userID, chatID string, par
 	}
 	protected := append(DefaultSensitivePaths(), userWorkspace)
 	if m.cfg.DataDir != "" {
-		protected = append(protected, m.cfg.DataDir)
+		protected = append(protected, m.cfg.DataDir, filepath.Join(m.cfg.DataDir, "adapters"))
+	}
+	if len(m.cfg.ProtectedPaths) > 0 {
+		protected = append(protected, m.cfg.ProtectedPaths...)
 	}
 	if len(extraPaths) > 0 {
 		for _, p := range extraPaths {
@@ -758,10 +761,28 @@ func (m *Manager) Provision(ctx context.Context, userID, chatID string, params P
 		return nil, errors.New("userID cannot be empty")
 	}
 
-	// Validate workspace directory
-	absWorkspace, err := ValidateWorkspaceDir(params.WorkspaceDir, "", params.ProtectedPaths)
+	// Assemble full manager + caller protected paths BEFORE validating the workspace directory.
+	// Note: <DataDir>/adapters is always blocked on workspace; m.cfg.DataDir itself is appended below for extraPaths
+	// so existing tests putting external workspaces under a shared temp DataDir remain valid.
+	workspaceProtected := append([]string(nil), DefaultSensitivePaths()...)
+	if m.cfg.DataDir != "" {
+		workspaceProtected = append(workspaceProtected, filepath.Join(m.cfg.DataDir, "adapters"))
+	}
+	if len(m.cfg.ProtectedPaths) > 0 {
+		workspaceProtected = append(workspaceProtected, m.cfg.ProtectedPaths...)
+	}
+	if len(params.ProtectedPaths) > 0 {
+		workspaceProtected = append(workspaceProtected, params.ProtectedPaths...)
+	}
+
+	// Validate workspace directory against the complete protected set.
+	absWorkspace, err := ValidateWorkspaceDir(params.WorkspaceDir, "", workspaceProtected)
 	if err != nil {
 		return nil, fmt.Errorf("invalid workspace directory: %w", err)
+	}
+	protected := workspaceProtected
+	if m.cfg.DataDir != "" {
+		protected = append(protected, m.cfg.DataDir)
 	}
 
 	// Validate network mode
@@ -825,13 +846,7 @@ func (m *Manager) Provision(ctx context.Context, userID, chatID string, params P
 	if len(extraPaths) == 0 && len(m.cfg.ExtraPaths) > 0 {
 		extraPaths = append([]string(nil), m.cfg.ExtraPaths...)
 	}
-	protected := append(DefaultSensitivePaths(), absWorkspace)
-	if m.cfg.DataDir != "" {
-		protected = append(protected, m.cfg.DataDir)
-	}
-	if len(params.ProtectedPaths) > 0 {
-		protected = append(protected, params.ProtectedPaths...)
-	}
+	protected = append(protected, absWorkspace)
 	if len(extraPaths) > 0 {
 		for _, p := range extraPaths {
 			if _, err := ResolveExtraPath(p, "", protected); err != nil {

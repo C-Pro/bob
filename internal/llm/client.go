@@ -97,6 +97,7 @@ type limitedReadCloser struct {
 }
 
 type skipReasoningBudgetContextKey struct{}
+type logicalBaseModelContextKey struct{}
 
 // WithSkipReasoningBudget returns a context marked to skip automatic reasoning-budget
 // injection (used, for example, when compaction retries without reasoning_effort).
@@ -110,6 +111,23 @@ func shouldSkipReasoningBudget(ctx context.Context) bool {
 	}
 	skip, _ := ctx.Value(skipReasoningBudgetContextKey{}).(bool)
 	return skip
+}
+
+// WithLogicalBaseModel attaches the logical base model name (e.g. Qwen4-35B-A3B)
+// so reasoning-budget detection continues to work when the wire model is an adapter name.
+func WithLogicalBaseModel(ctx context.Context, baseModel string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, logicalBaseModelContextKey{}, strings.TrimSpace(baseModel))
+}
+
+func logicalBaseModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	base, _ := ctx.Value(logicalBaseModelContextKey{}).(string)
+	return strings.TrimSpace(base)
 }
 
 // geminiTransport preserves observed thought_signatures and extra_content metadata
@@ -169,7 +187,7 @@ func (g *geminiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				sigChanged := g.injectThoughtSignatures(bodyMap)
 				skipReasoning := shouldSkipReasoningBudget(req.Context())
 				effortChanged := !skipReasoning && g.injectReasoningEffort(bodyMap)
-				budgetChanged := !skipReasoning && g.injectReasoningBudget(bodyMap)
+				budgetChanged := !skipReasoning && g.injectReasoningBudget(bodyMap, logicalBaseModelFromContext(req.Context()))
 				_, hasMax := bodyMap["max_tokens"]
 				_, hasCompletionMax := bodyMap["max_completion_tokens"]
 				capChanged := g.maxTokens > 0 && bodyMap != nil && !hasMax && !hasCompletionMax
@@ -319,7 +337,7 @@ func (g *geminiTransport) injectReasoningEffort(bodyMap map[string]interface{}) 
 	return true
 }
 
-func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}) bool {
+func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}, logicalBaseModel string) bool {
 	if effort, ok := bodyMap["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(effort), "none") {
 		return false
 	}
@@ -329,8 +347,11 @@ func (g *geminiTransport) injectReasoningBudget(bodyMap map[string]interface{}) 
 	if _, exists := bodyMap["reasoning_budget_tokens"]; exists {
 		return false
 	}
-	modelName, _ := bodyMap["model"].(string)
-	budget := config.ResolveReasoningBudgetTokens(g.reasoningBudgetTokens, g.reasoningBudgetExplicit, modelName, g.defaultModel)
+	modelForBudget := strings.TrimSpace(logicalBaseModel)
+	if modelForBudget == "" {
+		modelForBudget, _ = bodyMap["model"].(string)
+	}
+	budget := config.ResolveReasoningBudgetTokens(g.reasoningBudgetTokens, g.reasoningBudgetExplicit, modelForBudget, g.defaultModel)
 	if budget <= 0 {
 		return false
 	}
