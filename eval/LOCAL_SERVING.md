@@ -164,3 +164,116 @@ From [`eval/results/qwen4_128k_rb1024_heldout_100_report.md`](results/qwen4_128k
     - `swe_django__django-12983` (`swe-bench-lite`): PASS & Docker resolved (`76.5s` agent + validation, `1/1 FAIL_TO_PASS`, `15/15 PASS_TO_PASS`, `route_event_count=12`, `tier1`)
   - **Routing Integrity:** `tasks_with_route_telemetry=4`, `tasks_missing_route_telemetry=0`, `route_event_count=19`, `effective_tiers=["tier1"]`, `effective_models=["qwen4-35B-A3B"]`, `tier2_dispatched_tasks=0`, `escalation_blocked_tasks=0`, `gatekeeper_violations=[]`.
   - **Reasoning & Compaction Config:** `reasoning_budget_tokens=1024` (default), `compaction_soft_threshold_bytes=131072`.
+
+---
+
+## 5. Dynamic Adapter Lifecycle & Hot-Reload Runbooks (Phase 7)
+
+Bob separates three operational guarantees during LoRA promotion and rollback (**Roadmap Phase 7**, [`conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md`](../conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md)):
+
+| Guarantee | Meaning |
+| --- | --- |
+| **Bob daemon availability** | The `cmd/agent` process stays running across adapter switches (zero daemon restart required). |
+| **Primary inference availability** | Whether new Tier 1 requests are admitted continuously (`blue_green`, `vLLM`) or paused briefly during a drained admission barrier (`preloaded`, `supervised_recycle`). |
+| **Run-level weight consistency** | Every active durable FSM run and volatile tool loop stays pinned to the exact immutable `(deployment_id, manifest_sha256)` acquired at admission across retries, tool loops, compaction, synthesis, and fallback. Missing local deployments after S3 restore fail explicitly; Bob never silently reassigns weights or escalates degraded primary traffic to Tier 2. |
+
+> [!NOTE]
+> **Current Wiring Status:** `cmd/agent/main.go` currently installs `unconfiguredBackend` by default; automatic daemon config-flag wiring for `LlamaPreloadedBackend`, `LlamaBlueGreenBackend`, and `VLLMBackend` is follow-up integration work. Likewise, `internal/llm/probe.go` enforces `ProbeInventory` validation in unit tests, and no production CLI probe flag currently loads and passes `TrustedInventory` yet.
+
+### A. Trusted Serving Inventory & `weights_verified`
+
+HTTP 200 on `/models` and synthetic `--smoke` tool calls alone **never** prove resident weights. `internal/llm/probe.go` keeps `weights_verified: false` unless a trusted `ProbeInventory` binds successful model discovery (`model_listed=true`) and matching endpoint origin to `instance_id`, `executable_build`, exact expected `base_digest_sha256`, optional expected `quantization`/`startup_args`, and exact expected `active_adapter_sha256` whenever an adapter is configured. On the backend side, `LoadServingInventory` opens the inventory file with `O_NOFOLLOW` + `fstat` ownership/permission checks and strictly validates the endpoint URL (scheme, host, no userinfo/query/fragment).
+
+### B. Supported Backend Modes
+
+| Mode | Artifact | New Adapter Without Restart? | Cutover & Drain Semantics |
+| --- | --- | --- | --- |
+| `llama-server` (`preloaded`) | GGUF | Preloaded `--lora` slots only | Discovers via `GET /lora-adapters`, binds slot IDs + canonical paths to `ServingInventory`, pauses admission & drains active leases (`GlobalScaleSwitch: true`), sends **full scale vector** (`1.0` target, explicitly `0.0` for all unrelated slots), reads back & runs synthetic smoke probe |
+| `llama-server` (`blue_green`) | GGUF | Yes (second server) | Verifies standby instance inventory + health + smoke, atomically swaps `PrimaryBinding`, drains old instance (true continuous admission when host RAM fits two servers) |
+| `llama-server` (`supervised_recycle`) | GGUF | Yes (constrained RAM) | **Contract only** (`ExternalServerSupervisor`; optional helper deferred to `[B-017]`): drain-before-stop, abort on drain timeout, fresh instance-ID check, exact prior `LaunchSpec` replay on rollback |
+| `vLLM` (`peft_runtime`) | PEFT dir | Yes (`POST /v1/load_lora_adapter`) | Loads under immutable digest-derived name (`peso_lora_<sha[:16]>`), smoke-tests exact model name, atomic `PrimaryBinding` swap, keeps prior resident for rollback & active runs; requires separate vLLM compatibility evidence (GGUF parity alone never certifies vLLM) |
+
+> [!WARNING]
+> **Observed `vulkan-unsloth-b13146` Startup Quirk:** On local `llama-server` build `b13146`, preloaded `--lora` slots reported `"scale": 1.0` in `GET /lora-adapters` even when launched with `--lora-init-without-apply`. Always call `InitializeToBase` (or apply an explicit all-zero scale vector via `POST /lora-adapters` and read back) before admitting bare-base traffic on preloaded instances.
+
+### C. Launch Recipes & Manual Single-Host Recycle Workflow (Until `[B-017]` Ships)
+
+#### 1. Manual Single-Host `llama-server` Recycle
+
+Because `cmd/agent` is not yet wired to a built-in supervisor helper (`[B-017]`), **drain or stop active Bob traffic before stopping `llama-server`**:
+
+1. Verify the candidate bundle locally:
+   ```sh
+   ./bin/bob adapters verify /path/to/adapter_manifest.json --expected-sha256 <manifest-sha256> --backend llama-server --base-gguf-sha256 <base-sha256> --runtime-build <build>
+   ```
+2. Drain/stop active traffic hitting `llama-server` so no in-flight run loses its pinned backend mid-loop.
+3. Record the current running `llama-server` command line and `ServingInventory` so you can replay the exact prior launch spec on rollback.
+4. Stop `llama-server`, restart it with the new `--lora /path/to/staged/adapter.gguf` (or preloaded slot list) and updated `ServingInventory` (fresh `instance_id`).
+5. Confirm backend health and `bob adapters status` before resuming traffic.
+
+#### 2. `llama-server` Blue/Green Pair (Operator-Managed)
+
+Run two instances on distinct loopback ports with matching `base_digest_sha256`, `executable_build`, and `base_model`, each paired with a mode-`0600` `ServingInventory` JSON file (distinct `instance_id` and `endpoint`):
+
+```sh
+# Blue (base or current verified adapter) on :15432
+llama-server -m /models/base.gguf --alias qwen4-35B-A3B --host 127.0.0.1 --port 15432 --ctx-size 131072
+
+# Green (candidate adapter) on :15433
+llama-server -m /models/base.gguf --alias qwen4-35B-A3B --host 127.0.0.1 --port 15433 --ctx-size 131072 --lora /var/lib/bob/adapters/store/<sha>/gguf/adapter.gguf
+```
+
+```json
+{
+  "backend_kind": "llama-server",
+  "instance_id": "green-20261228",
+  "endpoint": "http://127.0.0.1:15433",
+  "executable_build": "vulkan-unsloth-b13146",
+  "base_model": "qwen4-35B-A3B",
+  "base_digest_sha256": "<64-char-hex-base-gguf-sha256>",
+  "preloaded_slots": [
+    {
+      "slot_id": 0,
+      "path": "/var/lib/bob/adapters/store/<sha>/gguf/adapter.gguf",
+      "gguf_sha256": "<64-char-hex-gguf-sha256>",
+      "manifest_sha256": "<64-char-hex-manifest-sha256>"
+    }
+  ]
+}
+```
+
+#### 3. `vLLM` PEFT Runtime (Operator-Managed)
+
+Enable dynamic LoRA loading on `vLLM` and pair it with a mode-`0600` `ServingInventory` binding `hf_model_id` and a 40-char `hf_revision`. Separate vLLM compatibility evidence is required; GGUF parity alone never certifies vLLM.
+
+```sh
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen4-35B-A3B --revision <40-char-commit> --enable-lora --host 127.0.0.1 --port 18000
+```
+
+```json
+{
+  "backend_kind": "vllm",
+  "instance_id": "vllm-20261228",
+  "endpoint": "http://127.0.0.1:18000/v1",
+  "executable_build": "vllm-0.8.0",
+  "base_model": "Qwen/Qwen4-35B-A3B",
+  "hf_model_id": "Qwen/Qwen4-35B-A3B",
+  "hf_revision": "<40-char-commit>"
+}
+```
+
+### D. Owner-Only Unix-Socket IPC & Operator CLI
+
+Enable opt-in IPC in `cmd/agent` (`adapters.ipc_enabled: true` / `ADAPTER_IPC_ENABLED=true`, defaulting to `$XDG_RUNTIME_DIR/bob/adapters.sock` in a `0700` directory with `0600` socket permissions and `SO_PEERCRED` UID enforcement). The socket, its parent directory, `<data_dir>/adapters/` (`registry.db` + `store/`), and backend credentials are excluded from all sandbox mounts. Adapter promotion and rollback are **never** exposed through Besedka chat commands, LLM tools, or `bob -p`.
+
+```sh
+./bin/bob adapters status
+./bin/bob adapters verify /path/to/adapter_manifest.json
+./bin/bob adapters promote <manifest-sha256> --expected-generation <n> --manifest /path/to/adapter_manifest.json --wait
+./bin/bob adapters rollback --expected-generation <n> --wait
+./bin/bob adapters history
+```
+
+> [!NOTE]
+> Production `POLICY_REGISTRY` and `ProductionTrustPolicy()` remain intentionally empty until human calibration sign-off (`7A.7`) freezes `peso-private-alignment-v2` and a candidate passes single-use `train_acceptance` (`7F`).
+

@@ -108,21 +108,21 @@ Tracks **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
 ## Milestone 7E (`serving-backend-integration`): Capability-Based Backends, Trusted Inventory & Docs
 
-- [ ] **7E.1 — `AdapterBackend` Interface & Trusted Serving Inventory (`internal/adapters/backend.go`, `internal/llm/probe.go`)**
-  - [ ] Define `AdapterBackend` (`Inspect`, `Prepare`, `Verify`, `Activate`, `Observe`, `Retire`) and explicit capability flags (`ArtifactFormat`, `DynamicLoad`, `PerRequestSelect`, `GlobalScaleSwitch`, `ConcurrentResidency`, `ServerIdentity`)
-  - [ ] Bind server instances via trusted serving inventory / launch record (`base.serving_gguf_sha256 == compatibility.tested_base_gguf_sha256 == actual_served_base_digest`); ensure `/models` HTTP 200 alone never proves resident weights
-  - [ ] Return typed `requires_staging` / `unsupported` errors instead of silently downgrading guarantees
-- [ ] **7E.2 — `llama-server` Backends (`internal/adapters/llamaserver.go`)**
-  - [ ] `preloaded`: discover via `GET /lora-adapters`, bind slot IDs to trusted startup inventory & digests, apply full desired scale vector via `POST /lora-adapters` (explicitly zeroing unrelated slots) behind drained admission barrier, read back & smoke probe; rollback restores full prior vector
-  - [ ] `blue_green`: inspect/verify staged second endpoint, atomic `PrimaryBinding` swap, drain old endpoint (continuous admission when RAM allows)
-  - [ ] `supervised_recycle` **contract only** (external supervisor; built-in helper deferred to `[B-017]`): typed interface (`stop`, `start(spec)`, `status`), drain-before-stop deadline, abort on drain failure, fresh instance-ID check, and exact prior launch-spec rollback contract
-- [ ] **7E.3 — `vLLM` Backend (`internal/adapters/vllm.go`)**
-  - [ ] Load verified PEFT directory via `POST /v1/load_lora_adapter` under immutable digest-derived unique model name, smoke-test exact model name, atomic `PrimaryBinding` swap, keep prior model resident for rollback & active runs
-  - [ ] Enforce separate vLLM backend compatibility evidence (GGUF parity alone never certifies vLLM)
-- [ ] **7E.4 — Isolated Real-Backend Integration Tests & Operator Runbook**
-  - [ ] Run isolated integration test (with explicit test-only trust root unreachable from production promotion paths) demonstrating promote, verify, active traffic switch, and 1-command rollback to `lora_fast_prev`
-  - [ ] Update `eval/LOCAL_SERVING.md` with serving recipes for `llama-server` (`preloaded`, `blue_green`, manual single-host recycle workflow) and `vLLM`, distinguishing Bob daemon availability, primary inference availability, and run-level weight consistency
-- [ ] Exit condition: Backend unit tests + isolated real-backend promote/rollback demonstration green, `eval/LOCAL_SERVING.md` updated, `make check` green
+- [x] **7E.1 — `AdapterBackend` Interface & Trusted Serving Inventory (`internal/adapters/backend.go`, `internal/llm/probe.go`)**
+  - [x] Define `AdapterBackend` (`Inspect`, `Prepare`, `Verify`, `Activate`, `Observe`, `Retire`) and explicit capability flags (`ArtifactFormat`, `DynamicLoad`, `PerRequestSelect`, `GlobalScaleSwitch`, `ConcurrentResidency`, `ServerIdentity`)
+  - [x] Bind server instances via trusted serving inventory / launch record (`base.serving_gguf_sha256 == compatibility.tested_base_gguf_sha256 == actual_served_base_digest`); ensure `/models` HTTP 200 alone never proves resident weights
+  - [x] Return typed `requires_staging` / `unsupported` errors instead of silently downgrading guarantees
+- [x] **7E.2 — `llama-server` Backends (`internal/adapters/llamaserver.go`)**
+  - [x] `preloaded`: discover via `GET /lora-adapters`, bind slot IDs to trusted startup inventory & digests, apply full desired scale vector via `POST /lora-adapters` (explicitly zeroing unrelated slots) behind drained admission barrier, read back & smoke probe; rollback restores full prior vector
+  - [x] `blue_green`: inspect/verify staged second endpoint, atomic `PrimaryBinding` swap, drain old endpoint (continuous admission when RAM allows)
+  - [x] `supervised_recycle` **contract only** (external supervisor; built-in helper deferred to `[B-017]`): typed interface (`stop`, `start(spec)`, `status`), drain-before-stop deadline, abort on drain failure, fresh instance-ID check, and exact prior launch-spec rollback contract
+- [x] **7E.3 — `vLLM` Backend (`internal/adapters/vllm.go`)**
+  - [x] Load verified PEFT directory via `POST /v1/load_lora_adapter` under immutable digest-derived unique model name, smoke-test exact model name, atomic `PrimaryBinding` swap, keep prior model resident for rollback & active runs
+  - [x] Enforce separate vLLM backend compatibility evidence (GGUF parity alone never certifies vLLM)
+- [x] **7E.4 — Isolated Real-Backend Integration Tests & Operator Runbook**
+  - [x] Run isolated integration test (with explicit test-only trust root unreachable from production promotion paths) demonstrating promote, verify, active traffic switch, and 1-command rollback to `lora_fast_prev`
+  - [x] Update `eval/LOCAL_SERVING.md` with serving recipes for `llama-server` (`preloaded`, `blue_green`, manual single-host recycle workflow) and `vLLM`, distinguishing Bob daemon availability, primary inference availability, and run-level weight consistency
+- [x] Exit condition: Backend unit tests + isolated real-backend promote/rollback demonstration green, `eval/LOCAL_SERVING.md` updated, `make check` green
 
 ---
 

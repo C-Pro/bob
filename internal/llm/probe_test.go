@@ -386,3 +386,211 @@ func TestProbeSystemOne(t *testing.T) {
 		assert.NotContains(t, res.Error, "emb-secret-leak")
 	})
 }
+
+func TestProbeBackend_TrustedInventoryBinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`))
+	}))
+	defer srv.Close()
+
+	baseSHA := strings.Repeat("a", 64)
+	adapterSHA := strings.Repeat("b", 64)
+
+	// /models HTTP 200 alone NEVER proves resident weights.
+	noInv := ProbeBackend(context.Background(), ProbeOptions{
+		Role:      "tier1",
+		BaseURL:   srv.URL + "/v1",
+		Model:     "qwen4",
+		AdapterID: "peso-v2",
+	})
+	assert.True(t, noInv.Reachable)
+	assert.Equal(t, ModelListedTrue, noInv.ModelListed)
+	assert.False(t, noInv.WeightsVerified)
+	assert.False(t, noInv.InventoryBound)
+	assert.Equal(t, AdapterVerifiedOperatorAsserted, noInv.AdapterVerified)
+
+	// Matching trusted inventory certifies weights_verified.
+	okRes := ProbeBackend(context.Background(), ProbeOptions{
+		Role:      "tier1",
+		BaseURL:   srv.URL + "/v1",
+		Model:     "qwen4",
+		AdapterID: "peso-v2",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			Quantization:             "Q8_0",
+			ExpectedQuantization:     "Q8_0",
+			ActiveAdapterSHA256:      adapterSHA,
+			ExpectedAdapterSHA256:    adapterSHA,
+			StartupArgs:              []string{"-c", "4096"},
+			ExpectedStartupArgs:      []string{"-c", "4096"},
+		},
+	})
+	assert.True(t, okRes.WeightsVerified)
+	assert.True(t, okRes.InventoryBound)
+	assert.Equal(t, AdapterVerifiedInventoryBound, okRes.AdapterVerified)
+	assert.Empty(t, okRes.Error)
+
+	// Base digest mismatch fails closed.
+	badBase := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "qwen4",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         strings.Repeat("c", 64),
+			ExpectedBaseDigestSHA256: baseSHA,
+		},
+	})
+	assert.False(t, badBase.WeightsVerified)
+	assert.False(t, badBase.InventoryBound)
+	assert.Contains(t, badBase.Error, "base_digest_sha256 mismatch")
+
+	// Missing expected_base_digest_sha256 fails closed.
+	missingExpBase := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "qwen4",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:         srv.URL,
+			InstanceID:       "inst-1",
+			ExecutableBuild:  "llama-b13146",
+			BaseDigestSHA256: baseSHA,
+		},
+	})
+	assert.False(t, missingExpBase.WeightsVerified)
+	assert.Contains(t, missingExpBase.Error, "expected_base_digest_sha256 is missing or invalid")
+
+	// Wrong endpoint origin fails closed.
+	badOrigin := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "qwen4",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 "http://127.0.0.1:1",
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+		},
+	})
+	assert.False(t, badOrigin.WeightsVerified)
+	assert.Contains(t, badOrigin.Error, "endpoint origin mismatch")
+
+	// Model not listed fails closed even with HTTP 200.
+	unlisted := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "missing-model",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+		},
+	})
+	assert.False(t, unlisted.WeightsVerified)
+	assert.Contains(t, unlisted.Error, "successful model discovery")
+
+	// Adapter digest mismatch fails closed.
+	badAdapter := ProbeBackend(context.Background(), ProbeOptions{
+		Role:      "tier1",
+		BaseURL:   srv.URL + "/v1",
+		Model:     "qwen4",
+		AdapterID: "peso-v2",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			ActiveAdapterSHA256:      strings.Repeat("d", 64),
+			ExpectedAdapterSHA256:    adapterSHA,
+		},
+	})
+	assert.False(t, badAdapter.WeightsVerified)
+	assert.Contains(t, badAdapter.Error, "active_adapter_sha256 mismatch")
+
+	// Malformed/missing expected adapter digest fails closed when adapter is set.
+	malformedAdapter := ProbeBackend(context.Background(), ProbeOptions{
+		Role:      "tier1",
+		BaseURL:   srv.URL + "/v1",
+		Model:     "qwen4",
+		AdapterID: "peso-v2",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			ActiveAdapterSHA256:      "not-a-sha",
+			ExpectedAdapterSHA256:    "not-a-sha",
+		},
+	})
+	assert.False(t, malformedAdapter.WeightsVerified)
+	assert.Contains(t, malformedAdapter.Error, "active_adapter_sha256 is missing or invalid")
+
+	// Missing expected_adapter_sha256 fails closed when active adapter digest is provided.
+	missingExpAdapter := ProbeBackend(context.Background(), ProbeOptions{
+		Role:      "tier1",
+		BaseURL:   srv.URL + "/v1",
+		Model:     "qwen4",
+		AdapterID: "peso-v2",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			ActiveAdapterSHA256:      adapterSHA,
+		},
+	})
+	assert.False(t, missingExpAdapter.WeightsVerified)
+	assert.Contains(t, missingExpAdapter.Error, "expected_adapter_sha256 is missing or invalid")
+
+	// Quantization and startup_args mismatches fail closed.
+	badQuant := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "qwen4",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			Quantization:             "Q4_K_M",
+			ExpectedQuantization:     "Q8_0",
+		},
+	})
+	assert.False(t, badQuant.WeightsVerified)
+	assert.Contains(t, badQuant.Error, "quantization mismatch")
+
+	badArgs := ProbeBackend(context.Background(), ProbeOptions{
+		Role:    "tier1",
+		BaseURL: srv.URL + "/v1",
+		Model:   "qwen4",
+		TrustedInventory: &ProbeInventory{
+			Endpoint:                 srv.URL,
+			InstanceID:               "inst-1",
+			ExecutableBuild:          "llama-b13146",
+			BaseDigestSHA256:         baseSHA,
+			ExpectedBaseDigestSHA256: baseSHA,
+			StartupArgs:              []string{"-c", "2048"},
+			ExpectedStartupArgs:      []string{"-c", "4096"},
+		},
+	})
+	assert.False(t, badArgs.WeightsVerified)
+	assert.Contains(t, badArgs.Error, "startup_args mismatch")
+}
