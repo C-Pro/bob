@@ -1,6 +1,6 @@
 # Implementation Plan: Offline Shared-Path PESO & Knowledge Seeding Pipeline
 
-Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** per [spec.md](./spec.md) and [`ROADMAP.md`](../../../ROADMAP.md#L373-L475).
+Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)** per [spec.md](./spec.md) and [`ROADMAP.md`](../../../ROADMAP.md#phase-6-offline-shared-path-peso--knowledge-seeding-pipeline).
 
 > **Low-resource invariant:** Every step runs on a single local host (AMD Ryzen 7 PRO 8840U / Radeon 780M, 54 GiB unified RAM) or a single rented GPU (24–80 GB VRAM) under the sequential lifecycle `collect -> unload inference -> train -> unload training -> export GGUF -> serve candidate -> evaluate`. No distributed fallback; capability gain is an empirical promotion gate (`PASS` / `FAIL` / `INCONCLUSIVE`), never a guaranteed outcome.
 
@@ -20,7 +20,7 @@ Tracks **Roadmap Phase 6 (Offline Shared-Path PESO & Knowledge Seeding Pipeline)
   - [x] Pin HF revision, tokenizer/template hashes, `transformers`/`peft` versions, quantization recipe, GGUF SHA-256, `convert_lora_to_gguf.py` commit, and serving binary build
   - [x] Generate deterministic nonzero probe adapter per candidate module family, convert, and assert every `A`/`B` tensor pair, name mapping, shape, rank, and scaling (reject silent omissions)
   - [x] Load on target `llama-server --lora` backend and verify adapter-off/on output and fixed-prefix logprob deltas against PEFT reference within documented tolerances
-- [x] Close Phase 5 carry-over verification from [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#L152-L156): start local actor backend, record live `./bin/bob --check-models --smoke` and `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` latency, memory, and `model_route` evidence
+- [x] Close Phase 5 carry-over verification from [`eval/LOCAL_SERVING.md`](../../../eval/LOCAL_SERVING.md#evaltaskssmoke_4json-gatekeeper-telemetry-verification): start local actor backend, record live `./bin/bob --check-models --smoke` and `python3 eval/harness/runner.py eval/tasks/smoke_4.json --local-gatekeeper` latency, memory, and `model_route` evidence
 - [x] Run single-device forward/backward/optimizer feasibility smoke test on compact dense (guaranteed) and conditionally on `Qwen4-35B-A3B`; record selected viable target profile
 - [x] Exit condition: `model_profiles.py` unit tests green, nonzero GGUF delta parity verified, live Phase 5 `smoke_4.json` evidence captured, and target backend feasibility recorded
 

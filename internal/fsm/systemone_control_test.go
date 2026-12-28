@@ -853,7 +853,7 @@ func TestEvaluateLoopGuard_SemanticStallGating(t *testing.T) {
 	candidateRead := openai.ToolCall{
 		ID:       "tc_read",
 		Type:     openai.ToolTypeFunction,
-		Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux d.py"}`},
+		Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux a.py"}`},
 	}
 	candidateEdit := openai.ToolCall{
 		ID:       "tc_edit",
@@ -1106,9 +1106,35 @@ func TestEvaluateLoopGuard_SemanticStallGating(t *testing.T) {
 		}
 		assert.Equal(t, int32(0), s1.lgCalls.Load())
 
-		// Mixed batch [read-only search, corrective mv]: only the read-only call is blocked.
-		mixed := []openai.ToolCall{
+		// Mixed batch [unrelated web_search, corrective mv] against shell-only history must NOT probe or intercept.
+		unrelatedMixed := []openai.ToolCall{
 			{ID: "tc_ws", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "web_search", Arguments: `{"query":"django bug"}`}},
+			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
+		}
+		vUnrel, telUnrel, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, unrelatedMixed, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		}, binding)
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionNone, vUnrel.Action)
+		assert.Nil(t, telUnrel)
+		assert.Equal(t, int32(0), s1.lgCalls.Load())
+
+		// Unrelated fresh shell command after same-family failures on a.py/b.py/c.py downgrades to advisory warn, never blocking.
+		vUnrelShell, telUnrelShell, err := EvaluateLoopGuard(ctx, run, "fix bug", semanticHistory, []openai.ToolCall{
+			{ID: "tc_unrel_sh", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"cat unrelated.txt"}`}},
+		}, cfg, s1, SystemOneControlConfig{
+			LoopGuardMode: "enforce",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, LoopActionWarn, vUnrelShell.Action)
+		assert.Empty(t, vUnrelShell.NoticeByCall)
+		require.NotNil(t, telUnrelShell)
+		assert.Equal(t, "warn", telUnrelShell.AppliedAction)
+		assert.Equal(t, "recent_failure", telUnrelShell.ProbeTrigger)
+
+		// Mixed batch [implicated read-only shell command, corrective mv]: only the read-only shell call is blocked.
+		mixed := []openai.ToolCall{
+			{ID: "tc_grep", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"grep qux a.py"}`}},
 			{ID: "tc_mv", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "sandbox_exec", Arguments: `{"command":"mv old.py new.py"}`}},
 		}
 		vMix, telMix, err := EvaluateLoopGuardWithBinding(ctx, run, "fix bug", semanticHistory, mixed, cfg, s1, SystemOneControlConfig{

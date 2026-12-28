@@ -1,0 +1,8 @@
+{
+  "track_id": "offline-peso-knowledge-seeding_20261221",
+  "type": "feature",
+  "status": "completed",
+  "created_at": "2026-12-21T14:00:00Z",
+  "updated_at": "2026-12-27T15:00:00Z",
+  "description": "Roadmap Phase 6: Low-resource, single-device offline shared-path PESO continual LoRA consolidation and verified skill-guided knowledge seeding pipeline (eval/peso/). Closed as a validated pilot by explicit user decision: prerequisites ([B-004] prompt-token-telemetry, [B-005] acceptance-cohort-expansion + bbh-algo + cruxeval-output + workspace-audit-sop, [B-006] safeinstruct-replay-freeze), [B-008] (production-model-peso-eval), and [B-010] (per-turn completion cap) are resolved. Historical sealed runs conclusive_v1 (Qwen2.5-1.5B-Instruct) and conclusive_v2 (Qwen2.5-7B-Instruct Q8_0) remain FAIL baselines (see eval/peso/RESULTS.md). Section 12 dev study (skill_b_diversity_v1) validated 23/24 exact module.py+audit.json without burning untouched train_acceptance and does not constitute a sealed acceptance PASS. Outstanding follow-ups tracked in [B-009] (minicpm5-moe-compatibility), [B-012] (phase7-alignment-policy-and-format-anchoring), and [B-014] (blackbox-es-adapter-search)."
+}

@@ -11,13 +11,13 @@ license = "MIT"
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "fastapi>=0.115.12,<1.0",
-  "huggingface-hub>=1.5.0,<2.0",
+  "huggingface-hub>=2.4.0,<3.0",
   "numpy>=2.0,<3.0",
   "peft>=0.17.0,<1.0",
   "pillow>=10.0.0,<14.0",
   "pydantic>=2.10,<3.0",
   "safetensors>=0.5.0",
-  "transformers>=5.0.0,<6.0",
+  "transformers>=5.25.0,<6.0",
   "uvicorn>=0.34,<1.0",
 ]
 
@@ -54,7 +54,7 @@ packages = ["bob_s1"]
 "contracts/decision.response.schema.json" = "bob_s1/data/decision.response.schema.json"
 
 [tool.uv]
-exclude-newer = "7 days"
+exclude-newer = "2026-12-14T00:00:00Z"
 conflicts = [
   [
     { extra = "cpu" },

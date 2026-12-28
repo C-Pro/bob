@@ -17,9 +17,5 @@ id = "GHSA-rrmf-rvhw-rf47"
 reason = "torch 2.9.1+rocm6.4 pinned for ROCm 6.4 gfx1103 parity; torch.jit.script is unused"
 
 [[IgnoredVulns]]
-id = "GHSA-p9cj-vqc4-6qf6"
-reason = "transformers 5.13.0 pinned for bob-s1 real-checkpoint parity fixtures; sidecar never invokes transformers serve or exposes /load_model (upgrade tracked in BACKLOG.md [B-007])"
-
-[[IgnoredVulns]]
 id = "GHSA-rr9w-vmjp-9cg9"
-reason = "pillow 13.0.0 has no upstream fix yet; ImageMath is unused in services/bob_s1 (tracked in BACKLOG.md [B-007])"
+reason = "pillow 13.0.0 has no upstream fix yet; ImageMath is unused in services/bob_s1 (tracked in BACKLOG.md [B-013])"

@@ -396,13 +396,306 @@ func trailingUnchangedExecuted(history []FSMStep, candidate openai.ToolCall) int
 }
 
 type loopProgressLedger struct {
-	targets             map[string]bool
-	observations        map[[32]byte]int
-	repeatedObservation bool
-	recentFailure       bool
-	consecutiveFailures int
-	stateMutatingEdits  int
-	stepsSinceEdit      int
+	targets                map[string]bool
+	opTargets              map[string]bool
+	observations           map[[32]byte]int
+	repeatedObservation    bool
+	repeatedObsKeys        map[string]bool
+	recentFailure          bool
+	consecutiveFailures    int
+	trailingFailureFamily  string
+	trailingFamilyFailures int
+	trailingFailedOpKeys   map[string]bool
+	stateMutatingEdits     int
+	stepsSinceEdit         int
+}
+
+func loopToolFamily(name string) string {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if isShellExecToolName(norm) {
+		return "shell_exec"
+	}
+	return norm
+}
+
+func isWebResearchToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "web_search", "web_fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func tokenizeSimpleShellSegment(seg string) ([]string, bool) {
+	var tokens []string
+	var cur strings.Builder
+	hasToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		if escaped {
+			cur.WriteByte(ch)
+			hasToken = true
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			hasToken = true
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			hasToken = true
+			continue
+		}
+		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
+			if hasToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		hasToken = true
+	}
+	if inSingle || inDouble || escaped {
+		return nil, false
+	}
+	if hasToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens, true
+}
+
+func resolveRelativeCwd(base, target string) (string, bool) {
+	if target == "" || strings.ContainsAny(target, "$~*?") {
+		return "", false
+	}
+	if path.IsAbs(target) {
+		return path.Clean(target), true
+	}
+	if base == "" {
+		return path.Clean(target), true
+	}
+	return path.Clean(path.Join(base, target)), true
+}
+
+func isExplicitFileOperand(tok string) bool {
+	if tok == "" || strings.HasPrefix(tok, "-") || tok == "--" {
+		return false
+	}
+	if strings.ContainsAny(tok, "$~*?") {
+		return false
+	}
+	return true
+}
+
+func extractShellOperationKeys(cmd string) []string {
+	segments, ok := splitSimpleShellSegments(cmd)
+	if !ok {
+		return nil
+	}
+	var keys []string
+	seen := make(map[string]bool)
+	addKey := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	cwd := "."
+	for _, seg := range segments {
+		fields, ok := tokenizeSimpleShellSegment(seg)
+		if !ok {
+			return nil
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		if isEnvAssignmentToken(fields[0]) {
+			// Env overrides (e.g. GIT_DIR=...) can alter target resolution; fall back to exact keys.
+			return nil
+		}
+		verb := strings.ToLower(path.Base(fields[0]))
+		args := fields[1:]
+		if verb == "cd" {
+			i := 0
+			for i < len(args) && (args[i] == "-L" || args[i] == "-P") {
+				i++
+			}
+			if i < len(args) && args[i] == "--" {
+				i++
+			}
+			// Bare cd ($HOME) and cd - ($OLDPWD) are unresolved without runtime shell state.
+			if i >= len(args) || args[i] == "-" {
+				return nil
+			}
+			nextCwd, ok := resolveRelativeCwd(cwd, args[i])
+			if !ok {
+				return nil
+			}
+			cwd = nextCwd
+			continue
+		}
+		if verb == "git" {
+			cmdCwd := cwd
+			i := 0
+			for i < len(args) {
+				a := args[i]
+				if a == "-C" {
+					if i+1 >= len(args) {
+						return nil
+					}
+					nextCwd, ok := resolveRelativeCwd(cmdCwd, args[i+1])
+					if !ok {
+						return nil
+					}
+					cmdCwd = nextCwd
+					i += 2
+					continue
+				}
+				if a == "-c" || a == "--git-dir" || a == "--work-tree" ||
+					strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree=") {
+					// Repo-scoping overrides fall back strictly to exact keys.
+					return nil
+				}
+				if strings.HasPrefix(a, "-") {
+					return nil
+				}
+				break
+			}
+			if i >= len(args) {
+				continue
+			}
+			sub := strings.ToLower(args[i])
+			var targetArgs []string
+			for _, a := range args[i+1:] {
+				if a == "--" || strings.HasPrefix(a, "-") {
+					continue
+				}
+				if isExplicitFileOperand(a) {
+					targetArgs = append(targetArgs, path.Clean(a))
+				}
+			}
+			if len(targetArgs) == 0 {
+				addKey("shell_exec|cwd:" + cmdCwd + "|git_subcmd:" + sub)
+				continue
+			}
+			for _, t := range targetArgs {
+				addKey("shell_exec|cwd:" + cmdCwd + "|cmd_target:git " + sub + ":" + t)
+				addKey("shell_exec|cwd:" + cmdCwd + "|file_arg:" + t)
+			}
+			continue
+		}
+		switch verb {
+		case "grep", "egrep", "fgrep", "rg", "ag", "ack":
+			hasExplicitPattern := false
+			skippedPattern := false
+			afterDoubleDash := false
+			for i := 0; i < len(args); i++ {
+				a := args[i]
+				if !afterDoubleDash && a == "--" {
+					afterDoubleDash = true
+					continue
+				}
+				if !afterDoubleDash && strings.HasPrefix(a, "-") {
+					if a == "-e" || a == "-f" || a == "--regexp" || a == "--file" {
+						hasExplicitPattern = true
+						i++
+						continue
+					}
+					if strings.HasPrefix(a, "--regexp=") || strings.HasPrefix(a, "--file=") ||
+						(len(a) > 2 && (strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "-f"))) {
+						hasExplicitPattern = true
+						continue
+					}
+					if a == "-m" || a == "-A" || a == "-B" || a == "-C" || a == "-g" || a == "-t" ||
+						a == "--include" || a == "--exclude" || a == "--glob" || a == "--type" {
+						i++
+						continue
+					}
+					continue
+				}
+				if !hasExplicitPattern && !skippedPattern {
+					skippedPattern = true
+					continue
+				}
+				if isExplicitFileOperand(a) {
+					cleaned := path.Clean(a)
+					addKey("shell_exec|cwd:" + cwd + "|cmd_target:" + verb + ":" + cleaned)
+					addKey("shell_exec|cwd:" + cwd + "|file_arg:" + cleaned)
+				}
+			}
+		case "cat", "head", "tail", "nl", "wc", "stat", "file", "readlink", "realpath",
+			"md5sum", "sha1sum", "sha256sum", "cksum":
+			afterDoubleDash := false
+			for i := 0; i < len(args); i++ {
+				a := args[i]
+				if !afterDoubleDash && a == "--" {
+					afterDoubleDash = true
+					continue
+				}
+				if !afterDoubleDash && strings.HasPrefix(a, "-") {
+					if a == "-n" || a == "-c" || a == "-f" || a == "--lines" || a == "--bytes" ||
+						a == "--format" || a == "--printf" {
+						i++
+						continue
+					}
+					continue
+				}
+				if isExplicitFileOperand(a) {
+					cleaned := path.Clean(a)
+					addKey("shell_exec|cwd:" + cwd + "|cmd_target:" + verb + ":" + cleaned)
+					addKey("shell_exec|cwd:" + cwd + "|file_arg:" + cleaned)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func loopOperationKeys(name, args string) []string {
+	family := loopToolFamily(name)
+	keys := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	addKey := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if family == "shell_exec" {
+		// Preserve case sensitivity and quoted whitespace for shell commands.
+		addKey("shell_exec|args:" + normalizeToolArgsForSig(name, args))
+		if decoded, ok := decodeJSONBounded(args); ok {
+			if obj, ok := decoded.(map[string]any); ok {
+				if rawCmd, ok := obj["command"].(string); ok {
+					trimmedCmd := strings.TrimSpace(rawCmd)
+					if trimmedCmd != "" {
+						addKey("shell_exec|command:" + trimmedCmd)
+					}
+					for _, k := range extractShellOperationKeys(rawCmd) {
+						addKey(k)
+					}
+				}
+			}
+		}
+		return keys
+	}
+	for _, k := range loopTargetKeys(name, args) {
+		addKey(k)
+	}
+	return keys
 }
 
 func isGenericCommandStem(cmd string) bool {
@@ -432,7 +725,12 @@ func loopTargetKeys(name, args string) []string {
 		if !ok {
 			continue
 		}
-		normalized := strings.Join(strings.Fields(strings.ToLower(value)), " ")
+		var normalized string
+		if field == "path" || field == "file" || field == "command" {
+			normalized = strings.Join(strings.Fields(value), " ")
+		} else {
+			normalized = strings.Join(strings.Fields(strings.ToLower(value)), " ")
+		}
 		if normalized == "" {
 			continue
 		}
@@ -450,12 +748,52 @@ func loopTargetKeys(name, args string) []string {
 	return keys
 }
 
+func loopExactSemanticTargetKeys(name, args string) []string {
+	family := loopToolFamily(name)
+	keys := make([]string, 0, 2)
+	seen := make(map[string]bool)
+	addKey := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if family == "shell_exec" {
+		// Exact case-sensitive command & args only (no command_stem or broad file_arg).
+		addKey("shell_exec|args:" + normalizeToolArgsForSig(name, args))
+		if decoded, ok := decodeJSONBounded(args); ok {
+			if obj, ok := decoded.(map[string]any); ok {
+				if rawCmd, ok := obj["command"].(string); ok {
+					trimmedCmd := strings.TrimSpace(rawCmd)
+					if trimmedCmd != "" {
+						addKey("shell_exec|command:" + trimmedCmd)
+					}
+				}
+			}
+		}
+		return keys
+	}
+	for _, k := range loopTargetKeys(name, args) {
+		if !strings.Contains(k, "|command_stem:") {
+			addKey(k)
+		}
+	}
+	return keys
+}
+
 func buildLoopProgressLedger(history []FSMStep) loopProgressLedger {
-	ledger := loopProgressLedger{targets: make(map[string]bool), observations: make(map[[32]byte]int)}
+	ledger := loopProgressLedger{
+		targets:              make(map[string]bool),
+		opTargets:            make(map[string]bool),
+		observations:         make(map[[32]byte]int),
+		repeatedObsKeys:      make(map[string]bool),
+		trailingFailedOpKeys: make(map[string]bool),
+	}
 	var sinceEdit []FSMStep
 	for _, step := range history {
 		if isStateMutatingStep(step) {
 			ledger.targets = make(map[string]bool)
+			ledger.opTargets = make(map[string]bool)
 			sinceEdit = nil
 			ledger.stateMutatingEdits++
 			continue
@@ -466,6 +804,9 @@ func buildLoopProgressLedger(history []FSMStep) loopProgressLedger {
 		for _, key := range loopTargetKeys(step.ToolName, step.ArgsJSON) {
 			ledger.targets[key] = true
 		}
+		for _, key := range loopExactSemanticTargetKeys(step.ToolName, step.ArgsJSON) {
+			ledger.opTargets[key] = true
+		}
 		sinceEdit = append(sinceEdit, step)
 	}
 	ledger.stepsSinceEdit = len(sinceEdit)
@@ -473,11 +814,27 @@ func buildLoopProgressLedger(history []FSMStep) loopProgressLedger {
 	if len(recent) > systemOneLoopGuardHistoryWindow {
 		recent = recent[len(recent)-systemOneLoopGuardHistoryWindow:]
 	}
-	for _, step := range recent {
+	type familyObsKey struct {
+		family string
+		obs    [32]byte
+	}
+	obsByFamily := make(map[familyObsKey]int)
+	stepObsKeys := make([]familyObsKey, len(recent))
+	for i, step := range recent {
 		fingerprint := loopObservation(step)
 		ledger.observations[fingerprint]++
 		if ledger.observations[fingerprint] >= 2 {
 			ledger.repeatedObservation = true
+		}
+		fok := familyObsKey{family: loopToolFamily(step.ToolName), obs: fingerprint}
+		stepObsKeys[i] = fok
+		obsByFamily[fok]++
+	}
+	for i, step := range recent {
+		if obsByFamily[stepObsKeys[i]] >= 2 {
+			for _, key := range loopOperationKeys(step.ToolName, step.ArgsJSON) {
+				ledger.repeatedObsKeys[key] = true
+			}
 		}
 	}
 	failureWindow := recent
@@ -488,8 +845,22 @@ func buildLoopProgressLedger(history []FSMStep) loopProgressLedger {
 		if isStepFailure(step) {
 			ledger.recentFailure = true
 			ledger.consecutiveFailures++
+			family := loopToolFamily(step.ToolName)
+			if ledger.trailingFailureFamily == family {
+				ledger.trailingFamilyFailures++
+			} else {
+				ledger.trailingFailureFamily = family
+				ledger.trailingFamilyFailures = 1
+				ledger.trailingFailedOpKeys = make(map[string]bool)
+			}
+			for _, key := range loopOperationKeys(step.ToolName, step.ArgsJSON) {
+				ledger.trailingFailedOpKeys[key] = true
+			}
 		} else {
 			ledger.consecutiveFailures = 0
+			ledger.trailingFailureFamily = ""
+			ledger.trailingFamilyFailures = 0
+			ledger.trailingFailedOpKeys = make(map[string]bool)
 		}
 	}
 	return ledger
@@ -771,6 +1142,9 @@ func isKnownReadOnlyShellCommand(argsJSON string) bool {
 }
 
 func isCandidateEligibleForSemanticInterception(call openai.ToolCall, binding *ToolBinding) bool {
+	if isWebResearchToolName(call.Function.Name) {
+		return false
+	}
 	if isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
 		return false
 	}
@@ -784,47 +1158,81 @@ func isCandidateEligibleForSemanticInterception(call openai.ToolCall, binding *T
 	return IsReadOnlyTool(call.Function.Name)
 }
 
-func hasSemanticInterceptableCandidate(candidates []openai.ToolCall, binding *ToolBinding) bool {
-	for _, call := range candidates {
-		if isCandidateEligibleForSemanticInterception(call, binding) {
-			return true
-		}
+func semanticTriggerPriority(trigger string) int {
+	switch trigger {
+	case "target_revisit":
+		return 3
+	case "repeated_observation":
+		return 2
+	case "recent_failure":
+		return 1
+	default:
+		return 0
 	}
-	return false
 }
 
-func semanticLoopGuardProbeTrigger(run *FSMRun, history []FSMStep, candidates []openai.ToolCall, heuristic LoopVerdict, evidence loopHistoryEvidence, cfg SystemOneControlConfig, binding *ToolBinding) string {
+func semanticCandidateTrigger(call openai.ToolCall, ledger loopProgressLedger) (string, bool) {
+	for _, key := range loopExactSemanticTargetKeys(call.Function.Name, call.Function.Arguments) {
+		if ledger.opTargets[key] {
+			return "target_revisit", true
+		}
+	}
+	opKeys := loopOperationKeys(call.Function.Name, call.Function.Arguments)
+	for _, key := range opKeys {
+		if ledger.repeatedObsKeys[key] {
+			return "repeated_observation", true
+		}
+	}
+	if ledger.trailingFamilyFailures >= 2 && loopToolFamily(call.Function.Name) == ledger.trailingFailureFamily {
+		for _, key := range opKeys {
+			if ledger.trailingFailedOpKeys[key] {
+				return "recent_failure", true
+			}
+		}
+		return "recent_failure", false
+	}
+	return "", false
+}
+
+func semanticCandidateEvidence(run *FSMRun, history []FSMStep, candidates []openai.ToolCall, heuristic LoopVerdict, evidence loopHistoryEvidence, cfg SystemOneControlConfig, binding *ToolBinding) (string, map[int]bool) {
 	if heuristic.Action != LoopActionNone || len(evidence.notices) > 0 {
-		return "executed_stall"
+		return "executed_stall", nil
 	}
 	if cfg.LoopGuardProbeAlways {
-		return "forced"
+		return "forced", nil
 	}
 	mode := strings.ToLower(strings.TrimSpace(cfg.LoopGuardMode))
 	if cfg.LoopGuardStallThreshold < 0 || allCandidatesStateMutating(candidates) || inSemanticStallCooldown(run, history) {
-		return ""
-	}
-	if mode == "enforce" && !hasSemanticInterceptableCandidate(candidates, binding) {
-		return ""
+		return "", nil
 	}
 	ledger := buildLoopProgressLedger(history)
 	if ledger.stepsSinceEdit < loopGuardSemanticMinStepsSinceEdit {
-		return ""
+		return "", nil
 	}
-	for _, call := range candidates {
-		for _, key := range loopTargetKeys(call.Function.Name, call.Function.Arguments) {
-			if ledger.targets[key] {
-				return "target_revisit"
-			}
+	blockingImplicated := make(map[int]bool)
+	bestTrigger := ""
+	for i, call := range candidates {
+		if isStateMutatingStep(FSMStep{ToolName: call.Function.Name, ArgsJSON: call.Function.Arguments, Status: StepStatusCompleted}) {
+			continue
+		}
+		if mode == "enforce" && !isCandidateEligibleForSemanticInterception(call, binding) && !isWebResearchToolName(call.Function.Name) {
+			continue
+		}
+		candTrigger, blocking := semanticCandidateTrigger(call, ledger)
+		if candTrigger == "" {
+			continue
+		}
+		if blocking {
+			blockingImplicated[i] = true
+		}
+		if semanticTriggerPriority(candTrigger) > semanticTriggerPriority(bestTrigger) {
+			bestTrigger = candTrigger
 		}
 	}
-	if ledger.repeatedObservation {
-		return "repeated_observation"
+	if bestTrigger == "" {
+		return "", nil
 	}
-	if ledger.consecutiveFailures >= 2 {
-		return "recent_failure"
-	}
-	return ""
+	return bestTrigger, blockingImplicated
 }
 
 func resolveEffectiveLoopStallThreshold(entry *llm.DecisionResultEntry, configuredThreshold float64) (float64, bool) {
@@ -877,8 +1285,9 @@ func EvaluateLoopGuardWithBinding(
 	}
 
 	var trigger string
+	var blockingImplicated map[int]bool
 	if isSemanticMode {
-		trigger = semanticLoopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg, binding)
+		trigger, blockingImplicated = semanticCandidateEvidence(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg, binding)
 	} else {
 		trigger = loopGuardProbeTrigger(run, history, candidateCalls, heuristicVerdict, evidence, s1Cfg)
 	}
@@ -994,13 +1403,16 @@ func EvaluateLoopGuardWithBinding(
 			if !isCandidateEligibleForSemanticInterception(call, binding) {
 				continue
 			}
+			if !s1Cfg.LoopGuardProbeAlways && !blockingImplicated[index] {
+				continue
+			}
 			notices[index] = FormatSemanticStallNotice(call.Function.Name, pStall, threshold)
 		}
 		if len(notices) == 0 {
 			telemetry.AppliedAction = string(LoopActionWarn)
 			return LoopVerdict{
 				Action:         LoopActionWarn,
-				Reason:         fmt.Sprintf("bob-s1 semantic stall downgraded to advisory for state-mutating batch (p_stall=%.4f >= %.4f)", pStall, threshold),
+				Reason:         fmt.Sprintf("bob-s1 semantic stall downgraded to advisory for non-interceptable batch (p_stall=%.4f >= %.4f)", pStall, threshold),
 				AdvisoryNotice: FormatSemanticStallAdvisory(pStall, threshold),
 			}, telemetry, nil
 		}

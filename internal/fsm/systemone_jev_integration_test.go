@@ -395,7 +395,7 @@ func TestJevSystemOneLoopGuard_Integration(t *testing.T) {
 		{ID: "s2", RunID: run.ID, Iteration: 2, ToolName: "run_command", ArgsJSON: `{"command":"grep bar b.go"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nno match 2"},
 		{ID: "s3", RunID: run.ID, Iteration: 3, ToolName: "run_command", ArgsJSON: `{"command":"grep baz c.go"}`, Status: StepStatusCompleted, ResultJSON: "Exit Code: 1\nno match 3"},
 	}
-	candidateRead := []openai.ToolCall{{ID: "tc_rd", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux d.go"}`}}}
+	candidateRead := []openai.ToolCall{{ID: "tc_rd", Type: openai.ToolTypeFunction, Function: openai.FunctionCall{Name: "run_command", Arguments: `{"command":"grep qux c.go"}`}}}
 
 	var mu sync.Mutex
 	var lgChoice string
