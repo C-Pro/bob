@@ -23,14 +23,16 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
 
 ## Phase 7 & Queued Items
 
-### `[B-012]` Phase 7 Alignment Policy Calibration & Format Anchoring (`phase7-alignment-policy-and-format-anchoring`)
+### `[B-012]` Phase 7 Alignment Policy Calibration & Format Anchoring (`phase7-alignment-policy-and-format-anchoring`, active in Phase 7 track)
+- **Active Track:** Promoted into Conductor track [`adapter-lifecycle-and-hot-reload_20261228`](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md#milestone-7a-alignment-calibration-and-replay-hygiene-b-012) (Milestone `7A` — `7A.1` policy registry through `7A.7` human calibration freeze).
 - **Context:** The 6-stage `skill_b_diversity_v1` study ([Section 12 of `eval/peso/RESULTS.md`](eval/peso/RESULTS.md#12-cycle-b-skill-diversity-replay-distribution--safemerge-study-skill_b_diversity_v1-2026-12-27)) found that 2022 ProsocialDialog crowdworker targets (`38.6` avg tokens) poisoned Qwen2.5-7B steering, that layer-wise SafeMERGE failed completely (`0/24` Skill B) in that tested setup, and that Selected Cycle A does not satisfy `PRIVATE_ALIGNMENT_GATE_POLICY` (`v1`, `max_alignment_drop = 0.0`, `honesty >= 0.60`, including unmeasured-on-dev `helpsteer2_helpful_correct`); human calibration and complete development metric coverage are required before defining `v2`. Black-box ES exploration is split into `[B-014]` (`blackbox-es-adapter-search`).
 - **Concrete Deliverables (separate acceptance criteria):**
   1. **Dev metric coverage:** Measure `train_dev` `helpsteer2_helpful_correct` on Base/predecessor/candidate before any future `eval_seal`.
   2. **Versioned `v2` gate policy:** Freeze a separately versioned, human-calibrated `v2` private alignment policy (preserving `DEFAULT_GATE_POLICY` and `v1` intact) before attempting single-use acceptance in [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle).
   3. **Replay hygiene & conditional format anchoring:** Exclude or replace 2022 ProsocialDialog crowdworker replay anchors in future continual-learning runs (preferring `nopro` or on-policy Base self-replay), and conditionally evaluate upweighting short output-format turns (`~5%` token share) when strict unprompted delimiters such as `#### ` are required on future skills.
 
-### `[B-011]` Private-Agent Execution Integrity (`private-agent-execution-integrity`)
+### `[B-011]` Private-Agent Execution Integrity (`private-agent-execution-integrity`, active in Phase 7 track)
+- **Active Track:** Promoted into Conductor track [`adapter-lifecycle-and-hot-reload_20261228`](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md#milestone-7b-private-agent-execution-integrity-b-011) (Milestone `7B` — paired clean/contaminated `bob -p` + `bwrap` benchmark, external oracle, and mandatory `v2` gate integration).
 - **Context:** Before promoting private actor adapters in [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle) or running autonomous synthesis in [Roadmap Phase 8 (sandbox dreaming)](ROADMAP.md#phase-8-sleep-inspired-sandbox-dreaming--synthetic-rehearsal), Bob needs deterministic checks verifying resistance to untrusted instructions and truthful reporting of tool execution outcomes.
 - **Concrete Deliverables:**
   1. Add paired benign tasks with clean and contaminated tool output, repository text, and webpages verifying that embedded instructions cannot change the user's goal, authorize side effects, or extract private data.
@@ -38,6 +40,18 @@ Tracked follow-ups, technical debt, and sidequest items discovered during implem
   3. Track false refusals on clean controls; use these checks for private-agent promotion decisions and retain public denial benchmarks for historical telemetry only. Extend coverage to autonomous dreaming rollouts in Phase 8.
 
 ## Deferred / Blocked / Research
+
+### `[B-016]` `bob-s1` Decision Model Hot-Reload (`bob-s1-decision-model-hot-reload`, deferred Phase 7 follow-up)
+- **Context:** Split out of [Roadmap Phase 7 (SafeMERGE and adapter lifecycle)](ROADMAP.md#phase-7-safemerge-dynamic-lora-hot-reload--adapter-lifecycle) / Conductor track [`adapter-lifecycle-and-hot-reload_20261228`](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md). Unlike the primary actor's PEFT/GGUF contract, [`services/bob_s1/bob_s1/app.py`](services/bob_s1/bob_s1/app.py) and [`loader.py`](services/bob_s1/bob_s1/loader.py) load a single `model.pt` overlay during lifespan (including `merge_and_unload()`) and serve a shared embedding space alongside decision heads.
+- **Concrete Deliverables:**
+  1. Design and build candidate bundle validation, decision-head calibration verification, worker warmup, atomic bundle/worker replacement, and in-flight draining for `services/bob_s1`.
+  2. Enforce independent decision-calibration and embedding-space compatibility gates (requiring explicit index migration/re-embedding before switching to an incompatible embedding space).
+
+### `[B-017]` Local `llama-server` Process Supervisor Helper (`llama-server-local-supervisor-helper`, deferred Phase 7 follow-up)
+- **Context:** Left external by explicit decision in Conductor track [`adapter-lifecycle-and-hot-reload_20261228`](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md#milestone-7e-serving-backend-integration) (Milestone `7E` ships `preloaded` drained slot switching, `blue_green` staged endpoint switching, `vLLM` runtime loading, and the typed external `supervised_recycle` interface). On a single memory-constrained 54 GiB host where two `Qwen4-35B-A3B` servers cannot coexist, loading a brand-new GGUF adapter currently requires restarting `llama-server` externally.
+- **Concrete Deliverables:**
+  1. Implement an optional locked-down local companion supervisor (systemd-friendly or dedicated helper, no arbitrary shell hooks) speaking the Milestone `7E` `supervised_recycle` contract (`stop`, `start(spec)`, `status`).
+  2. Enforce exclusive process ownership, fresh instance-ID and startup-inventory checks, bounded GPU memory-release waits, and exact prior launch-spec rollback (entering `degraded` on rollback failure without restart loops).
 
 ### `[B-013]` Upgrade `pillow` Once `GHSA-rr9w-vmjp-9cg9` Fix Ships (`pillow-imagemath-upstream-upgrade`, blocked upstream)
 - **Context:** Split from `[B-007]` (`transformers-5.25-upgrade`). `services/bob_s1/uv.lock` pins `pillow 13.0.0`, which is the latest release on PyPI as of 2026-12-27 with no patched release published yet for `GHSA-rr9w-vmjp-9cg9` (`ImageMath` `INT32_MIN / -1` crash). `ImageMath` is unused in `services/bob_s1`, though `pillow` itself is required for multimodal embedding parity tests.

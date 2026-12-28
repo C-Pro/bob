@@ -1,0 +1,8 @@
+{
+  "track_id": "adapter-lifecycle-and-hot-reload_20261228",
+  "type": "feature",
+  "status": "in_progress",
+  "created_at": "2026-12-28T13:45:00Z",
+  "updated_at": "2026-12-28T13:45:00Z",
+  "description": "Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle): versioned human-calibrated v2 private alignment policy ([B-012] phase7-alignment-policy-and-format-anchoring), paired clean/contaminated private-agent execution integrity ([B-011] private-agent-execution-integrity), mirrored Python/Go immutable bundle verification and host-local SQLite lifecycle registry, atomic *llm.Router switching with run-level pinning and Unix-socket operator IPC, and capability-based llama-server/vLLM serving integration. Defers bob-s1 decision-model hot-reload ([B-016] bob-s1-decision-model-hot-reload) and optional local llama-server supervisor helper ([B-017] llama-server-local-supervisor-helper) as separate Phase 7 follow-ups."
+}

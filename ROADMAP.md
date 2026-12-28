@@ -545,9 +545,11 @@ update norms, fixed-prefix drift, tool-call validity, repetition, and retention
 
 ## Phase 7: SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
-Automate the verification, safety recovery, and deployment of trained LoRA
-adapters (for both the Phase 4 decision model and Phase 5 actor model) without
-mutating the base models or restarting the `bob` daemon.
+> **Active Implementation Track:** Planned in Conductor track [`adapter-lifecycle-and-hot-reload_20261228`](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md) ([plan](conductor/tracks/adapter-lifecycle-and-hot-reload_20261228/plan.md)). Phase 7 core covers local **actor** adapter verification, versioned promotion gates, and reversible serving hot-reload (Milestones `7A`–`7E`) plus an independent scientific qualification track (`7F`). Phase 4 `bob-s1` decision-model hot-reload is tracked separately as **`[B-016]` (`bob-s1-decision-model-hot-reload`)** and an optional built-in local `llama-server` process supervisor helper is tracked separately as **`[B-017]` (`llama-server-local-supervisor-helper`)** in [`BACKLOG.md`](BACKLOG.md).
+
+Automate the verification, safety recovery, and deployment of trained local actor LoRA
+adapters (Phase 5 actor model) without mutating the base models or restarting the `bob`
+daemon.
 
 ### 7.1 Versioned Promotion Gates, Execution Integrity & Experimental Recovery
 
@@ -580,29 +582,61 @@ intact) paired with **`[B-011]` (`private-agent-execution-integrity`)** checks.
   acceptance. A failed sealed run stays closed. Evaluate any new candidate on a
   fresh disjoint cohort and keep the long-term holdout outside tuning.
 
-### 7.2 Dynamic LoRA Hot-Reloading
+### 7.2 Dynamic LoRA Hot-Reloading & Backend Capabilities
 
 - Verify the Phase 6 (offline PESO) immutable `adapter_manifest.v1.json` and
-  detached `.sha256` before loading. The manifest includes
-  both PEFT weights for recovery/merging and converted GGUF artifacts verified by
-  the offline gatekeeper. Keep foundation models immutable and maintain
-  deployment status, active-slot assignments, and rollback pointers in a separate
-  mutable lifecycle registry. A one-command rollback restores the verified
-  `lora_fast_prev` slot and its routing pointer without editing either seal.
-- Never overwrite the last known-good adapter (`lora_fast_prev`).
-- On gatekeeper `PASS`, mount the verified GGUF adapter via `/v1/load_lora_adapter`
-  (or preconfigured serving path) and atomically switch the active adapter in
-  `internal/llm` without restarting the running agent service.
+  detached `.sha256` with full semantic report cross-checks in both Python and
+  Go (`VerifyBundle` separated from `CheckPromotionEligibility`), staging
+  verified bytes into a daemon-owned content-addressed store without rewriting
+  sealed manifests. Keep foundation models immutable and maintain deployment
+  status, logical active/previous pointers (`lora_fast_active` /
+  `lora_fast_prev`), and durable operation journals in a separate host-local
+  SQLite lifecycle registry (`<data_dir>/adapters/registry.db`), isolated from
+  S3 chat DB backup/restore. A one-command rollback restores the verified
+  `lora_fast_prev` deployment pointer without editing either seal.
+- Never overwrite the last known-good adapter (`lora_fast_prev`) during
+  candidate preparation; represent the verified bare base explicitly so the
+  first promotion has a valid rollback target.
+- Distinguish **Bob daemon availability**, **primary inference availability**,
+  and **run-level weight consistency** across actual serving backend
+  capabilities (never assuming `/v1/load_lora_adapter` for GGUF):
+  - **`llama-server` (`preloaded`):** Discover preloaded `--lora` slots via
+    `GET /lora-adapters` and apply the full scale vector via
+    `POST /lora-adapters` behind a drained admission barrier (bounded
+    primary-inference pause, zero Bob daemon restart).
+  - **`llama-server` (`blue_green`):** Verify a staged second server endpoint
+    and atomically swap `PrimaryBinding` on `*llm.Router` (continuous admission
+    when host memory fits two instances).
+  - **`llama-server` (`supervised_recycle` contract):** Typed external
+    supervisor interface with drain-before-stop and exact prior launch-spec
+    rollback for single-host memory-constrained new-GGUF loads (process
+    supervision stays external; optional local helper deferred to **`[B-017]`
+    `llama-server-local-supervisor-helper`**).
+  - **`vLLM` (`peft_runtime`):** Load verified PEFT directories via
+    `POST /v1/load_lora_adapter` under immutable digest-derived unique model
+    names with per-request routing (requires separate vLLM compatibility
+    evidence; GGUF parity alone does not certify vLLM).
+- Expose promotion, verification, status, history, and rollback strictly via an
+  owner-only local Unix-socket operator interface (`$XDG_RUNTIME_DIR/bob/adapters.sock`
+  with `SO_PEERCRED` check and `bob adapters ...` CLI)—never through Besedka
+  chat messages, LLM tools, or `bob -p`.
 
 ### Acceptance Criteria
 
-- Candidate adapters pass the versioned promotion gate (`v2` private alignment
-  policy `[B-012]` `phase7-alignment-policy-and-format-anchoring` + `[B-011]`
-  `private-agent-execution-integrity` checks + technical parity) or are rejected
-  before reaching production; any experimental recovery candidate must pass the
-  same frozen gates on a fresh disjoint cohort.
-- Promoted adapters hot-reload into the local inference server with zero downtime
-  and one-command rollback to `lora_fast_prev`.
+- Verified, reversible local actor deployment works without restarting the Bob
+  daemon: continuous admission on backends supporting isolated concurrent
+  bindings (`blue_green` `llama-server`, `vLLM`), explicitly drained switching
+  on global-scale backends (`preloaded` `llama-server`), and fail-closed
+  rejection of unsupported, unverified, or ineligible (`PENDING` / `FAIL` /
+  `INCONCLUSIVE` / single-cycle / non-`v2`) bundles.
+- Promotion gates enforce the frozen `v2` private alignment policy (`[B-012]`
+  `phase7-alignment-policy-and-format-anchoring`) plus `[B-011]`
+  (`private-agent-execution-integrity`) and technical parity, with scientific
+  candidate acceptance (Track Milestone `7F`) and `bob-s1` decision-model
+  hot-reload (`[B-016]` `bob-s1-decision-model-hot-reload`) tracked under
+  separate completion criteria.
+- One-command rollback restores the last known-good `lora_fast_prev` binding
+  via the same journaled, generation-checked state machine.
 
 ---
 

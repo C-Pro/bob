@@ -49,5 +49,7 @@
 
 ---
 
+- [~] **Track: Roadmap Phase 7 — Versioned Promotion Gates, Dynamic LoRA Hot-Reload & Adapter Lifecycle** (`adapter-lifecycle-and-hot-reload_20261228`)
+*Link: [./tracks/adapter-lifecycle-and-hot-reload_20261228/](./tracks/adapter-lifecycle-and-hot-reload_20261228/) | [Spec](./tracks/adapter-lifecycle-and-hot-reload_20261228/spec.md) | [Plan](./tracks/adapter-lifecycle-and-hot-reload_20261228/plan.md) (Milestones `7A` `[B-012]` alignment calibration, `7B` `[B-011]` execution integrity, `7C` immutable verifier & SQLite registry, `7D` atomic router & Unix-socket IPC, `7E` `llama-server`/`vLLM` backends with external `supervised_recycle` contract, and independent `7F` candidate qualification; `bob-s1` hot-reload `[B-016]` and local `llama-server` supervisor helper `[B-017]` deferred as follow-ups)*
 - [~] **Track: Phase 4 — Unified 0.8B Multimodal Decision & Embedding Model (`bob-s1`, dev codename `Jev`)**
 *Link: [./tracks/jev-multimodal-decision-embedder_20261114/](./tracks/jev-multimodal-decision-embedder_20261114/) (Steps 1–2 complete; Steps 3–5 shipped in `bob-s1-go-integration_20261119`; Step 6 `llama.cpp` fork deferred per `bob-s1-go-integration_20261119/spec.md`)*
