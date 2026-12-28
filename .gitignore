@@ -44,6 +44,8 @@ eval/peso/checkpoints/
 eval/peso/**/*.pt
 eval/peso/**/*.safetensors
 eval/peso/**/*.gguf
+!eval/peso/tests/fixtures/adapter_parity_v1/**/*.safetensors
+!eval/peso/tests/fixtures/adapter_parity_v1/**/*.gguf
 !eval/peso/data/
 !eval/peso/data/*.v1.json
 !eval/peso/data/*.v2.json

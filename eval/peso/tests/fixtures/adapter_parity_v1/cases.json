@@ -1,0 +1,259 @@
+{
+  "cases": [
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "9490e2f2475e3d1831b84e3a4a22b0d2779f2bd7c72bf2c2889dfd9b9ecb08e4",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": true,
+      "expected_verify_ok": true,
+      "manifest_path": "valid_v2_continual_pass/adapter_manifest.json",
+      "name": "valid_v2_continual_pass",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": "valid_v2_parent_relpath_report",
+      "expected_manifest_sha256": "2667bcff5b27a8a811d742ecbd48495cca8517f0c2429f80941fdada3d54a409",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": true,
+      "expected_verify_ok": true,
+      "manifest_path": "valid_v2_parent_relpath_report/bundle/adapter_manifest.json",
+      "name": "valid_v2_parent_relpath_report_ok",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "2667bcff5b27a8a811d742ecbd48495cca8517f0c2429f80941fdada3d54a409",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "valid_v2_parent_relpath_report/bundle/adapter_manifest.json",
+      "name": "valid_v2_parent_relpath_report_default_denied",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "c719bf7e36392174726ee11283f0f3faf3d937ad604065bde8a87deba399c2f4",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "sealed_fail_v1/adapter_manifest.json",
+      "name": "sealed_fail_v1",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "d3e7b268fbcb3643ea959e11a36b918b4e2eb346b4167c851fb0e001dcd9da25",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "sealed_fail_v2/adapter_manifest.json",
+      "name": "sealed_fail_v2",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "d0a2add7ec03dfe740c2fc6468bb9d1ca26d33b62d47ec98b2a676ed159ae201",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "sealed_inconclusive_v2/adapter_manifest.json",
+      "name": "sealed_inconclusive_v2",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "54437d39fe82dec9e23e9fef74059c65d13db44cf4fba710cefc61e8c63c298a",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "single_cycle_pass_v2/adapter_manifest.json",
+      "name": "single_cycle_pass_v2",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "9490e2f2475e3d1831b84e3a4a22b0d2779f2bd7c72bf2c2889dfd9b9ecb08e4",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "tampered_gguf_artifact/adapter_manifest.json",
+      "name": "tampered_gguf_artifact",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "9490e2f2475e3d1831b84e3a4a22b0d2779f2bd7c72bf2c2889dfd9b9ecb08e4",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "tampered_manifest_sha256/adapter_manifest.json",
+      "name": "tampered_manifest_sha256",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": "report_path_escape",
+      "expected_manifest_sha256": "2862f436616dcc86715c3a531c7007c368efbc0f8c16d92e5d904968ab141fc8",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "report_path_escape/adapter_manifest.json",
+      "name": "report_path_escape",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "b7b1ff60cb059dee9a701d951fce9f29142870adb1333bcd3f3127cc0637f73d",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "duplicate_json_key_manifest/adapter_manifest.json",
+      "name": "duplicate_json_key_manifest",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "a8a51552b5b79486bafbb4555eadbd62b2f458d0c36bc61ae2c8a5c102fbc53f",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "duplicate_json_key_report/adapter_manifest.json",
+      "name": "duplicate_json_key_report",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "f7271c5d11c070229e9eb7e70eedcf43b8574c66acf9b7e86adeca58371ac4d2",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "non_finite_json_number/adapter_manifest.json",
+      "name": "non_finite_json_number",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "6a9eedfa1e346dad7a379641cbe31fc47789e398eff9e6014955afaa501b619c",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "policy_digest_mismatch/adapter_manifest.json",
+      "name": "policy_digest_mismatch",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "f56d14ce05138ec2ec1d0d0203cb54ba6151833212a9849fee1530bbd27e37fa",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "missing_b011_execution_integrity/adapter_manifest.json",
+      "name": "missing_b011_execution_integrity",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "wrong_expected_manifest_sha256/adapter_manifest.json",
+      "name": "wrong_expected_manifest_sha256",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "9490e2f2475e3d1831b84e3a4a22b0d2779f2bd7c72bf2c2889dfd9b9ecb08e4",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": true,
+      "manifest_path": "vllm_target_mismatch_gguf_only/adapter_manifest.json",
+      "name": "vllm_target_mismatch_gguf_only",
+      "target": {
+        "backend": "vllm",
+        "hf_model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "hf_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runtime_build": "vllm-0.8.0-test"
+      }
+    },
+    {
+      "containment_root": null,
+      "expected_manifest_sha256": "df6e5fd688380ab451d5d2d4c2cdce6205be49a019afc105214496e2b2210666",
+      "expected_prod_eligible": false,
+      "expected_test_eligible": false,
+      "expected_verify_ok": false,
+      "manifest_path": "circular_self_digest_in_report/adapter_manifest.json",
+      "name": "circular_self_digest_in_report",
+      "target": {
+        "backend": "llama-server",
+        "runtime_build": "llama-server-b13146-test",
+        "serving_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ],
+  "schema_version": "adapter-parity-fixtures-v1",
+  "test_v2_policy_digest": "2222222222222222222222222222222222222222222222222222222222222222"
+}

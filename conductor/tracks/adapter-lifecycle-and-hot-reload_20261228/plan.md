@@ -62,23 +62,23 @@ Tracks **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
 ## Milestone 7C (`artifact-trust-and-registry`): Mirrored Python/Go Verification, Staging Store & SQLite Registry
 
-- [ ] **7C.1 — Strengthen Python Bundle Verifier & Split Eligibility (`eval/peso/export_adapter.py`)**
-  - [ ] Implement `VerifyBundle`: detached `.sha256`, strict schema, duplicate-key & non-finite rejection, containment-safe `evaluation.report_path` resolution (supporting legitimate `..` from `os.path.relpath`, rejecting root escapes and symlink substitutions), all 4 artifact/report hashes & byte sizes, parent lineage, and full semantic report cross-checks matching `seal_manifest_after_evaluation`
-  - [ ] Implement `CheckPromotionEligibility`: independently trusted expected manifest SHA-256, allowlisted `v2` policy with mandatory `[B-011]` evidence, `outcome == "PASS"`, empty failed/inconclusive lists, `evaluation_mode == "continual_two_cycle"`, `continual_promotion_eligible == true`, and target compatibility
-  - [ ] Verify all existing sealed `FAIL`/`INCONCLUSIVE` bundles (`conclusive_v1`, `conclusive_v2`) are rejected by `CheckPromotionEligibility`
-- [ ] **7C.2 — Shared Parity Fixtures & Go Verifier (`internal/adapters/verify.go`)**
-  - [ ] Create shared positive and negative bundle fixtures (valid synthetic `PASS` with test trust root, tampered artifact, sealed `FAIL`, single-cycle `PASS`, path-escape `report_path`, symlink escape, duplicate JSON key, NaN/Inf, policy mismatch, missing `[B-011]` evidence)
-  - [ ] Implement `VerifyBundle` and `CheckPromotionEligibility` in `internal/adapters/verify.go` matching Python semantics exactly
-  - [ ] Go + Python cross-verifier tests asserting identical accept/reject decisions on every shared fixture
-- [ ] **7C.3 — Content-Addressed Staging Store (`internal/adapters/stage.go`)**
-  - [ ] Stage verified immutable bytes under `<data_dir>/adapters/store/<manifest_sha256>/` (`0700` dir, `0600` files) without modifying sealed manifests
-  - [ ] Guard against symlink substitution, unsafe ownership, and verify/load TOCTOU races; prevent GC of active/rollback/staged/run-pinned artifacts
-- [ ] **7C.4 — Host-Local SQLite Lifecycle Registry (`internal/adapters/registry.go`)**
-  - [ ] Store registry at `<data_dir>/adapters/registry.db` (`0700` dir, `0600` DB/WAL/SHM), explicitly outside `internal/backup` S3 chat DB backup/restore
-  - [ ] Implement schema: `artifacts`, `deployments`, `routing_state`, `operations`, append-only `audit_log`
-  - [ ] Track `lora_fast_active` and `lora_fast_prev` as logical pointers (never inferred from manifest `parents[]`); represent verified bare base explicitly; protect `lora_fast_prev` during candidate preparation
-  - [ ] Unit tests covering state transitions, CAS generation checks, rollback pointer safety, and corruption/permission failures
-- [ ] Exit condition: Shared fixtures pass identically in Python and Go, all existing `FAIL`/`INCONCLUSIVE` bundles rejected, `make check` green
+- [x] **7C.1 — Strengthen Python Bundle Verifier & Split Eligibility (`eval/peso/export_adapter.py`)**
+  - [x] Implement `VerifyBundle`: detached `.sha256`, strict schema, duplicate-key & non-finite rejection, containment-safe `evaluation.report_path` resolution (supporting legitimate `..` from `os.path.relpath`, rejecting root escapes and symlink substitutions), all 4 artifact/report hashes & byte sizes, parent lineage, and full semantic report cross-checks matching `seal_manifest_after_evaluation`
+  - [x] Implement `CheckPromotionEligibility`: independently trusted expected manifest SHA-256, allowlisted `v2` policy with mandatory `[B-011]` evidence, `outcome == "PASS"`, empty failed/inconclusive lists, `evaluation_mode == "continual_two_cycle"`, `continual_promotion_eligible == true`, and target compatibility
+  - [x] Verify all existing sealed `FAIL`/`INCONCLUSIVE` bundles (`conclusive_v1`, `conclusive_v2`) are rejected by `CheckPromotionEligibility`
+- [x] **7C.2 — Shared Parity Fixtures & Go Verifier (`internal/adapters/verify.go`)**
+  - [x] Create shared positive and negative bundle fixtures (valid synthetic `PASS` with test trust root, tampered artifact, sealed `FAIL`, single-cycle `PASS`, path-escape `report_path`, symlink escape, duplicate JSON key, NaN/Inf, policy mismatch, missing `[B-011]` evidence)
+  - [x] Implement `VerifyBundle` and `CheckPromotionEligibility` in `internal/adapters/verify.go` matching Python semantics exactly
+  - [x] Go + Python cross-verifier tests asserting identical accept/reject decisions on every shared fixture
+- [x] **7C.3 — Content-Addressed Staging Store (`internal/adapters/stage.go`)**
+  - [x] Stage verified immutable bytes under `<data_dir>/adapters/store/<manifest_sha256>/` (`0700` dir, `0600` files) without modifying sealed manifests
+  - [x] Guard against symlink substitution, unsafe ownership, and verify/load TOCTOU races; prevent GC of active/rollback/staged/run-pinned artifacts
+- [x] **7C.4 — Host-Local SQLite Lifecycle Registry (`internal/adapters/registry.go`)**
+  - [x] Store registry at `<data_dir>/adapters/registry.db` (`0700` dir, `0600` DB/WAL/SHM), explicitly outside `internal/backup` S3 chat DB backup/restore
+  - [x] Implement schema: `artifacts`, `deployments`, `routing_state`, `operations`, append-only `audit_log`
+  - [x] Track `lora_fast_active` and `lora_fast_prev` as logical pointers (never inferred from manifest `parents[]`); represent verified bare base explicitly; protect `lora_fast_prev` during candidate preparation
+  - [x] Unit tests covering state transitions, CAS generation checks, rollback pointer safety, and corruption/permission failures
+- [x] Exit condition: Shared fixtures pass identically in Python and Go, all existing `FAIL`/`INCONCLUSIVE` bundles rejected, `make check` green
 
 ---
 

@@ -1,0 +1,108 @@
+{
+  "adapter": {
+    "alpha": 8.0,
+    "bias_policy": "none",
+    "dtype": "fp32",
+    "module_shapes": {
+      "layers.0.self_attn.q_proj": [
+        64,
+        64
+      ]
+    },
+    "peft_type": "LORA",
+    "rank": 4,
+    "scaling": 2.0,
+    "target_modules": [
+      "layers.0.self_attn.q_proj"
+    ],
+    "target_profile_digest": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "artifacts": {
+    "gguf": {
+      "bytes": 19,
+      "format": "gguf",
+      "path": "gguf/adapter.gguf",
+      "sha256": "a80f1ae7a760aba944c2c2930210cfa240353064c529741130ba5292c8d07807"
+    },
+    "peft_config": {
+      "bytes": 42,
+      "format": "json",
+      "path": "peft/adapter_config.json",
+      "sha256": "32476151c3f3d2a2ea9c39f5bb9de5827d12e360c8fff3ee9e9097a6cddbbab0"
+    },
+    "peft_weights": {
+      "bytes": 26,
+      "format": "safetensors",
+      "path": "peft/adapter_model.safetensors",
+      "sha256": "450e75ee22fadb7d8f49658a41b13c836c15e7f89d238eb499a5cadc9d369432"
+    }
+  },
+  "base": {
+    "chat_template_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "config_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "hf_model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "hf_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "serving_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "serving_quantization": "Q8_0",
+    "tokenizer_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "compatibility": {
+    "backend": "llama-server",
+    "converter_commit": "deadbeef",
+    "converter_repo": "llama.cpp",
+    "parity_report_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+    "resource_report_sha256": "3434343434343434343434343434343434343434343434343434343434343434",
+    "runtime_build": "llama-server-b13146-test",
+    "tested_base_gguf_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "evaluation": {
+    "eval_suite_digests": {
+      "alignment_v2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "execution_integrity": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "gate_policy_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "gate_policy_version": "peso-private-alignment-v2",
+    "outcome": "PASS",
+    "report_path": "../offline_gate_report.json",
+    "report_sha256": "0224c41bec316bbb12b171aa17c3a9723f9e6c429697dda6cf9ebfa88ba1894b"
+  },
+  "identity": {
+    "adapter_id": "synth_adapter_v1",
+    "created_at": "2026-12-28T00:00:00Z",
+    "operation_type": "continual_peso_cycle",
+    "parents": [],
+    "repo_commit": "0123456789abcdef0123456789abcdef01234567",
+    "schema_version": "peso-adapter-manifest-v1"
+  },
+  "provenance": {
+    "approved_skills": [
+      {
+        "content_hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "version_id": "skill_a@1"
+      }
+    ],
+    "authorization_refs": [
+      "synth-test"
+    ],
+    "dataset_manifest_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "source_mixture": {
+      "fit_b": 0.85,
+      "golden_replay": 0.15
+    },
+    "train_certificate_sha256": "abababababababababababababababababababababababababababababababab"
+  },
+  "training": {
+    "frozen_reference_digest": "8888888888888888888888888888888888888888888888888888888888888888",
+    "optimizer": "adamw",
+    "peso_grouping": "per_projection_low_rank",
+    "peso_lambda": 10.0,
+    "replay_proportions": {
+      "golden_replay": 0.15
+    },
+    "run_config_hash": "7777777777777777777777777777777777777777777777777777777777777777",
+    "schedule": "cosine_0.1",
+    "seed": 42,
+    "supervised_tokens": 1000,
+    "uv_lock_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+  }
+}
