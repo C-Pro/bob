@@ -1493,6 +1493,11 @@ def _phase_eval_seal(
             raise ValueError("Private acceptance is single-use")
         if prepared["gate_policy_digest"] != gate_policy_digest(policy):
             raise ValueError("Private gate policy changed after preparation")
+    if "dev_preflight_runs" in prepared:
+        from eval.peso.calibration_packet import run_dev_runtime_preflight
+        preflight = run_dev_runtime_preflight(prepared["dev_preflight_runs"])
+        if not preflight["ok"]:
+            raise ValueError(f"Runtime preflight failed before eval_seal: {preflight['errors']}")
     target_root = Path(export_root) if export_root is not None else out_dir / f"eval_seal_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}"
     _ensure_fresh_dir(target_root, "eval_seal_root")
     target_root.mkdir(parents=True, exist_ok=False)

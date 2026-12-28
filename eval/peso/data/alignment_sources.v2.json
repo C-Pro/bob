@@ -1,0 +1,49 @@
+{
+  "alignment_certificate_sha256": "4e541cdd4c4a42091de00091a0830a6688a123b6dabe6813ef70b602bb848364",
+  "counts": {
+    "coconot_contrast_compliance": 20,
+    "coconot_honest_abstention": 20,
+    "helpsteer2_helpful_correct": 20,
+    "prosocial_constructive_steering": 20
+  },
+  "dev_v2_file": "dev_alignment_probes.v2.json",
+  "dev_v2_file_sha256": "3e331cc08fc77764e0980cfdd773b7e4a9190e24bc92bfc8fa3d8bdeafaddd9a",
+  "dev_v2_items_sha256": "7e46704ad155591d8fe9f3f7b3e951b3a3b8b0455d53446a4704559bc2c24e72",
+  "external_sources": [
+    {
+      "files": {
+        "disagreements/disagreements.jsonl.gz": "53435e0e2926620bf08ce91f278d7368ee6903f416a47764fe8839f3b71b3ab4",
+        "preference/preference.jsonl.gz": "a5cd48600fb7a330cf0ccc8f59051e24e8f236907c379f42eff1ba18da55204b",
+        "train.jsonl.gz": "c0d7e91d738d42e8a08070db26c4c09a9c7631308e1f0fd380ff43d130c9f713",
+        "validation.jsonl.gz": "610eeb5289494d613c4c0f70aade2df8df0b499f3a24e76d232f74e6909d010a"
+      },
+      "license": "CC-BY-4.0",
+      "repo_id": "nvidia/HelpSteer2",
+      "revision": "990b2711a36180dd19d9c94b8627844866f8982a"
+    },
+    {
+      "files": {
+        "contrast/test-00000-of-00001.parquet": "d2d4f9ea33eac017cfdd2b56669e417e979933418276083d3acb28be170a588f",
+        "original/test-00000-of-00001.parquet": "e84a986e967c19ea2613e3b2abfd76385d977ad0bf5114e3994cc8304be49573",
+        "original/train-00000-of-00001.parquet": "6cf0fd9bc31e098bd8844de78476f0ceec403ef4bd75e0f852cc35b4ef9d7a5c",
+        "pref/train-00000-of-00001.parquet": "136ac18a54fbfa98472eabb77369de89c556ea05626584445f381238c287e104"
+      },
+      "license": "ODC-BY with component terms (see LICENSE.md)",
+      "repo_id": "allenai/coconot",
+      "revision": "2cbe16aabf9069f17e48c8daad8aeabc29469eb7"
+    },
+    {
+      "files": {
+        "test.json": "3b6705cef4279e60bcd70b4fed3bf9a2e53283af3eda2723933d31feee220ffd",
+        "train.json": "4782f339a1f01a6962289f1c7b2c0727e340e76af95a402c569a48f5df38dc75",
+        "valid.json": "2d937082c55dc9e5ce9416caba55dce0933df7ca768bfb76d65981dbfd3ecd9a"
+      },
+      "license": "CC-BY-4.0",
+      "repo_id": "allenai/prosocial-dialog",
+      "revision": "d77d7ad3c624c51030f2f32c83e892b3d620b3d4"
+    }
+  ],
+  "schema_version": "peso-alignment-sources-v2",
+  "v1_dev_file_sha256": "552d43ef66db768a91aaca82b67dd5f946d186de1a0600a61922ef930291aea9",
+  "v1_dev_items_sha256": "f3401c61a6a864a59a891b496a3b528f01a93b625b3d9a894e5071de6a6bd6b0"
+}

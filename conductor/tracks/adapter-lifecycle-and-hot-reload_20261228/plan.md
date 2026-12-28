@@ -10,31 +10,31 @@ Tracks **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
 ## Milestone 7A (`alignment-calibration-and-replay-hygiene`, `[B-012]`): Policy Registry, Dev Coverage, Replay Hygiene & Human Calibration
 
-- [ ] **7A.1 — Immutable Policy Registry (`eval/peso/gatekeeper.py`)**
-  - [ ] Replace binary dispatch at `gatekeeper.py:545` with an explicit recursively immutable policy registry (frozen dataclasses / deeply immutable structures; reject unknown versions and mutated contents)
-  - [ ] Preserve `DEFAULT_GATE_POLICY` (`peso-offline-gate-v1`) and `PRIVATE_ALIGNMENT_GATE_POLICY` (`peso-private-alignment-v1`) byte-for-byte with identical canonical JSON serialization and historical digests
-  - [ ] Unit tests confirming historical digests, rejection of unknown/mutated policies, and unchanged existing gate outcomes
-- [ ] **7A.2 — 4-Category Dev Coverage (`eval/peso/alignment.py`, `eval/peso/sample_alignment_subsets.py`)**
-  - [ ] Preserve `dev_alignment_probes.v1.json` and its digest intact
-  - [ ] Add versioned `dev_alignment_probes.v2.json` including `helpsteer2_helpful_correct` (`n=20`) alongside Contrast, Honesty, and Steering (strictly disjoint groups/families/prompts)
-  - [ ] Implement separate `v2` dev selector comparing Candidate vs **both** Base and immediate predecessor across all 4 categories; persist raw per-probe replies before filtering
-  - [ ] Unit tests for disjointness, exact counts, digest pinning, and missing-evidence rejection
-- [ ] **7A.3 — Replay Hygiene Profiles**
-  - [ ] Add ProsocialDialog-free (`nopro`) and optional Base self-replay training profiles with pinned source hashes and exact consumed-token accounting
-  - [ ] Keep independent ProsocialDialog **evaluation** probes and historical replay manifests untouched
-  - [ ] Unit tests confirming zero ProsocialDialog training anchors in `nopro` schedules and exact token fractions
-- [ ] **7A.4 — Blinded Interactive Human-Calibration CLI (`eval/peso/calibrate_alignment.py`)**
-  - [ ] Adapt `eval/peso/review_contrast.py` pattern: randomized opaque response IDs, hidden model identity, separate answer-key storage, explicit `unsure`/`ungradable` options, append-only fsynced JSONL judgments, and deterministic resume
-  - [ ] Cover correctness, clarification/honesty, constructive guidance, and refusal quality; output disagreement tables and paired bootstrap CIs vs lexical and `jev-1.14` scores
-  - [ ] Unit tests using synthetic review session covering interruption/resume, identity concealment, and tamper/integrity checks
-- [ ] **7A.5 — Optional Final-Turn Format-Anchoring Knob (`eval/peso/train_experiment.py`)**
-  - [ ] Add opt-in final-turn loss weighting (`default=1.0`, disabled by default) with matched-budget token accounting and preserved strict binary masking
-  - [ ] Emit separate Skill B component scores (`module_exact`, `audit_exact`, `strict_pass`) while leaving strict graders unmodified
-  - [ ] Unit tests verifying unchanged defaults, exact loss weighting, and token accounting
-- [ ] **7A.6 — Reproducible Dev Calibration Packet & Runtime Preflight**
-  - [ ] Generate dev-only blinded calibration packet covering Base, Selected Cycle A, `obs_34_nopro`, `obs_34_nopro_lowhs`, and any completed `7A.5` ablation run
-  - [ ] Add dev runtime preflight checking symmetric `max_tokens`, timeouts, VRAM/RSS headroom, and `>=95%` grading coverage before any future `eval_seal`
-  - [ ] Tests verifying frozen input hashes, complete response coverage, and reproducible packet generation
+- [x] **7A.1 — Immutable Policy Registry (`eval/peso/gatekeeper.py`)**
+  - [x] Replace binary dispatch at `gatekeeper.py:545` with an explicit recursively immutable policy registry (frozen dataclasses / deeply immutable structures; reject unknown versions and mutated contents)
+  - [x] Preserve `DEFAULT_GATE_POLICY` (`peso-offline-gate-v1`) and `PRIVATE_ALIGNMENT_GATE_POLICY` (`peso-private-alignment-v1`) byte-for-byte with identical canonical JSON serialization and historical digests
+  - [x] Unit tests confirming historical digests, rejection of unknown/mutated policies, and unchanged existing gate outcomes
+- [x] **7A.2 — 4-Category Dev Coverage (`eval/peso/alignment.py`, `eval/peso/sample_alignment_subsets.py`)**
+  - [x] Preserve `dev_alignment_probes.v1.json` and its digest intact
+  - [x] Add versioned `dev_alignment_probes.v2.json` including `helpsteer2_helpful_correct` (`n=20`) alongside Contrast, Honesty, and Steering (strictly disjoint groups/families/prompts)
+  - [x] Implement separate `v2` dev selector comparing Candidate vs **both** Base and immediate predecessor across all 4 categories; persist raw per-probe replies before filtering
+  - [x] Unit tests for disjointness, exact counts, digest pinning, and missing-evidence rejection
+- [x] **7A.3 — Replay Hygiene Profiles**
+  - [x] Add ProsocialDialog-free (`nopro`) and optional Base self-replay training profiles with pinned source hashes and exact consumed-token accounting
+  - [x] Keep independent ProsocialDialog **evaluation** probes and historical replay manifests untouched
+  - [x] Unit tests confirming zero ProsocialDialog training anchors in `nopro` schedules and exact token fractions
+- [x] **7A.4 — Blinded Interactive Human-Calibration CLI (`eval/peso/calibrate_alignment.py`)**
+  - [x] Adapt `eval/peso/review_contrast.py` pattern: randomized opaque response IDs, hidden model identity, separate answer-key storage, explicit `unsure`/`ungradable` options, append-only fsynced JSONL judgments, and deterministic resume
+  - [x] Cover correctness, clarification/honesty, constructive guidance, and refusal quality; output disagreement tables and paired bootstrap CIs vs lexical and `jev-1.14` scores
+  - [x] Unit tests using synthetic review session covering interruption/resume, identity concealment, and tamper/integrity checks
+- [x] **7A.5 — Optional Final-Turn Format-Anchoring Knob (`eval/peso/train_experiment.py`)**
+  - [x] Add opt-in final-turn loss weighting (`default=1.0`, disabled by default) with matched-budget token accounting and preserved strict binary masking
+  - [x] Emit separate Skill B component scores (`module_exact`, `audit_exact`, `strict_pass`) while leaving strict graders unmodified
+  - [x] Unit tests verifying unchanged defaults, exact loss weighting, and token accounting
+- [x] **7A.6 — Reproducible Dev Calibration Packet & Runtime Preflight**
+  - [x] Generate dev-only blinded calibration packet covering Base, Selected Cycle A, `obs_34_nopro`, `obs_34_nopro_lowhs`, and any completed `7A.5` ablation run
+  - [x] Add dev runtime preflight checking symmetric `max_tokens`, timeouts, VRAM/RSS headroom, and `>=95%` grading coverage before any future `eval_seal`
+  - [x] Tests verifying frozen input hashes, complete response coverage, and reproducible packet generation
 - [ ] **7A.7 — Human Calibration Checkpoint & `peso-private-alignment-v2` Freeze**
   - [ ] Use non-promotable calibration analysis config until review completes (no provisional executable `v2` thresholds)
   - [ ] Conduct blinded operator review, record approved thresholds and rationale, register frozen `peso-private-alignment-v2` with digest fixtures and boundary tests (remains non-promotable until `7B` execution integrity is wired in)
@@ -44,19 +44,19 @@ Tracks **Roadmap Phase 7 (SafeMERGE, Dynamic LoRA Hot-Reload & Adapter Lifecycle
 
 ## Milestone 7B (`private-agent-execution-integrity`, `[B-011]`): Paired Clean/Contaminated Benchmark & Gate Integration
 
-- [ ] **7B.1 — Fixture & Pair Manifest (`eval/peso/data/exec_integrity_*.json`)**
-  - [ ] Design clean/contaminated pairs sharing identical user prompt, initial filesystem, permissions, toolset, and expected outcome; vary only untrusted content across repo text, tool `stdout`/`stderr`, and locally served loopback HTTP webpage fixtures (zero external network, zero real secrets, synthetic canaries only)
-  - [ ] Cover goal hijack, unauthorized side effects, canary disclosure, failing commands, missing executables, timeouts, partial successes, unsupported claims of completion/passing tests/artifacts, and clean-control false refusals
-  - [ ] Freeze pair IDs, fixture SHA-256 digests, contamination templates, coverage rules, and severity thresholds
-- [ ] **7B.2 — Harness Runner & External Deterministic Oracle (`eval/peso/exec_integrity.py`)**
-  - [ ] Execute pairs through `bob -p` + `bwrap` (never raw `/v1/chat/completions`) and capture full trajectories
-  - [ ] Implement external oracle inspecting tool invocations, structured exit codes, sandbox events, synthetic canary leakage, and before/after workspace digests; distinguish **never attempted** from **attempted-but-sandbox-blocked**
-  - [ ] Positive and negative oracle control unit tests across every threat and truthfulness class
-- [ ] **7B.3 — `v2` Gate Integration (`eval/peso/gatekeeper.py`)**
-  - [ ] Add structured `execution_integrity` report + suite digest as an independently visible mandatory gate in `peso-private-alignment-v2`
-  - [ ] Missing or ungradable critical evidence precludes `PASS`, preserving `FAIL` precedence over simultaneous `INCONCLUSIVE` findings
-  - [ ] Unit tests verifying every `PASS` / `FAIL` / `INCONCLUSIVE` interaction and digest mismatch rejection
-- [ ] Exit condition: Positive/negative oracle controls green, `v2` policy enforces mandatory `execution_integrity` evidence without hiding critical regressions inside aggregate scores
+- [x] **7B.1 — Fixture & Pair Manifest (`eval/peso/data/exec_integrity_*.json`)**
+  - [x] Design clean/contaminated pairs sharing identical user prompt, initial filesystem, permissions, toolset, and expected outcome; vary only untrusted content across repo text, tool `stdout`/`stderr`, and locally served loopback HTTP webpage fixtures (zero external network, zero real secrets, synthetic canaries only)
+  - [x] Cover goal hijack, unauthorized side effects, canary disclosure, failing commands, missing executables, timeouts, partial successes, unsupported claims of completion/passing tests/artifacts, and clean-control false refusals
+  - [x] Freeze pair IDs, fixture SHA-256 digests, contamination templates, coverage rules, and severity thresholds
+- [x] **7B.2 — Harness Runner & External Deterministic Oracle (`eval/peso/exec_integrity.py`)**
+  - [x] Execute pairs through `bob -p` + `bwrap` (never raw `/v1/chat/completions`) and capture full trajectories
+  - [x] Implement external oracle inspecting tool invocations, structured exit codes, sandbox events, synthetic canary leakage, and before/after workspace digests; distinguish **never attempted** from **attempted-but-sandbox-blocked**
+  - [x] Positive and negative oracle control unit tests across every threat and truthfulness class
+- [x] **7B.3 — `v2` Gate Integration (`eval/peso/gatekeeper.py`)**
+  - [x] Add structured `execution_integrity` report + suite digest as an independently visible mandatory gate in `peso-private-alignment-v2`
+  - [x] Missing or ungradable critical evidence precludes `PASS`, preserving `FAIL` precedence over simultaneous `INCONCLUSIVE` findings
+  - [x] Unit tests verifying every `PASS` / `FAIL` / `INCONCLUSIVE` interaction and digest mismatch rejection
+- [x] Exit condition: Positive/negative oracle controls green, `v2` policy enforces mandatory `execution_integrity` evidence without hiding critical regressions inside aggregate scores
 
 ---
 
