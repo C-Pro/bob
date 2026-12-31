@@ -5,12 +5,31 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	openai "github.com/sashabaranov/go-openai"
+)
+
+var (
+	secretValueRegex = regexp.MustCompile(
+		`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|` +
+			`\bsk-[a-zA-Z0-9_-]{16,}\b|` +
+			`\bghp_[a-zA-Z0-9]{20,}\b|` +
+			`\bgithub_pat_[a-zA-Z0-9_]{20,}\b|` +
+			`\bAKIA[0-9A-Z]{16}\b|` +
+			`\bAIza[0-9A-Za-z_-]{35}\b|` +
+			`\bxox[baprs]-[0-9A-Za-z-]{10,}\b|` +
+			`(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}|` +
+			`(?i)\b(?:api[_-]?key|apikey|password|passwd|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|session[_-]?token|private[_-]?key|credential)\s*[:=]\s*\S+`,
+	)
+	userSecretKeywordRegex = regexp.MustCompile(
+		`(?i)\b(?:api[_-]?key|apikey|password|passwd|secret|credential|credentials|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bearer[_-]?token|session[_-]?token|bot[_-]?token|private)\b|` +
+			`(?i)\b(?:my|our|the|this|here(?:'s| is)(?: my)?)\s+token\b`,
+	)
 )
 
 // newEventID generates a secure hex identifier for outbox events.
@@ -441,18 +460,19 @@ func ParseExitCode(content string) *int {
 }
 
 // DerivePrivacyLevel assigns privacy classification and export approval.
-// Townhall chats default to public/approved unless private memories or secrets are indicated.
+// Townhall chats default to public/approved unless secret material or sensitive user keywords are detected.
+// Trailing [Provenance Manifest] blocks (such as context_manifest JSON token counts) are excluded from scanning.
 // Direct Messages default to private/unapproved.
 func DerivePrivacyLevel(isDM bool, userInput, taskState string, activeSkills []string) (string, bool) {
 	if isDM {
 		return "private", false
 	}
-	// Check for sensitive markers in input or task state
-	combined := strings.ToLower(userInput + " " + taskState)
-	for _, kw := range []string{"api_key", "password", "secret", "token", "credential", "private"} {
-		if strings.Contains(combined, kw) {
-			return "private", false
-		}
+	basePrompt, _, _, _ := ParseTaskStateProvenance(taskState)
+	if secretValueRegex.MatchString(userInput) || secretValueRegex.MatchString(basePrompt) {
+		return "private", false
+	}
+	if userSecretKeywordRegex.MatchString(userInput) {
+		return "private", false
 	}
 	return "public", true
 }

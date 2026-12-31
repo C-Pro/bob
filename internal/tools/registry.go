@@ -293,58 +293,93 @@ func (r *Registry) initToolDefinitions() {
 	}
 	networkDesc := "Network access level. Permitted modes on this server: " + strings.Join(networkDescriptions, ", ") + ". Request minimal permissions needed to achieve the task."
 
-	sandboxRequestSchema := map[string]interface{}{
-		"type": "object",
-		"properties": map[string]interface{}{
-			"driver": map[string]interface{}{
-				"type":        "string",
-				"enum":        []string{"bwrap", "docker"},
-				"description": "Sandbox driver: 'bwrap' (fast local isolation via Bubblewrap) or 'docker' (container isolation).",
-			},
-			"image": map[string]interface{}{
-				"type":        "string",
-				"description": "Container image name when using 'docker' (e.g. 'alpine:latest', 'golang:alpine', 'python:3.11-slim', 'node:20-slim').",
-			},
-			"network": map[string]interface{}{
-				"type":        "string",
-				"enum":        allowedNetworkModes,
-				"description": networkDesc,
-			},
-			"domains": map[string]interface{}{
-				"type": "array",
-				"items": map[string]interface{}{
-					"type": "string",
-				},
-				"description": "List of domains to allow when network is 'restricted' (e.g. ['pypi.org', 'files.pythonhosted.org']). If internet access for dependencies or APIs is required, provide the specific domains needed.",
-			},
-			"mounts": map[string]interface{}{
-				"type": "array",
-				"items": map[string]interface{}{
-					"type": "object",
-					"properties": map[string]interface{}{
-						"path": map[string]interface{}{
-							"type":        "string",
-							"description": "Relative directory path inside your private workspace (e.g. '.' for whole workspace, or 'project1' for a specific subdirectory).",
-						},
-						"read_only": map[string]interface{}{
-							"type":        "boolean",
-							"description": "Whether the mount is read-only (default false).",
-						},
-					},
-					"required": []string{"path"},
-				},
-				"description": "Subdirectories or whole workspace ('.') in your user workspace to mount into the sandbox.",
-			},
-			"lifetime_minutes": map[string]interface{}{
-				"type":        "integer",
-				"description": "Requested sandbox lifetime in minutes (1-30, default 30).",
-			},
-			"reason": map[string]interface{}{
-				"type":        "string",
-				"description": "Plain explanation to the user describing why the sandbox and each requested permission are needed.",
-			},
+	var availableDrivers []string
+	hasDocker := false
+	if r.sandboxManager != nil {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		drivers := r.sandboxManager.AvailableDrivers(probeCtx)
+		cancel()
+		for _, d := range drivers {
+			ds := string(d)
+			availableDrivers = append(availableDrivers, ds)
+			if d == sandbox.DriverDocker {
+				hasDocker = true
+			}
+		}
+	}
+
+	var driverDescs []string
+	for _, d := range availableDrivers {
+		switch sandbox.DriverType(d) {
+		case sandbox.DriverBwrap:
+			driverDescs = append(driverDescs, "'bwrap' (fast local isolation via Bubblewrap)")
+		case sandbox.DriverDocker:
+			driverDescs = append(driverDescs, "'docker' (container isolation)")
+		default:
+			driverDescs = append(driverDescs, fmt.Sprintf("'%s'", d))
+		}
+	}
+	driverDesc := "Sandbox driver."
+	if len(driverDescs) > 0 {
+		driverDesc = "Sandbox driver: " + strings.Join(driverDescs, " or ") + "."
+	}
+
+	reqProps := map[string]interface{}{
+		"driver": map[string]interface{}{
+			"type":        "string",
+			"enum":        availableDrivers,
+			"description": driverDesc,
 		},
-		"required": []string{"driver", "reason"},
+		"network": map[string]interface{}{
+			"type":        "string",
+			"enum":        allowedNetworkModes,
+			"description": networkDesc,
+		},
+		"domains": map[string]interface{}{
+			"type": "array",
+			"items": map[string]interface{}{
+				"type": "string",
+			},
+			"description": "List of domains to allow when network is 'restricted' (e.g. ['pypi.org', 'files.pythonhosted.org']). If internet access for dependencies or APIs is required, provide the specific domains needed.",
+		},
+		"mounts": map[string]interface{}{
+			"type": "array",
+			"items": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path": map[string]interface{}{
+						"type":        "string",
+						"description": "Relative directory path inside your private workspace (e.g. '.' for whole workspace, or 'project1' for a specific subdirectory).",
+					},
+					"read_only": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Whether the mount is read-only (default false).",
+					},
+				},
+				"required": []string{"path"},
+			},
+			"description": "Subdirectories or whole workspace ('.') in your user workspace to mount into the sandbox.",
+		},
+		"lifetime_minutes": map[string]interface{}{
+			"type":        "integer",
+			"description": "Requested sandbox lifetime in minutes (1-30, default 30).",
+		},
+		"reason": map[string]interface{}{
+			"type":        "string",
+			"description": "Plain explanation to the user describing why the sandbox and each requested permission are needed.",
+		},
+	}
+	if hasDocker {
+		reqProps["image"] = map[string]interface{}{
+			"type":        "string",
+			"description": "Container image name when using 'docker' (e.g. 'alpine:latest', 'golang:alpine', 'python:3.11-slim', 'node:20-slim').",
+		}
+	}
+
+	sandboxRequestSchema := map[string]interface{}{
+		"type":       "object",
+		"properties": reqProps,
+		"required":   []string{"driver", "reason"},
 	}
 
 	sandboxExecSchema := map[string]interface{}{
@@ -412,16 +447,19 @@ func (r *Registry) initToolDefinitions() {
 	}
 
 	schedTools := scheduleToolDefinitions()
-	sandboxTools := []openai.Tool{
-		{
+	var sandboxTools []openai.Tool
+	if len(availableDrivers) > 0 {
+		sandboxTools = append(sandboxTools, openai.Tool{
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        "sandbox_request",
 				Description: "Request creation of a secure isolated execution sandbox. Consider what you need to achieve the task and request appropriate permissions and allowed domains, keeping them minimal for the task. The human user must explicitly approve your request before the sandbox is created. Available only in 1-on-1 direct messages.",
 				Parameters:  sandboxRequestSchema,
 			},
-		},
-		{
+		})
+	}
+	sandboxTools = append(sandboxTools,
+		openai.Tool{
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        "sandbox_exec",
@@ -429,7 +467,7 @@ func (r *Registry) initToolDefinitions() {
 				Parameters:  sandboxExecSchema,
 			},
 		},
-		{
+		openai.Tool{
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        "sandbox_destroy",
@@ -437,7 +475,7 @@ func (r *Registry) initToolDefinitions() {
 				Parameters:  sandboxDestroySchema,
 			},
 		},
-	}
+	)
 
 	dmTools := make([]openai.Tool, 0, len(r.toolDefinitions)+len(schedTools)+len(sandboxTools))
 	dmTools = append(dmTools, r.toolDefinitions...)
@@ -473,21 +511,32 @@ func (r *Registry) ToolDefinitionsForSessionContext(ctx context.Context, session
 	}
 	var tools []openai.Tool
 	if session.IsDM {
+		tools = make([]openai.Tool, 0, len(r.dmToolDefinitions)+len(r.knowledgeToolDefs)+3)
+		var sbx *sandbox.UserSandbox
+		hasSbx := false
 		if r.sandboxManager != nil && session.UserID != "" {
-			if sbx, ok := r.sandboxManager.GetStatus(session.UserID); ok && sbx.Status == sandbox.StatusRunning {
-				tools = make([]openai.Tool, 0, len(r.dmToolDefinitions)+len(r.knowledgeToolDefs)+3)
-				for _, t := range r.dmToolDefinitions {
-					if t.Function != nil && t.Function.Name == "sandbox_request" {
-						continue
-					}
-					tools = append(tools, t)
-				}
-				tools = append(tools, r.attachmentToolDefinitions()...)
-			}
+			sbx, hasSbx = r.sandboxManager.GetStatus(session.UserID)
 		}
-		if tools == nil {
-			tools = make([]openai.Tool, 0, len(r.dmToolDefinitions)+len(r.knowledgeToolDefs)+2)
-			tools = append(tools, r.dmToolDefinitions...)
+		sbxRunning := hasSbx && sbx != nil && sbx.Status == sandbox.StatusRunning
+		sbxPending := hasSbx && sbx != nil && (sbx.Status == sandbox.StatusPendingApproval || sbx.Status == sandbox.StatusCreating)
+
+		for _, t := range r.dmToolDefinitions {
+			name := ""
+			if t.Function != nil {
+				name = t.Function.Name
+			}
+			switch {
+			case sbxRunning && name == "sandbox_request":
+				continue
+			case sbxPending && (name == "sandbox_request" || name == "sandbox_exec" || name == "sandbox_destroy"):
+				continue
+			case !sbxRunning && !sbxPending && (name == "sandbox_exec" || name == "sandbox_destroy"):
+				continue
+			}
+			tools = append(tools, t)
+		}
+		if sbxRunning {
+			tools = append(tools, r.attachmentToolDefinitions()...)
 		}
 		if !session.IsScheduled {
 			tools = append(tools, r.knowledgeToolDefinitionsForSession(ctx, session)...)
