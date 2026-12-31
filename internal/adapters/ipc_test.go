@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,6 +113,85 @@ func TestIPCServer_PromoteRollbackHistoryAndSecurity(t *testing.T) {
 	hist, err := cli.History(ctx, 10)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(hist.Operations), 2)
+}
+
+func TestIPCServer_GetOperationMasksTerminalStateUntilFinalized(t *testing.T) {
+	ctx := context.Background()
+	manifestPath, manifestSHA, target, trust := loadValidV2ParityFixture(t)
+	dataDir := t.TempDir()
+	sockDir := filepath.Join(t.TempDir(), "rt")
+	require.NoError(t, os.MkdirAll(sockDir, 0o700))
+	sockPath := filepath.Join(sockDir, "adapters.sock")
+
+	backend := newFakeBackend("srv-mask", true)
+	backend.state.BackendKind = target.Backend
+	router, closeSrv := newTestRouter(t)
+	defer closeSrv()
+
+	mgr, reg, _ := newTestLifecycle(t, dataDir, backend, router, target, trust)
+	defer func() { _ = reg.Close() }()
+	defer func() { _ = mgr.Close() }()
+	require.NoError(t, mgr.ReconcileStartup(ctx))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	mgr.crashHook = func(stage string) error {
+		if stage == "committed_before_publish" {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		return nil
+	}
+
+	srv, err := NewIPCServer(sockPath, mgr)
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Stop(stopCtx)
+	}()
+
+	cli, err := NewIPCClient(sockPath)
+	require.NoError(t, err)
+
+	op, err := cli.Promote(ctx, PromoteRequest{
+		ManifestPath:       manifestPath,
+		ManifestSHA256:     manifestSHA,
+		ExpectedGeneration: 1,
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for committed_before_publish hook")
+	}
+
+	// SQLite already records committed, but IPC GetOperation must mask it until finalization finishes.
+	dbOp, err := reg.GetOperation(ctx, op.OperationID)
+	require.NoError(t, err)
+	assert.Equal(t, OpStateCommitted, dbOp.State)
+
+	ipcOp, err := cli.GetOperation(ctx, op.OperationID)
+	require.NoError(t, err)
+	assert.Equal(t, OpStateActivating, ipcOp.State)
+
+	close(release)
+
+	finalOp, err := cli.WaitOperation(ctx, op.OperationID, 10*time.Millisecond)
+	require.NoError(t, err)
+	assert.Equal(t, OpStateCommitted, finalOp.State)
+
+	// Immediate follow-up rollback must never hit 409 ErrOperationInProgress.
+	rbOp, err := cli.Rollback(ctx, RollbackRequest{ExpectedGeneration: 2})
+	require.NoError(t, err)
+	finalRB, err := cli.WaitOperation(ctx, rbOp.OperationID, 10*time.Millisecond)
+	require.NoError(t, err)
+	assert.Equal(t, OpStateCommitted, finalRB.State)
 }
 
 func TestIPCServer_RejectsMismatchedPeerUID(t *testing.T) {

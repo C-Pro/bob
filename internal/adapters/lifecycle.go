@@ -1177,9 +1177,34 @@ func (m *LifecycleManager) WaitOperation(ctx context.Context, opID string) (*Ope
 	return m.cfg.Registry.GetOperation(ctx, opID)
 }
 
-// GetOperation returns the persisted state of opID.
+// GetOperation returns the persisted state of opID. While the daemon-owned goroutine
+// for opID is still finalizing post-commit publication and releasing opLock, terminal DB
+// states are masked so polling clients do not observe completion prematurely.
 func (m *LifecycleManager) GetOperation(ctx context.Context, opID string) (*OperationRecord, error) {
-	return m.cfg.Registry.GetOperation(ctx, opID)
+	op, err := m.cfg.Registry.GetOperation(ctx, opID)
+	if err != nil || op == nil {
+		return op, err
+	}
+	m.mu.Lock()
+	ch, ok := m.opDone[opID]
+	m.mu.Unlock()
+	if ok {
+		select {
+		case <-ch:
+		default:
+			switch op.State {
+			case OpStateCommitted:
+				masked := *op
+				masked.State = OpStateActivating
+				return &masked, nil
+			case OpStateAborted, OpStateDegraded:
+				masked := *op
+				masked.State = OpStateCompensating
+				return &masked, nil
+			}
+		}
+	}
+	return op, nil
 }
 
 // Status returns the current target routing state and inspected backend state.

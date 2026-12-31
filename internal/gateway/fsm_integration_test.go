@@ -1385,7 +1385,7 @@ func TestGateway_FSMToolLoop_SandboxDestroyAndRequestNew(t *testing.T) {
 	// Verify tool definitions exposed in turn 1 vs turn 2
 	assert.True(t, turn1SawDestroy, "turn 1 should expose sandbox_destroy")
 	assert.False(t, turn1SawRequest, "turn 1 should NOT expose sandbox_request while sandbox is running")
-	assert.True(t, turn2SawDestroy, "turn 2 should expose sandbox_destroy")
+	assert.False(t, turn2SawDestroy, "turn 2 should NOT expose sandbox_destroy after old sandbox was destroyed")
 	assert.True(t, turn2SawRequest, "turn 2 should expose sandbox_request after old sandbox was destroyed")
 
 	// Verify pending sandbox request was created in sandbox manager

@@ -698,10 +698,14 @@ func TestExecuteRecallMemory_EpisodesAndRawChunkDrillDown(t *testing.T) {
 }
 
 type mockSandboxDriver struct {
-	available bool
+	driverType sandbox.DriverType
+	available  bool
 }
 
 func (m *mockSandboxDriver) Type() sandbox.DriverType {
+	if m.driverType != "" {
+		return m.driverType
+	}
 	return sandbox.DriverBwrap
 }
 
@@ -763,9 +767,9 @@ func TestSandboxToolDefinitionsScope(t *testing.T) {
 	assert.NotContains(t, thNames, "discover_skills")
 	assert.NotContains(t, thNames, "load_skill")
 
-	// DM session has 16 tools (4 base + 3 scheduler + 3 sandbox + 6 knowledge) when no sandbox running
+	// DM session has 14 tools (4 base + 3 scheduler + 1 sandbox_request + 6 knowledge) when no sandbox is active
 	dmTools := reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true})
-	assert.Len(t, dmTools, 16)
+	assert.Len(t, dmTools, 14)
 
 	names := make([]string, len(dmTools))
 	for i, tool := range dmTools {
@@ -775,8 +779,8 @@ func TestSandboxToolDefinitionsScope(t *testing.T) {
 	assert.Contains(t, names, "list_schedules")
 	assert.Contains(t, names, "cancel_schedule")
 	assert.Contains(t, names, "sandbox_request")
-	assert.Contains(t, names, "sandbox_exec")
-	assert.Contains(t, names, "sandbox_destroy")
+	assert.NotContains(t, names, "sandbox_exec")
+	assert.NotContains(t, names, "sandbox_destroy")
 	assert.Contains(t, names, "propose_memory")
 	assert.Contains(t, names, "discover_memories")
 	assert.Contains(t, names, "load_memory")
@@ -786,17 +790,31 @@ func TestSandboxToolDefinitionsScope(t *testing.T) {
 	assert.NotContains(t, names, "sandbox_download_attachment")
 	assert.NotContains(t, names, "sandbox_upload_attachment")
 
-	// When user has an active running sandbox, sandbox_request is filtered out and attachment tools are added
+	// While a sandbox request is pending approval, all 3 sandbox tools are excluded
 	_, err := sandboxMgr.RequestSandbox(context.Background(), "active_user", "chat_dm", sandbox.RequestParams{
 		Driver:      sandbox.DriverBwrap,
 		NetworkMode: sandbox.NetworkNone,
 	})
 	require.NoError(t, err)
+
+	pendingDMTools := reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true, UserID: "active_user"})
+	assert.Len(t, pendingDMTools, 13)
+	pendingNames := make([]string, len(pendingDMTools))
+	for i, tool := range pendingDMTools {
+		pendingNames[i] = tool.Function.Name
+	}
+	assert.NotContains(t, pendingNames, "sandbox_request")
+	assert.NotContains(t, pendingNames, "sandbox_exec")
+	assert.NotContains(t, pendingNames, "sandbox_destroy")
+	assert.NotContains(t, pendingNames, "sandbox_download_attachment")
+	assert.NotContains(t, pendingNames, "sandbox_upload_attachment")
+
+	// When user has an active running sandbox, sandbox_request is filtered out and exec/destroy/attachment tools are added
 	_, err = sandboxMgr.ApproveSandbox(context.Background(), "active_user")
 	require.NoError(t, err)
 
 	activeDMTools := reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true, UserID: "active_user"})
-	assert.Equal(t, len(dmTools)+1, len(activeDMTools))
+	assert.Len(t, activeDMTools, 17)
 
 	activeNames := make([]string, len(activeDMTools))
 	for i, tool := range activeDMTools {
@@ -824,15 +842,95 @@ func TestSandboxToolDefinitionsScope(t *testing.T) {
 	assert.Contains(t, fsmNames, "sandbox_download_attachment")
 	assert.Contains(t, fsmNames, "sandbox_upload_attachment")
 
-	// Another user without active sandbox should still have sandbox_request available and no attachment tools
+	// Another user without active sandbox should still have sandbox_request available and no exec/destroy/attachment tools
 	otherUserTools := reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true, UserID: "other_user"})
 	otherNames := make([]string, len(otherUserTools))
 	for i, tool := range otherUserTools {
 		otherNames[i] = tool.Function.Name
 	}
 	assert.Contains(t, otherNames, "sandbox_request")
+	assert.NotContains(t, otherNames, "sandbox_exec")
+	assert.NotContains(t, otherNames, "sandbox_destroy")
 	assert.NotContains(t, otherNames, "sandbox_download_attachment")
 	assert.NotContains(t, otherNames, "sandbox_upload_attachment")
+}
+
+func TestSandboxRequestSchema_AvailableDriversGating(t *testing.T) {
+	findReqTool := func(tools []openai.Tool) *openai.Tool {
+		for i := range tools {
+			if tools[i].Function != nil && tools[i].Function.Name == "sandbox_request" {
+				return &tools[i]
+			}
+		}
+		return nil
+	}
+
+	t.Run("bwrap_only", func(t *testing.T) {
+		mgr := sandbox.NewManager(sandbox.Config{
+			DataDir:            t.TempDir(),
+			Enabled:            true,
+			Drivers:            []string{"bwrap"},
+			MaxLifetime:        30 * time.Minute,
+			DefaultExecTimeout: 1 * time.Minute,
+			MaxExecTimeout:     5 * time.Minute,
+		}, []sandbox.Driver{
+			&mockSandboxDriver{driverType: sandbox.DriverBwrap, available: true},
+			&mockSandboxDriver{driverType: sandbox.DriverDocker, available: true},
+		})
+		defer func() { _ = mgr.Close() }()
+
+		reg := NewRegistry(nil, nil, mgr)
+		rt := findReqTool(reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true}))
+		require.NotNil(t, rt)
+		params := rt.Function.Parameters.(map[string]interface{})
+		props := params["properties"].(map[string]interface{})
+		driverProp := props["driver"].(map[string]interface{})
+		assert.Equal(t, []string{"bwrap"}, driverProp["enum"])
+		_, hasImage := props["image"]
+		assert.False(t, hasImage)
+	})
+
+	t.Run("docker_only", func(t *testing.T) {
+		mgr := sandbox.NewManager(sandbox.Config{
+			DataDir:            t.TempDir(),
+			Enabled:            true,
+			Drivers:            []string{"docker"},
+			MaxLifetime:        30 * time.Minute,
+			DefaultExecTimeout: 1 * time.Minute,
+			MaxExecTimeout:     5 * time.Minute,
+		}, []sandbox.Driver{
+			&mockSandboxDriver{driverType: sandbox.DriverDocker, available: true},
+		})
+		defer func() { _ = mgr.Close() }()
+
+		reg := NewRegistry(nil, nil, mgr)
+		rt := findReqTool(reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true}))
+		require.NotNil(t, rt)
+		params := rt.Function.Parameters.(map[string]interface{})
+		props := params["properties"].(map[string]interface{})
+		driverProp := props["driver"].(map[string]interface{})
+		assert.Equal(t, []string{"docker"}, driverProp["enum"])
+		_, hasImage := props["image"]
+		assert.True(t, hasImage)
+	})
+
+	t.Run("zero_available_drivers", func(t *testing.T) {
+		mgr := sandbox.NewManager(sandbox.Config{
+			DataDir:            t.TempDir(),
+			Enabled:            true,
+			Drivers:            []string{"bwrap", "docker"},
+			MaxLifetime:        30 * time.Minute,
+			DefaultExecTimeout: 1 * time.Minute,
+			MaxExecTimeout:     5 * time.Minute,
+		}, []sandbox.Driver{
+			&mockSandboxDriver{driverType: sandbox.DriverBwrap, available: false},
+		})
+		defer func() { _ = mgr.Close() }()
+
+		reg := NewRegistry(nil, nil, mgr)
+		rt := findReqTool(reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true}))
+		assert.Nil(t, rt)
+	})
 }
 
 func TestSandboxToolExecution(t *testing.T) {
@@ -968,6 +1066,7 @@ func TestSandboxToolDefinitions_Descriptions(t *testing.T) {
 		SandboxEnabled:             true,
 		SandboxDrivers:             []string{"bwrap"},
 		SandboxAllowedNetworkModes: []string{"none", "restricted"},
+		SandboxMaxLifetime:         30 * time.Minute,
 		SandboxDefaultExecTimeout:  1 * time.Minute,
 		SandboxMaxExecTimeout:      10 * time.Minute,
 	}
@@ -983,12 +1082,24 @@ func TestSandboxToolDefinitions_Descriptions(t *testing.T) {
 		if tools[i].Function.Name == "sandbox_request" {
 			sbxRequest = &tools[i]
 		}
-		if tools[i].Function.Name == "sandbox_destroy" {
-			sbxDestroy = &tools[i]
+	}
+	require.NotNil(t, sbxRequest)
+
+	// sandbox_destroy is exposed only when a sandbox is active
+	_, err := sandboxMgr.RequestSandbox(context.Background(), "user1", "chat_dm", sandbox.RequestParams{
+		Driver:      sandbox.DriverBwrap,
+		NetworkMode: sandbox.NetworkNone,
+	})
+	require.NoError(t, err)
+	_, err = sandboxMgr.ApproveSandbox(context.Background(), "user1")
+	require.NoError(t, err)
+
+	activeTools := reg.ToolDefinitionsForSession(ChatSessionContext{IsDM: true, UserID: "user1"})
+	for i := range activeTools {
+		if activeTools[i].Function.Name == "sandbox_destroy" {
+			sbxDestroy = &activeTools[i]
 		}
 	}
-
-	require.NotNil(t, sbxRequest)
 	require.NotNil(t, sbxDestroy)
 
 	// Verify sandbox_request description uses milder, task-based wording

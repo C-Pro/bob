@@ -205,10 +205,45 @@ func TestRecorder_DerivePrivacyLevel(t *testing.T) {
 	assert.Equal(t, "public", p2)
 	assert.True(t, approved2)
 
-	// Townhall with secret is private
-	p3, approved3 := DerivePrivacyLevel(false, "my api_key is 123", "", nil)
-	assert.Equal(t, "private", p3)
-	assert.False(t, approved3)
+	// Townhall with context_manifest containing estimated_tokens / total_estimated_tokens is public
+	manifestTaskState := "You are Bob.\n\n[Provenance Manifest]\ncontext_manifest: {\"usage\":{\"estimated_tokens\":100,\"total_estimated_tokens\":200}}\n[/Provenance Manifest]"
+	pm, approvedM := DerivePrivacyLevel(false, "what is go 1.26?", manifestTaskState, nil)
+	assert.Equal(t, "public", pm)
+	assert.True(t, approvedM)
+
+	// Townhall with episode summary / prompt mentioning LLM token budget is public
+	epTaskState := "System prompt\n[Model-Derived Episode Summary | seq 1-5]\nDiscussed LLM token budget optimization."
+	pe, approvedE := DerivePrivacyLevel(false, "summarize the previous point", epTaskState, nil)
+	assert.Equal(t, "public", pe)
+	assert.True(t, approvedE)
+
+	// Benign user question mentioning tokens is public
+	pb, approvedB := DerivePrivacyLevel(false, "how many tokens fit in 128k?", "", nil)
+	assert.Equal(t, "public", pb)
+	assert.True(t, approvedB)
+
+	// Townhall with sensitive user keywords is private
+	for _, input := range []string{
+		"my api_key is 123",
+		"here is my password",
+		"my token is abc",
+		"access_token foo",
+	} {
+		ps, approvedS := DerivePrivacyLevel(false, input, "", nil)
+		assert.Equal(t, "private", ps, "input: %s", input)
+		assert.False(t, approvedS, "input: %s", input)
+	}
+
+	// Townhall with actual secret material in taskState is private
+	for _, ts := range []string{
+		"leaked sk-proj-1234567890abcdef123456 in context",
+		"db password=hunter2",
+		"-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----",
+	} {
+		pt, approvedT := DerivePrivacyLevel(false, "hello", ts, nil)
+		assert.Equal(t, "private", pt, "taskState: %s", ts)
+		assert.False(t, approvedT, "taskState: %s", ts)
+	}
 }
 
 func TestRecorder_BuildTrajectoryProjection(t *testing.T) {
