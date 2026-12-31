@@ -20,7 +20,6 @@ const (
 
 // CLISandboxInfo holds sandbox execution environment details for prompt rendering.
 type CLISandboxInfo struct {
-	HostWorkspace     string
 	WorkspaceReadOnly bool
 	Driver            string
 	Network           string
@@ -140,7 +139,7 @@ func RenderCLI(ctx CLIPromptContext) string {
 
 		b.WriteString("Sandbox Environment:\n")
 		fmt.Fprintf(&b, "You have access to an isolated execution sandbox (driver: %s, network: %s).\n", driver, net)
-		fmt.Fprintf(&b, "The host directory %q is mounted at '/workspace' in %s mode.\n", ctx.Sandbox.HostWorkspace, modeStr)
+		fmt.Fprintf(&b, "Your workspace is mounted at '/workspace' in %s mode.\n", modeStr)
 		b.WriteString("The 'execute' tool runs shell commands via 'sh -c' inside this sandbox with '/workspace' as the working directory.\n")
 		if ctx.Sandbox.WorkspaceReadOnly {
 			b.WriteString("Note: The workspace is read-only. Commands cannot modify files in /workspace.\n")

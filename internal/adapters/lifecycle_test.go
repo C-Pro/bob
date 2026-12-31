@@ -21,18 +21,18 @@ import (
 )
 
 type fakeAdapterBackend struct {
-	mu                  sync.Mutex
-	state               ServerState
-	obs                 ObservedState
-	prepared            map[string]BackendBinding
-	activateErr         error
-	activateApplyFirst  bool
-	verifyErr           error
-	verifyFailDepID     string
-	inspectErr          error
-	observeErr          error
-	activateCalls       []string
-	retireCalls         []string
+	mu                   sync.Mutex
+	state                ServerState
+	obs                  ObservedState
+	prepared             map[string]BackendBinding
+	activateErr          error
+	activateApplyFirst   bool
+	verifyErr            error
+	verifyFailDepID      string
+	inspectErr           error
+	observeErr           error
+	activateCalls        []string
+	retireCalls          []string
 	failOnSecondActivate bool
 }
 

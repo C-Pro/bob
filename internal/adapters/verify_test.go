@@ -12,9 +12,9 @@ import (
 )
 
 type parityCasesDoc struct {
-	SchemaVersion       string       `json:"schema_version"`
-	TestV2PolicyDigest  string       `json:"test_v2_policy_digest"`
-	Cases               []parityCase `json:"cases"`
+	SchemaVersion      string       `json:"schema_version"`
+	TestV2PolicyDigest string       `json:"test_v2_policy_digest"`
+	Cases              []parityCase `json:"cases"`
 }
 
 type parityCase struct {

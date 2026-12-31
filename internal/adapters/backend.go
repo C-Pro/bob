@@ -65,16 +65,16 @@ type ServerState struct {
 
 // DeploymentSpec describes the exact desired deployment to prepare, verify, and activate.
 type DeploymentSpec struct {
-	DeploymentID   string `json:"deployment_id"`
-	ArtifactSHA256 string `json:"artifact_sha256,omitempty"`
-	IsBase         bool   `json:"is_base"`
-	AdapterID      string `json:"adapter_id,omitempty"`
-	BaseModel      string `json:"base_model"`
-	RequestModel   string `json:"request_model"`
-	PhysicalSlot   string `json:"physical_slot,omitempty"`
-	StagedPath     string `json:"staged_path,omitempty"`
-	GGUFPath       string `json:"gguf_path,omitempty"`
-	PEFTDir        string `json:"peft_dir,omitempty"`
+	DeploymentID   string  `json:"deployment_id"`
+	ArtifactSHA256 string  `json:"artifact_sha256,omitempty"`
+	IsBase         bool    `json:"is_base"`
+	AdapterID      string  `json:"adapter_id,omitempty"`
+	BaseModel      string  `json:"base_model"`
+	RequestModel   string  `json:"request_model"`
+	PhysicalSlot   string  `json:"physical_slot,omitempty"`
+	StagedPath     string  `json:"staged_path,omitempty"`
+	GGUFPath       string  `json:"gguf_path,omitempty"`
+	PEFTDir        string  `json:"peft_dir,omitempty"`
 	Scale          float64 `json:"scale,omitempty"`
 }
 

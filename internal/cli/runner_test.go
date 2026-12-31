@@ -437,11 +437,21 @@ func TestRun_WithSandbox_Execute(t *testing.T) {
 	}
 
 	var callCount int32
+	var capturedSystemPrompt string
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		count := atomic.AddInt32(&callCount, 1)
 		w.Header().Set("Content-Type", "application/json")
 
 		if count == 1 {
+			var req openai.ChatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				for _, m := range req.Messages {
+					if m.Role == openai.ChatMessageRoleSystem {
+						capturedSystemPrompt = m.Content
+						break
+					}
+				}
+			}
 			resp := openai.ChatCompletionResponse{
 				ID:    "chatcmpl-exec",
 				Model: "test-model",
@@ -510,6 +520,8 @@ func TestRun_WithSandbox_Execute(t *testing.T) {
 	}, &stdout, &stderr)
 
 	assert.Equal(t, 0, code)
+	assert.Contains(t, capturedSystemPrompt, "Your workspace is mounted at '/workspace' in read-only mode.")
+	assert.NotContains(t, capturedSystemPrompt, workspaceDir)
 	assert.Contains(t, stdout.String(), "• execute ls -la")
 	assert.Contains(t, stdout.String(), "Workspace is empty.")
 	assert.Equal(t, []string{"sh", "-c", "ls -la"}, driver.lastCmd)

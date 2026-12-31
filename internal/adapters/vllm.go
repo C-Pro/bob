@@ -14,12 +14,12 @@ import (
 // VLLMBackend manages dynamic PEFT LoRA adapters on vLLM via POST /v1/load_lora_adapter
 // and /v1/unload_lora_adapter using immutable digest-derived unique model names.
 type VLLMBackend struct {
-	mu          sync.Mutex
-	inv         *ServingInventory
-	rootURL     string
-	client      *backendHTTPClient
-	activeModel string
-	activeSHA   string
+	mu           sync.Mutex
+	inv          *ServingInventory
+	rootURL      string
+	client       *backendHTTPClient
+	activeModel  string
+	activeSHA    string
 	activeIsBase bool
 	loadedByName map[string]string // lora_name -> manifest_sha256
 }

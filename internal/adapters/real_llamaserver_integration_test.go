@@ -93,7 +93,8 @@ func buildSyntheticBundleForRealGGUF(t *testing.T, realAdapterGGUF, realBaseGGUF
 // TestRealLlamaServer_PreloadedPromoteAndRollback exercises a real local llama-server binary
 // end-to-end with an isolated test-only trust root (unreachable from production CLI/flags).
 // Run explicitly with:
-//   BOB_REAL_LLAMA_INTEGRATION=1 GOEXPERIMENT=simd go test -v -run TestRealLlamaServer_PreloadedPromoteAndRollback ./internal/adapters
+//
+//	BOB_REAL_LLAMA_INTEGRATION=1 GOEXPERIMENT=simd go test -v -run TestRealLlamaServer_PreloadedPromoteAndRollback ./internal/adapters
 func TestRealLlamaServer_PreloadedPromoteAndRollback(t *testing.T) {
 	if os.Getenv("BOB_REAL_LLAMA_INTEGRATION") != "1" {
 		t.Skip("set BOB_REAL_LLAMA_INTEGRATION=1 to run isolated real llama-server test")
@@ -232,7 +233,7 @@ func TestRealLlamaServer_PreloadedPromoteAndRollback(t *testing.T) {
 	// 1. Live bare base traffic (gen 1).
 	_, dec1, err := router.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
 		MaxCompletionTokens: 8,
-		Messages:  []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
+		Messages:            []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
 	}, llm.RouteRequest{RequestedTier: llm.TierPrimary})
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), dec1.Generation)
@@ -250,7 +251,7 @@ func TestRealLlamaServer_PreloadedPromoteAndRollback(t *testing.T) {
 
 	_, dec2, err := router.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
 		MaxCompletionTokens: 8,
-		Messages:  []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
+		Messages:            []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
 	}, llm.RouteRequest{RequestedTier: llm.TierPrimary})
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), dec2.Generation)
@@ -265,7 +266,7 @@ func TestRealLlamaServer_PreloadedPromoteAndRollback(t *testing.T) {
 
 	_, dec3, err := router.CreateRoutedChatCompletion(ctx, openai.ChatCompletionRequest{
 		MaxCompletionTokens: 8,
-		Messages:  []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
+		Messages:            []openai.ChatCompletionMessage{{Role: "user", Content: "Reply with OK."}},
 	}, llm.RouteRequest{RequestedTier: llm.TierPrimary})
 	require.NoError(t, err)
 	assert.Equal(t, uint64(3), dec3.Generation)

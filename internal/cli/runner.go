@@ -360,7 +360,6 @@ func Run(ctx context.Context, rt *bootstrap.Runtime, opts Options, stdout, stder
 	var sbInfo *prompt.CLISandboxInfo
 	if opts.Sandbox != nil {
 		sbInfo = &prompt.CLISandboxInfo{
-			HostWorkspace:     opts.Sandbox.WorkspaceDir,
 			WorkspaceReadOnly: opts.Sandbox.ReadOnly,
 			Driver:            effectiveDriver,
 			Network:           effectiveNet,

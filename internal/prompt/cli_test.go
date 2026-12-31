@@ -64,7 +64,6 @@ func TestRenderCLI(t *testing.T) {
 				},
 			},
 			Sandbox: &CLISandboxInfo{
-				HostWorkspace:     "/home/user/myproject",
 				WorkspaceReadOnly: true,
 				Driver:            "bwrap",
 				Network:           "restricted",
@@ -76,7 +75,8 @@ func TestRenderCLI(t *testing.T) {
 		assert.Contains(t, p, "- execute: Runs a shell command inside the pre-provisioned sandbox")
 		assert.Contains(t, p, "Sandbox Environment:")
 		assert.Contains(t, p, "driver: bwrap, network: restricted")
-		assert.Contains(t, p, `"/home/user/myproject" is mounted at '/workspace' in read-only mode`)
+		assert.Contains(t, p, "Your workspace is mounted at '/workspace' in read-only mode.")
+		assert.NotContains(t, p, "host directory")
 		assert.Contains(t, p, "Note: The workspace is read-only. Commands cannot modify files in /workspace.")
 		assert.NotContains(t, p, "You do NOT have access to local files")
 	})
@@ -87,7 +87,6 @@ func TestRenderCLI(t *testing.T) {
 			TZ:  "UTC",
 			OS:  "linux",
 			Sandbox: &CLISandboxInfo{
-				HostWorkspace:     "/home/user/workspace",
 				WorkspaceReadOnly: false,
 				Driver:            "docker",
 				Network:           "full",
@@ -97,7 +96,8 @@ func TestRenderCLI(t *testing.T) {
 		p := RenderCLI(ctx)
 		assert.Contains(t, p, "Sandbox Environment:")
 		assert.Contains(t, p, "driver: docker, network: full")
-		assert.Contains(t, p, `"/home/user/workspace" is mounted at '/workspace' in read-write mode`)
+		assert.Contains(t, p, "Your workspace is mounted at '/workspace' in read-write mode.")
+		assert.NotContains(t, p, "host directory")
 		assert.NotContains(t, p, "Note: The workspace is read-only")
 	})
 
