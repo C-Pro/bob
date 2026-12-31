@@ -71,18 +71,21 @@ const (
 
 // ModelRoutePayload records an immutable routing decision/dispatch event without secrets, URLs, or prompt text.
 type ModelRoutePayload struct {
-	DispatchSeq  int    `json:"dispatch_seq"`
-	Phase        string `json:"phase"`
-	Attempt      int    `json:"attempt"`
-	FromTier     string `json:"from_tier,omitempty"`
-	TargetTier   string `json:"target_tier"`
-	SelectedTier string `json:"selected_tier,omitempty"`
-	Model        string `json:"model,omitempty"`
-	AdapterID    string `json:"adapter_id,omitempty"`
-	Reason       string `json:"reason"`
-	Outcome      string `json:"outcome"`
-	ErrorClass   string `json:"error_class,omitempty"`
-	LatencyMS    int64  `json:"latency_ms,omitempty"`
+	DispatchSeq    int    `json:"dispatch_seq"`
+	Phase          string `json:"phase"`
+	Attempt        int    `json:"attempt"`
+	FromTier       string `json:"from_tier,omitempty"`
+	TargetTier     string `json:"target_tier"`
+	SelectedTier   string `json:"selected_tier,omitempty"`
+	Model          string `json:"model,omitempty"`
+	AdapterID      string `json:"adapter_id,omitempty"`
+	DeploymentID   string `json:"deployment_id,omitempty"`
+	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
+	Generation     uint64 `json:"generation,omitempty"`
+	Reason         string `json:"reason"`
+	Outcome        string `json:"outcome"`
+	ErrorClass     string `json:"error_class,omitempty"`
+	LatencyMS      int64  `json:"latency_ms,omitempty"`
 }
 
 // Event represents an immutable lifecycle event in the execution outbox.

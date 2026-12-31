@@ -46,6 +46,7 @@ type Config struct {
 	AllowRuntimeBuild   *bool
 	ExtraPaths          []string
 	AutoToolchains      bool
+	ProtectedPaths      []string
 }
 
 // DefaultConfig returns a sandbox.Config initialized with safe defaults.

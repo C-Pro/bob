@@ -75,6 +75,9 @@ func DefaultSensitivePaths() []string {
 			filepath.Join(home, ".config"),
 		)
 	}
+	if xdgRuntime := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdgRuntime != "" {
+		paths = append(paths, filepath.Join(filepath.Clean(xdgRuntime), "bob"))
+	}
 	return paths
 }
 

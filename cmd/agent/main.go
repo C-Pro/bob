@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"bob/internal/adapters"
 	"bob/internal/agentstore"
 	"bob/internal/backup"
 	"bob/internal/bootstrap"
@@ -286,6 +287,125 @@ func main() {
 	}
 	defer func() { _ = rt.Close() }()
 
+	// Reconcile host-local adapter lifecycle state strictly BEFORE background workers, FSM recovery, or gateway traffic.
+	var adapterReg *adapters.Registry
+	var adapterMgr *adapters.LifecycleManager
+	var adapterIPC *adapters.IPCServer
+	if cfg.AdapterIPCEnabled {
+		sockPath, sockErr := cfg.EffectiveAdapterSocketPath()
+		if sockErr != nil {
+			slog.Error("invalid adapter IPC socket configuration", "error", sockErr)
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		adapterReg, err = adapters.OpenRegistry(ctx, cfg.DataDir)
+		if err != nil {
+			slog.Error("failed to open adapter lifecycle registry", "error", err)
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		defer func() { _ = adapterReg.Close() }()
+		adapterStore, stgErr := adapters.NewStagingStore(cfg.DataDir)
+		if stgErr != nil {
+			slog.Error("failed to open adapter staging store", "error", stgErr)
+			_ = adapterReg.Close()
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		var activeRunsFn adapters.ActiveRunsProvider
+		if rt.FSMEngine != nil {
+			activeRunsFn = rt.FSMEngine.ActivePinnedDeploymentIDs
+		}
+		adapterMgr, err = adapters.NewLifecycleManager(adapters.LifecycleConfig{
+			DataDir:            cfg.DataDir,
+			Backend:            unconfiguredBackend{baseModel: cfg.OpenAIModel},
+			Registry:           adapterReg,
+			Staging:            adapterStore,
+			Router:             rt.LLMRouter,
+			ActiveRunsProvider: activeRunsFn,
+		})
+		if err != nil {
+			slog.Error("failed to initialize adapter lifecycle manager", "error", err)
+			_ = adapterReg.Close()
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		defer func() { _ = adapterMgr.Close() }()
+		if recErr := adapterMgr.ReconcileStartup(ctx); recErr != nil {
+			slog.Error("adapter startup reconciliation failed closed to degraded mode", "error", recErr)
+		}
+		adapterIPC, err = adapters.NewIPCServer(sockPath, adapterMgr)
+		if err != nil {
+			slog.Error("failed to initialize adapter IPC server", "error", err)
+			_ = adapterMgr.Close()
+			_ = adapterReg.Close()
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		if startErr := adapterIPC.Start(); startErr != nil {
+			slog.Error("failed to start adapter IPC server", "error", startErr)
+			_ = adapterMgr.Close()
+			_ = adapterReg.Close()
+			_ = rt.Close()
+			os.Exit(1)
+		}
+		defer func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stopCancel()
+			if stopErr := adapterIPC.Stop(stopCtx); stopErr != nil {
+				slog.Warn("failed to stop adapter IPC server cleanly", "error", stopErr)
+			}
+		}()
+		slog.Info("adapter lifecycle IPC server started", "socket", sockPath)
+	} else {
+		// Even when IPC is disabled, enforce fail-closed lifecycle safety whenever registry.db exists or cannot be inspected.
+		regPath := cfg.DBPath("adapters/registry.db")
+		_, statErr := os.Lstat(regPath)
+		switch {
+		case os.IsNotExist(statErr):
+			// No managed adapter registry on this host.
+		case statErr != nil:
+			slog.Error("adapter registry stat failed; failing closed to degraded", "error", statErr)
+			if rt.LLMRouter != nil {
+				rt.LLMRouter.SetPrimaryDegraded("adapter registry stat failed")
+			}
+		default:
+			roReg, openErr := adapters.OpenRegistry(ctx, cfg.DataDir)
+			if openErr != nil {
+				slog.Error("persisted adapter registry could not be opened safely; failing closed to degraded", "error", openErr)
+				if rt.LLMRouter != nil {
+					rt.LLMRouter.SetPrimaryDegraded("adapter registry unreadable")
+				}
+			} else {
+				rs, rsErr := roReg.GetRoutingState(ctx, adapters.DefaultTargetName)
+				if rsErr != nil && !errors.Is(rsErr, adapters.ErrNotFound) {
+					slog.Error("persisted adapter routing_state unreadable; failing closed to degraded", "error", rsErr)
+					if rt.LLMRouter != nil {
+						rt.LLMRouter.SetPrimaryDegraded("adapter routing state unreadable")
+					}
+				} else if rsErr == nil {
+					if rs.Degraded {
+						slog.Error("persisted adapter registry is degraded; blocking primary traffic", "reason", rs.DegradedReason)
+						if rt.LLMRouter != nil {
+							rt.LLMRouter.SetPrimaryDegraded(rs.DegradedReason)
+						}
+					} else if rs.CommittingOpID != "" {
+						slog.Error("unfinished adapter operation requires reconciliation before serving; failing closed to degraded", "op_id", rs.CommittingOpID)
+						if rt.LLMRouter != nil {
+							rt.LLMRouter.SetPrimaryDegraded("unfinished adapter operation requires reconciliation")
+						}
+					} else if dep, depErr := roReg.GetDeployment(ctx, rs.ActiveDeploymentID); depErr != nil || !dep.IsBase {
+						slog.Error("managed non-base adapter deployment requires backend reconciliation; failing closed to degraded", "deployment_id", rs.ActiveDeploymentID)
+						if rt.LLMRouter != nil {
+							rt.LLMRouter.SetPrimaryDegraded("managed adapter deployment requires backend reconciliation")
+						}
+					}
+				}
+				_ = roReg.Close()
+			}
+		}
+	}
+
 	gw := gateway.NewGatewayWithRuntime(cfg, rt)
 	if loc != nil {
 		gw.SetLocation(loc)
@@ -445,6 +565,39 @@ type sleepDMNotifierFunc func(ctx context.Context, chatID, message string) error
 
 func (f sleepDMNotifierFunc) NotifyDM(ctx context.Context, chatID, message string) error {
 	return f(ctx, chatID, message)
+}
+
+type unconfiguredBackend struct {
+	baseModel string
+}
+
+func (b unconfiguredBackend) Inspect(_ context.Context) (adapters.ServerState, error) {
+	return adapters.ServerState{
+		BackendKind:    "unconfigured",
+		ServerIdentity: "unconfigured:" + b.baseModel,
+		BaseModel:      b.baseModel,
+		Healthy:        false,
+	}, nil
+}
+
+func (b unconfiguredBackend) Observe(_ context.Context) (adapters.ObservedState, error) {
+	return adapters.ObservedState{}, adapters.ErrUnsupportedBackendOp
+}
+
+func (b unconfiguredBackend) Prepare(_ context.Context, _ adapters.DeploymentSpec) (adapters.BackendBinding, error) {
+	return adapters.BackendBinding{}, adapters.ErrUnsupportedBackendOp
+}
+
+func (b unconfiguredBackend) Verify(_ context.Context, _ adapters.BackendBinding) error {
+	return adapters.ErrUnsupportedBackendOp
+}
+
+func (b unconfiguredBackend) Activate(_ context.Context, _ adapters.BackendBinding) error {
+	return adapters.ErrUnsupportedBackendOp
+}
+
+func (b unconfiguredBackend) Retire(_ context.Context, _ adapters.BackendBinding) error {
+	return nil
 }
 
 type sleepCLIOptions struct {

@@ -10,9 +10,9 @@ import (
 
 const (
 	// SchemaVersion is the current schema version for FSM tables.
-	SchemaVersion = 5
+	SchemaVersion = 6
 	// SchemaDescription describes the current FSM schema.
-	SchemaDescription = "add durable tiered model routing and privacy sensitivity columns to fsm_runs"
+	SchemaDescription = "add durable adapter deployment pinning columns to fsm_runs"
 )
 
 // EnsureDBSchema ensures that the namespaced FSM tables and version markers
@@ -75,6 +75,9 @@ func EnsureDBSchema(ctx context.Context, db *sql.DB) error {
 			escalation_reason TEXT NOT NULL DEFAULT '',
 			privacy_sensitivity TEXT NOT NULL DEFAULT 'unknown',
 			authorized_teacher_origin TEXT NOT NULL DEFAULT '',
+			deployment_id TEXT NOT NULL DEFAULT '',
+			manifest_sha256 TEXT NOT NULL DEFAULT '',
+			routing_generation INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		);
@@ -191,6 +194,9 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	hasEscalationReason := false
 	hasPrivacySensitivity := false
 	hasAuthorizedTeacherOrigin := false
+	hasDeploymentID := false
+	hasManifestSHA256 := false
+	hasRoutingGeneration := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
@@ -228,6 +234,12 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 				hasPrivacySensitivity = true
 			case "authorized_teacher_origin":
 				hasAuthorizedTeacherOrigin = true
+			case "deployment_id":
+				hasDeploymentID = true
+			case "manifest_sha256":
+				hasManifestSHA256 = true
+			case "routing_generation":
+				hasRoutingGeneration = true
 			}
 		}
 	}
@@ -307,6 +319,21 @@ func ensureFSMColumns(ctx context.Context, db *sql.DB) error {
 	if !hasAuthorizedTeacherOrigin {
 		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN authorized_teacher_origin TEXT NOT NULL DEFAULT ''"); err != nil {
 			return fmt.Errorf("failed to add authorized_teacher_origin column to fsm_runs: %w", err)
+		}
+	}
+	if !hasDeploymentID {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN deployment_id TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add deployment_id column to fsm_runs: %w", err)
+		}
+	}
+	if !hasManifestSHA256 {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN manifest_sha256 TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("failed to add manifest_sha256 column to fsm_runs: %w", err)
+		}
+	}
+	if !hasRoutingGeneration {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE fsm_runs ADD COLUMN routing_generation INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("failed to add routing_generation column to fsm_runs: %w", err)
 		}
 	}
 	if err := trajectory.EnsureSchema(ctx, db); err != nil {

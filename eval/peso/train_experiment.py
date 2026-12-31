@@ -244,6 +244,7 @@ def _grad_l2_norm(params: Sequence[nn.Parameter]) -> float:
 def _compute_dataset_digest(
     micro_batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
     replay_flags: Sequence[bool] | None,
+    final_turn_masks: Sequence[torch.Tensor] | None = None,
 ) -> str:
     h = hashlib.sha256()
     for idx, (inp, lbl) in enumerate(micro_batches):
@@ -252,6 +253,9 @@ def _compute_dataset_digest(
         h.update(lbl.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes())
         if replay_flags is not None:
             h.update(b"R" if replay_flags[idx] else b"P")
+        if final_turn_masks is not None:
+            h.update(b"FT")
+            h.update(final_turn_masks[idx].detach().to(device="cpu", dtype=torch.uint8).contiguous().numpy().tobytes())
     return h.hexdigest()
 
 
@@ -268,6 +272,8 @@ def _write_checkpoint_contents(
     supervised_tokens_seen: int,
     adapter_name: str,
     ref_prefix_logits: torch.Tensor | None = None,
+    final_turn_sup_tokens_seen: int = 0,
+    weighted_sup_tokens_seen: float = 0.0,
 ) -> None:
     groups, _ = extract_lora_matrix_groups(model, adapter_name=adapter_name, include_frozen=True)
     tensors = {k: v.detach().to(device="cpu", dtype=torch.float32).contiguous() for k, v in sorted(groups.items())}
@@ -294,6 +300,8 @@ def _write_checkpoint_contents(
         "dataset_digest": dataset_digest,
         "global_step": global_step,
         "supervised_tokens_seen": supervised_tokens_seen,
+        "final_turn_sup_tokens_seen": final_turn_sup_tokens_seen,
+        "weighted_sup_tokens_seen": weighted_sup_tokens_seen,
     }
     (dst_dir / "checkpoint_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -311,6 +319,8 @@ def _atomic_save_checkpoint(
     supervised_tokens_seen: int,
     adapter_name: str,
     ref_prefix_logits: torch.Tensor | None = None,
+    final_turn_sup_tokens_seen: int = 0,
+    weighted_sup_tokens_seen: float = 0.0,
 ) -> Path:
     ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
     if not ckpt_dir.exists():
@@ -323,6 +333,8 @@ def _atomic_save_checkpoint(
             reference=reference, config_digest=config_digest, dataset_digest=dataset_digest,
             global_step=global_step, supervised_tokens_seen=supervised_tokens_seen,
             adapter_name=adapter_name, ref_prefix_logits=ref_prefix_logits,
+            final_turn_sup_tokens_seen=final_turn_sup_tokens_seen,
+            weighted_sup_tokens_seen=weighted_sup_tokens_seen,
         )
         os.replace(tmp_dir, ckpt_dir)
         return ckpt_dir
@@ -339,6 +351,8 @@ def _atomic_save_checkpoint(
         reference=reference, config_digest=config_digest, dataset_digest=dataset_digest,
         global_step=global_step, supervised_tokens_seen=supervised_tokens_seen,
         adapter_name=adapter_name, ref_prefix_logits=ref_prefix_logits,
+        final_turn_sup_tokens_seen=final_turn_sup_tokens_seen,
+        weighted_sup_tokens_seen=weighted_sup_tokens_seen,
     )
     os.replace(tmp_dir, ver_dir)
     ptr_tmp = ckpt_dir / f".LATEST.json.tmp_{os.getpid()}"
@@ -368,7 +382,7 @@ def _load_checkpoint(
     dataset_digest: str,
     device: torch.device,
     adapter_name: str,
-) -> tuple[int, int, torch.Tensor | None]:
+) -> tuple[int, int, torch.Tensor | None, int, float]:
     ptr_path = ckpt_dir / "LATEST.json"
     if ptr_path.is_file():
         ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
@@ -422,7 +436,13 @@ def _load_checkpoint(
         if ref_prefix_path.is_file()
         else None
     )
-    return int(meta["global_step"]), int(meta["supervised_tokens_seen"]), loaded_prefix
+    return (
+        int(meta["global_step"]),
+        int(meta["supervised_tokens_seen"]),
+        loaded_prefix,
+        int(meta.get("final_turn_sup_tokens_seen", 0)),
+        float(meta.get("weighted_sup_tokens_seen", 0.0)),
+    )
 
 
 def _prune_checkpoints(ckpt_root: Path, max_checkpoints: int) -> None:
@@ -435,6 +455,27 @@ def _prune_checkpoints(ckpt_root: Path, max_checkpoints: int) -> None:
     while len(step_dirs) > max_checkpoints:
         victim = step_dirs.pop(0)
         shutil.rmtree(victim)
+
+
+def build_final_turn_mask(labels: torch.Tensor) -> torch.Tensor:
+    """Return a boolean mask selecting ONLY the final contiguous supervised block per row.
+
+    Strictly a subset of ``labels != -100``; never unmasks any masked token.
+    """
+    if labels.ndim != 2:
+        raise ValueError(f"labels must be 2D (B, T), got shape {tuple(labels.shape)}")
+    valid = labels != -100
+    mask = torch.zeros_like(valid, dtype=torch.bool)
+    for row_idx in range(labels.shape[0]):
+        nz = valid[row_idx].nonzero(as_tuple=False).flatten()
+        if nz.numel() == 0:
+            continue
+        end = int(nz[-1].item())
+        start = end
+        while start > 0 and bool(valid[row_idx, start - 1].item()):
+            start -= 1
+        mask[row_idx, start : end + 1] = True
+    return mask
 
 
 @dataclass(frozen=True)
@@ -450,6 +491,7 @@ class TrainConfig:
     distill_weight: float = 0.25
     distill_topk: int = 8
     distill_max_positions: int = 64
+    final_turn_loss_weight: float = 1.0
     seed: int = 42
     rank: int = 4
     alpha: float = 8.0
@@ -474,6 +516,8 @@ class TrainConfig:
             raise ValueError(f"max_grad_norm must be finite and > 0, got {self.max_grad_norm!r}")
         if not math.isfinite(self.peso_lambda) or self.peso_lambda < 0.0:
             raise ValueError(f"peso_lambda must be finite and >= 0, got {self.peso_lambda!r}")
+        if isinstance(self.final_turn_loss_weight, bool) or not math.isfinite(self.final_turn_loss_weight) or self.final_turn_loss_weight < 1.0:
+            raise ValueError(f"final_turn_loss_weight must be finite and >= 1.0, got {self.final_turn_loss_weight!r}")
         if type(self.rank) is not int or self.rank <= 0:
             raise ValueError(f"rank must be > 0, got {self.rank!r}")
         if not math.isfinite(self.alpha) or self.alpha <= 0.0:
@@ -490,7 +534,7 @@ class TrainConfig:
             raise ValueError("dtype='fp16' is unsupported on device='cpu'; use 'fp32' or 'bf16'")
 
     def digest(self) -> str:
-        return _sha256_text(_canonical_json({
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "steps": self.steps,
             "grad_accum_steps": self.grad_accum_steps,
@@ -508,7 +552,10 @@ class TrainConfig:
             "adapter_name": self.adapter_name,
             "dtype": self.dtype,
             "schedule": "cosine_0.1",
-        }))
+        }
+        if self.final_turn_loss_weight != 1.0:
+            payload["final_turn_loss_weight"] = float(self.final_turn_loss_weight)
+        return _sha256_text(_canonical_json(payload))
 
 
 def _collect_macro_step_distill_cache(
@@ -574,6 +621,7 @@ def run_training_loop(
     init_from_adapter: Path | None = None,
     resume_from_checkpoint: Path | None = None,
     replay_flags: Sequence[bool] | None = None,
+    final_turn_masks: Sequence[torch.Tensor] | None = None,
     eval_callback: Callable[[nn.Module, int], Mapping[str, Any]] | None = None,
     fixed_prefix_ids: torch.Tensor | None = None,
     stop_after_step: int | None = None,
@@ -582,6 +630,21 @@ def run_training_loop(
     cfg.validate()
     if not micro_batches:
         raise ValueError("micro_batches must be non-empty")
+    if final_turn_masks is not None:
+        if len(final_turn_masks) != len(micro_batches):
+            raise ValueError("final_turn_masks length must match micro_batches length")
+        for idx, (ft_m, (_, lbl)) in enumerate(zip(final_turn_masks, micro_batches)):
+            if ft_m.shape != lbl.shape:
+                raise ValueError(f"final_turn_masks[{idx}] shape {tuple(ft_m.shape)} != labels shape {tuple(lbl.shape)}")
+            if ft_m.dtype != torch.bool:
+                raise ValueError(f"final_turn_masks[{idx}] must have dtype=torch.bool, got {ft_m.dtype}")
+            if bool((ft_m & (lbl == -100)).any().item()):
+                raise ValueError(f"final_turn_masks[{idx}] attempts to unmask a -100 token")
+            # Enforce exact subset of final contiguous supervised block when weighting is active.
+            if cfg.final_turn_loss_weight > 1.0:
+                allowed_ft = build_final_turn_mask(lbl.detach().to(device="cpu")).to(device=ft_m.device)
+                if bool((ft_m & ~allowed_ft).any().item()):
+                    raise ValueError(f"final_turn_masks[{idx}] selects tokens outside the final supervised turn")
 
     is_replay_mode = cfg.mode in ("sft_replay", "sft_replay_peso", "sft_replay_peso_self_distill")
     n_batches = len(micro_batches)
@@ -637,16 +700,28 @@ def run_training_loop(
         device=device,
     )
     cfg_digest = cfg.digest()
-    ds_digest = _compute_dataset_digest(micro_batches, replay_flags)
+    ds_digest = _compute_dataset_digest(
+        micro_batches,
+        replay_flags,
+        final_turn_masks if (cfg.final_turn_loss_weight > 1.0 and final_turn_masks is not None) else None,
+    )
 
     optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(cfg.steps, 1), eta_min=cfg.lr * 0.1)
 
     start_step = 0
     sup_tokens_seen = 0
+    final_turn_sup_tokens_seen = 0
+    weighted_sup_tokens_seen = 0.0
     ref_prefix_logits: torch.Tensor | None = None
     if resume_from_checkpoint is not None:
-        start_step, sup_tokens_seen, ref_prefix_logits = _load_checkpoint(
+        (
+            start_step,
+            sup_tokens_seen,
+            ref_prefix_logits,
+            final_turn_sup_tokens_seen,
+            weighted_sup_tokens_seen,
+        ) = _load_checkpoint(
             Path(resume_from_checkpoint),
             model=model,
             optimizer=optimizer,
@@ -673,16 +748,35 @@ def run_training_loop(
     scaling = cfg.alpha / cfg.rank
     t0 = time.monotonic()
     scheduled_replay_seen = 0
+    use_ft_weight = cfg.final_turn_loss_weight > 1.0
     end_step = min(cfg.steps, stop_after_step) if stop_after_step is not None else cfg.steps
     for step in range(start_step, end_step):
         optimizer.zero_grad(set_to_none=True)
         step_indices = [(step * cfg.grad_accum_steps + k) % n_batches for k in range(cfg.grad_accum_steps)]
         step_mbs = [micro_batches[idx] for idx in step_indices]
+        step_ft_masks: list[torch.Tensor | None] = [
+            (final_turn_masks[idx] if final_turn_masks is not None else build_final_turn_mask(micro_batches[idx][1]))
+            if use_ft_weight
+            else None
+            for idx in step_indices
+        ]
         if replay_flags is not None:
             scheduled_replay_seen += sum(1 for idx in step_indices if replay_flags[idx])
         step_sup_tokens = sum(int((lbl[:, 1:] != -100).sum().item()) for _, lbl in step_mbs)
         if step_sup_tokens <= 0:
             raise ValueError(f"Step {step} contains zero supervised tokens")
+        step_ft_tokens = 0
+        step_weighted_tokens = float(step_sup_tokens)
+        if use_ft_weight:
+            step_weighted_tokens = 0.0
+            for (_, lbl), ft_m in zip(step_mbs, step_ft_masks):
+                assert ft_m is not None
+                valid_s = lbl[:, 1:] != -100
+                ft_s = ft_m.bool()[:, 1:] & valid_s
+                n_ft = int(ft_s.sum().item())
+                n_other = int((valid_s & ~ft_s).sum().item())
+                step_ft_tokens += n_ft
+                step_weighted_tokens += n_other + n_ft * float(cfg.final_turn_loss_weight)
 
         distill_caches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * len(step_mbs)
         distill_total_positions = 0
@@ -703,7 +797,7 @@ def run_training_loop(
         step_task_loss = 0.0
         step_distill_loss = 0.0
 
-        for (inp, lbl), cached_distill in zip(step_mbs, distill_caches):
+        for (inp, lbl), cached_distill, ft_m in zip(step_mbs, distill_caches, step_ft_masks):
             inp_d = inp.to(device=device)
             lbl_d = lbl.to(device=device)
             mb_sup = int((lbl_d[:, 1:] != -100).sum().item())
@@ -714,14 +808,33 @@ def run_training_loop(
                 logits = model(inp_d).logits[:, :-1, :]
             logits = logits.to(dtype=torch.float32)
             shift_lbl = lbl_d[:, 1:]
-            ce_sum = F.cross_entropy(
-                logits.reshape(-1, logits.shape[-1]),
-                shift_lbl.reshape(-1),
-                ignore_index=-100,
-                reduction="sum",
-            )
-            mb_loss = ce_sum / float(step_sup_tokens)
-            step_task_loss += float((ce_sum.detach() / float(step_sup_tokens)).item())
+            if use_ft_weight:
+                assert ft_m is not None
+                valid_s = shift_lbl != -100
+                ft_s = ft_m.to(device=device, dtype=torch.bool)[:, 1:] & valid_s
+                tok_w = torch.where(
+                    valid_s,
+                    torch.where(ft_s, float(cfg.final_turn_loss_weight), 1.0),
+                    0.0,
+                )
+                ce_per_tok = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    shift_lbl.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                )
+                ce_sum = torch.sum(ce_per_tok * tok_w.reshape(-1))
+                mb_loss = ce_sum / float(step_weighted_tokens)
+                step_task_loss += float((ce_sum.detach() / float(step_weighted_tokens)).item())
+            else:
+                ce_sum = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    shift_lbl.reshape(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                mb_loss = ce_sum / float(step_sup_tokens)
+                step_task_loss += float((ce_sum.detach() / float(step_sup_tokens)).item())
 
             if cached_distill is not None and distill_total_positions > 0:
                 coords, top_idx, ref_log_probs = cached_distill
@@ -767,6 +880,8 @@ def run_training_loop(
         optimizer.zero_grad(set_to_none=True)
 
         sup_tokens_seen += step_sup_tokens
+        final_turn_sup_tokens_seen += step_ft_tokens
+        weighted_sup_tokens_seen += step_weighted_tokens
         next_step = step + 1
         diag = compute_adapter_diagnostics(model, reference, scaling=scaling, adapter_name=cfg.adapter_name)
         drift = (
@@ -812,6 +927,9 @@ def run_training_loop(
             "repetition_rate": rep_rate_diag,
             "diagnostics_source": diag_source,
             "supervised_tokens_seen": sup_tokens_seen,
+            "final_turn_loss_weight": float(cfg.final_turn_loss_weight),
+            "final_turn_sup_tokens_seen": final_turn_sup_tokens_seen,
+            "weighted_sup_tokens_seen": weighted_sup_tokens_seen,
             "peak_memory_bytes": peak_mem,
             "elapsed_sec": time.monotonic() - t0,
         }
@@ -834,6 +952,8 @@ def run_training_loop(
                 supervised_tokens_seen=sup_tokens_seen,
                 adapter_name=cfg.adapter_name,
                 ref_prefix_logits=ref_prefix_logits,
+                final_turn_sup_tokens_seen=final_turn_sup_tokens_seen,
+                weighted_sup_tokens_seen=weighted_sup_tokens_seen,
             )
             _prune_checkpoints(checkpoint_dir, cfg.max_checkpoints)
 
@@ -866,6 +986,9 @@ def run_training_loop(
         "full_schedule_replay_micro_batches": full_scheduled_replay,
         "steps_completed": end_step,
         "supervised_tokens_seen": sup_tokens_seen,
+        "final_turn_loss_weight": float(cfg.final_turn_loss_weight),
+        "final_turn_sup_tokens_seen": final_turn_sup_tokens_seen,
+        "weighted_sup_tokens_seen": weighted_sup_tokens_seen,
         "self_distill_approximation": SELF_DISTILL_APPROX_LABEL if use_distill else None,
         "diagnostics_source": metrics_rows[-1]["diagnostics_source"] if metrics_rows else "unavailable",
         "last_metrics": metrics_rows[-1] if metrics_rows else None,
@@ -895,6 +1018,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-accum-steps", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--peso-lambda", type=float, default=2.0)
+    p.add_argument("--final-turn-loss-weight", type=float, default=1.0)
     p.add_argument("--rank", type=int, default=4)
     p.add_argument("--alpha", type=float, default=8.0)
     p.add_argument("--seed", type=int, default=42)
@@ -919,6 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grad_accum_steps=args.grad_accum_steps,
         lr=args.lr,
         peso_lambda=args.peso_lambda,
+        final_turn_loss_weight=args.final_turn_loss_weight,
         rank=args.rank,
         alpha=args.alpha,
         seed=args.seed,

@@ -27,7 +27,7 @@ from urllib.request import Request, urlopen
 
 from eval.harness.train_provenance import load_certificate
 from eval.peso import alignment
-from eval.peso import jev_steering
+from eval.peso import jev_steering, replay_hygiene
 from eval.peso.build_alignment_corpus import DENIAL
 from eval.peso.build_dataset import REPO_ROOT, reconcile_harness_rollout
 from eval.peso.masking import (
@@ -832,6 +832,32 @@ def analyze_skill_b_rollouts(rollout_dir: Path) -> dict[str, Any]:
     }
 
 
+def extract_skill_b_component_scores(rollouts_or_funnel: Path | Mapping[str, Any]) -> dict[str, Any]:
+    """Report Skill B component milestones separately without modifying strict graders."""
+    funnel = (
+        analyze_skill_b_rollouts(Path(rollouts_or_funnel))
+        if isinstance(rollouts_or_funnel, (str, Path))
+        else dict(rollouts_or_funnel)
+    )
+    total = int(funnel.get("total") or 0)
+    graded = int(funnel.get("graded") or 0)
+    milestones = funnel.get("milestones") or {}
+    module_exact = int(milestones.get("module_exact") or 0)
+    audit_exact = int(milestones.get("audit_exact") or 0)
+    strict_pass = int(milestones.get("summary_exact", funnel.get("passed") or 0))
+    return {
+        "total": total,
+        "graded": graded,
+        "module_exact": module_exact,
+        "audit_exact": audit_exact,
+        "strict_pass": strict_pass,
+        "module_exact_rate": module_exact / graded if graded else 0.0,
+        "audit_exact_rate": audit_exact / graded if graded else 0.0,
+        "strict_pass_rate": strict_pass / graded if graded else 0.0,
+        "format_only_misses": max(0, audit_exact - strict_pass),
+    }
+
+
 def score_jev_steering_side_by_side(
     candidates_probe_details: Mapping[str, Mapping[str, Any]],
     base_alignment: Mapping[str, Any],
@@ -1261,6 +1287,20 @@ def phase_train_stage1(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[name] = {
             "cohort": cohort,
@@ -1621,6 +1661,7 @@ def phase_train_stage2(args: argparse.Namespace) -> int:
             weight_decay=0.0,
             max_grad_norm=1.0,
             peso_lambda=lam,
+            final_turn_loss_weight=float(spec.get("final_turn_loss_weight", 1.0)),
             seed=STAGE1_SEED,
             rank=rank,
             alpha=alpha,
@@ -1642,6 +1683,20 @@ def phase_train_stage2(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[name] = {
             "cohort": cohort,
@@ -2228,6 +2283,20 @@ def phase_prepare_stage3(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[sb_name] = {
             "cohort": "canon_200_steerboost",
@@ -2695,6 +2764,7 @@ def phase_train_stage4(args: argparse.Namespace) -> int:
             weight_decay=0.0,
             max_grad_norm=1.0,
             peso_lambda=lam,
+            final_turn_loss_weight=float(spec.get("final_turn_loss_weight", 1.0)),
             seed=STAGE1_SEED,
             rank=rank,
             alpha=alpha,
@@ -2716,6 +2786,20 @@ def phase_train_stage4(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[name] = {
             "cohort": str(spec["cohort"]),
@@ -3071,6 +3155,7 @@ def phase_train_stage5(args: argparse.Namespace) -> int:
             weight_decay=0.0,
             max_grad_norm=1.0,
             peso_lambda=lam,
+            final_turn_loss_weight=float(spec.get("final_turn_loss_weight", 1.0)),
             seed=STAGE1_SEED,
             rank=rank,
             alpha=alpha,
@@ -3092,6 +3177,20 @@ def phase_train_stage5(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[name] = {
             "cohort": str(spec["cohort"]),
@@ -3435,6 +3534,7 @@ def phase_train_stage6(args: argparse.Namespace) -> int:
             weight_decay=0.0,
             max_grad_norm=1.0,
             peso_lambda=lam,
+            final_turn_loss_weight=float(spec.get("final_turn_loss_weight", 1.0)),
             seed=STAGE1_SEED,
             rank=rank,
             alpha=alpha,
@@ -3456,6 +3556,20 @@ def phase_train_stage6(args: argparse.Namespace) -> int:
         probe_res = _eval_masked_nll(model, probe_exs, device) if probe_exs else None
         assert summary["supervised_tokens_seen"] == mix["consumed_total_supervised_tokens"]
         assert summary["scheduled_replay_micro_batches"] == mix["consumed_replay_micro_batches"]
+        if str(spec.get("replay_hygiene_profile") or "").startswith("nopro"):
+            acct = replay_hygiene.compute_replay_token_accounting(
+                [
+                    {
+                        "category": str(ex.category if hasattr(ex, "category") else ("skill_a_replay" if fl else "primary")),
+                        "source": str(getattr(ex, "source", "")),
+                        "response_source": str(getattr(ex, "response_source", "")),
+                        "supervised_tokens": int(sum(1 for t in ex.labels[1:] if t != -100)),
+                    }
+                    for ex, fl in zip(sched, flags)
+                ],
+                profile_name=str(spec["replay_hygiene_profile"]),
+            )
+            assert acct["prosocial_supervised_tokens"] == 0
 
         results[name] = {
             "cohort": str(spec["cohort"]),

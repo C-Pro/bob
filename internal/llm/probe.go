@@ -39,7 +39,50 @@ const (
 	AdapterVerifiedNone             AdapterVerifiedStatus = ""
 	AdapterVerifiedOperatorAsserted AdapterVerifiedStatus = "operator_asserted"
 	AdapterVerifiedServerReported   AdapterVerifiedStatus = "verified"
+	AdapterVerifiedInventoryBound   AdapterVerifiedStatus = "inventory_verified"
 )
+
+// ProbeInventory supplies an optional trusted serving inventory or launch record binding a
+// running server instance to its executable build, base digest, quantization, adapter digest, and args.
+// /models HTTP 200 and synthetic smoke probes alone never certify resident weights.
+type ProbeInventory struct {
+	Endpoint                 string
+	InstanceID               string
+	ExecutableBuild          string
+	BaseDigestSHA256         string
+	ExpectedBaseDigestSHA256 string
+	Quantization             string
+	ExpectedQuantization     string
+	ActiveAdapterSHA256      string
+	ExpectedAdapterSHA256    string
+	StartupArgs              []string
+	ExpectedStartupArgs      []string
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // ProbeOptions configures an on-demand diagnostic probe against an OpenAI-compatible backend.
 type ProbeOptions struct {
@@ -55,6 +98,7 @@ type ProbeOptions struct {
 	ReasoningExplicit  bool
 	HTTPClient         *http.Client
 	ExtraRedactSecrets []string
+	TrustedInventory   *ProbeInventory
 }
 
 // ProbeResult captures sanitized diagnostic state for a single configured model role.
@@ -68,6 +112,8 @@ type ProbeResult struct {
 	ModelListed      ModelListedStatus     `json:"model_listed"`
 	ToolCallVerified *bool                 `json:"tool_call_verified,omitempty"`
 	AdapterVerified  AdapterVerifiedStatus `json:"adapter_verified,omitempty"`
+	WeightsVerified  bool                  `json:"weights_verified"`
+	InventoryBound   bool                  `json:"inventory_bound,omitempty"`
 	LatencyMS        int64                 `json:"latency_ms,omitempty"`
 	Skipped          bool                  `json:"skipped,omitempty"`
 	Note             string                `json:"note,omitempty"`
@@ -402,6 +448,61 @@ func ProbeBackend(ctx context.Context, opts ProbeOptions) ProbeResult {
 		res.ToolCallVerified = &ok
 		if smokeErr != nil && res.Error == "" {
 			res.Error = redactProbeText(smokeErr.Error(), secrets...)
+		}
+	}
+
+	// /models HTTP 200 and synthetic smoke tests alone NEVER prove resident weights.
+	// Bind WeightsVerified strictly to a verified trusted serving inventory record.
+	if opts.TrustedInventory != nil {
+		inv := opts.TrustedInventory
+		invOrigin := probeOrigin(inv.Endpoint)
+		baseSHA := strings.ToLower(strings.TrimSpace(inv.BaseDigestSHA256))
+		expBaseSHA := strings.ToLower(strings.TrimSpace(inv.ExpectedBaseDigestSHA256))
+		actAdapterSHA := strings.ToLower(strings.TrimSpace(inv.ActiveAdapterSHA256))
+		expAdapterSHA := strings.ToLower(strings.TrimSpace(inv.ExpectedAdapterSHA256))
+		quant := strings.TrimSpace(inv.Quantization)
+		expQuant := strings.TrimSpace(inv.ExpectedQuantization)
+		adapterExpected := res.AdapterID != "" || actAdapterSHA != "" || expAdapterSHA != ""
+
+		var invErr string
+		switch {
+		case !res.Reachable || res.HTTPStatus != http.StatusOK || res.ModelListed != ModelListedTrue:
+			invErr = "trusted inventory requires successful model discovery"
+		case invOrigin == "" || invOrigin != res.Origin:
+			invErr = "trusted inventory endpoint origin mismatch"
+		case strings.TrimSpace(inv.InstanceID) == "":
+			invErr = "trusted inventory missing instance_id"
+		case strings.TrimSpace(inv.ExecutableBuild) == "":
+			invErr = "trusted inventory missing executable_build"
+		case !isLowerHexSHA256(baseSHA):
+			invErr = "trusted inventory base_digest_sha256 is missing or invalid"
+		case !isLowerHexSHA256(expBaseSHA):
+			invErr = "trusted inventory expected_base_digest_sha256 is missing or invalid"
+		case baseSHA != expBaseSHA:
+			invErr = "trusted inventory base_digest_sha256 mismatch"
+		case expQuant != "" && !strings.EqualFold(quant, expQuant):
+			invErr = "trusted inventory quantization mismatch"
+		case len(inv.ExpectedStartupArgs) > 0 && !stringSlicesEqual(inv.StartupArgs, inv.ExpectedStartupArgs):
+			invErr = "trusted inventory startup_args mismatch"
+		case adapterExpected && !isLowerHexSHA256(actAdapterSHA):
+			invErr = "trusted inventory active_adapter_sha256 is missing or invalid"
+		case adapterExpected && !isLowerHexSHA256(expAdapterSHA):
+			invErr = "trusted inventory expected_adapter_sha256 is missing or invalid"
+		case adapterExpected && actAdapterSHA != expAdapterSHA:
+			invErr = "trusted inventory active_adapter_sha256 mismatch"
+		}
+		if invErr != "" {
+			res.WeightsVerified = false
+			res.InventoryBound = false
+			if res.Error == "" {
+				res.Error = invErr
+			}
+		} else {
+			res.WeightsVerified = true
+			res.InventoryBound = true
+			if adapterExpected {
+				res.AdapterVerified = AdapterVerifiedInventoryBound
+			}
 		}
 	}
 

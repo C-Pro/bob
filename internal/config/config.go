@@ -244,6 +244,8 @@ type Config struct {
 	SleepHistoryRetentionDays            int
 	SleepNotifyDM                        bool
 	SleepChatTimeout                     time.Duration
+	AdapterIPCEnabled                    bool
+	AdapterIPCSocketPath                 string
 
 	sleepCronExplicitInvalid             bool
 	sleepMaxTrajectoriesExplicitInvalid  bool
@@ -1102,6 +1104,13 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.SleepChatTimeout = sleepChatTimeout
+
+	adapterIPCEnabled, err := getEnvBoolOrDefault("ADAPTER_IPC_ENABLED", cfg.AdapterIPCEnabled)
+	if err != nil {
+		return nil, err
+	}
+	cfg.AdapterIPCEnabled = adapterIPCEnabled
+	cfg.AdapterIPCSocketPath = strings.TrimSpace(getEnvOrDefault("ADAPTER_IPC_SOCKET", cfg.AdapterIPCSocketPath))
 
 	cfg.SandboxDrivers = getEnvSliceOrDefault("SANDBOX_DRIVERS", cfg.SandboxDrivers)
 	cfg.SandboxDockerSocket = getEnvOrDefault("SANDBOX_DOCKER_SOCKET", cfg.SandboxDockerSocket)

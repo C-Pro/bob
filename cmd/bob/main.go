@@ -72,6 +72,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, factory runtimeFactoryFunc) int {
+	if len(args) > 0 && args[0] == "adapters" {
+		return runAdaptersCommand(args[1:], stdout, stderr)
+	}
 	var (
 		promptVal         string
 		quietVal          bool
@@ -492,7 +495,11 @@ func runWithFactory(args []string, stdin io.Reader, stdout, stderr io.Writer, fa
 		if err != nil {
 			realDataDir = cfg.DataDir
 		}
-		protected := append(sandbox.DefaultSensitivePaths(), cfgDir, realCfgDir, cfg.DataDir, realDataDir)
+		protected := append(sandbox.DefaultSensitivePaths(), cfgDir, realCfgDir, cfg.DataDir, realDataDir,
+			filepath.Join(cfg.DataDir, "adapters"), filepath.Join(realDataDir, "adapters"))
+		if sockPath, sErr := cfg.EffectiveAdapterSocketPath(); sErr == nil && sockPath != "" {
+			protected = append(protected, sockPath, filepath.Dir(sockPath))
+		}
 
 		mountSpec, err := cli.ParseMountSpec(mountVal, cwd, protected)
 		if err != nil {
